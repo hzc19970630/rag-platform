@@ -13,7 +13,9 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 )
 
@@ -281,11 +283,14 @@ func (s *Service) resolveOIDCUserWithMetadata(ctx context.Context, identity OIDC
 	}
 
 	if hasRoleMap && membership.Role != mappedRole {
-		if err := s.syncOIDCMembershipRole(ctx, &membership, mappedRole, userAgent, ipAddress); err != nil {
+		changed, err := s.syncOIDCMembershipRole(ctx, &membership, mappedRole, userAgent, ipAddress)
+		if err != nil {
 			return models.User{}, models.Membership{}, err
 		}
-		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
-			return models.User{}, models.Membership{}, err
+		if changed {
+			if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
+				return models.User{}, models.Membership{}, err
+			}
 		}
 	}
 	if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, identity.Groups, models.DepartmentSourceOIDC); err != nil {
@@ -327,10 +332,18 @@ func (s *Service) denyUnmappedOIDCLogin(ctx context.Context, tenantID, userID, u
 		}
 		return fmt.Errorf("check unmapped oidc membership: %w", err)
 	}
-	now := time.Now()
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	now := time.Now().UTC()
+	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if err := revokeUserTenantSessions(tx, tenantID, userID, now); err != nil {
 			return fmt.Errorf("revoke unmapped oidc sessions: %w", err)
+		}
+		if tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.APIKey{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Model(&models.APIKey{}).
+				Where("created_by = ? AND revoked_at IS NULL", userID).
+				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("revoke unmapped oidc api keys: %w", err)
+			}
 		}
 		if err := tx.Create(&models.AuditLog{
 			TenantID: tenantID, ActorID: userID, Action: "login",
@@ -343,17 +356,47 @@ func (s *Service) denyUnmappedOIDCLogin(ctx context.Context, tenantID, userID, u
 	})
 }
 
-func (s *Service) syncOIDCMembershipRole(ctx context.Context, membership *models.Membership, nextRole, userAgent, ipAddress string) error {
-	previousRole := membership.Role
-	downgraded := roleRank(nextRole) < roleRank(previousRole)
-	now := time.Now()
-	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.Membership{}).
-			Where("tenant_id = ? AND user_id = ?", membership.TenantID, membership.UserID).
+func (s *Service) syncOIDCMembershipRole(ctx context.Context, membership *models.Membership, nextRole, userAgent, ipAddress string) (bool, error) {
+	now := time.Now().UTC()
+	changed := false
+	resolvedRole := membership.Role
+	if err := tenantdb.InTx(ctx, s.db, membership.TenantID, func(tx *gorm.DB) error {
+		if err := persistence.LockResourceXact(tx, "membership:"+membership.TenantID, persistence.DefaultXactLockTimeout); err != nil {
+			return err
+		}
+		var live models.Membership
+		if err := tenantdb.MustScoped(tx, membership.TenantID).
+			Where("user_id = ?", membership.UserID).
+			First(&live).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrForbidden
+			}
+			return fmt.Errorf("reload oidc membership: %w", err)
+		}
+		previousRole := live.Role
+		resolvedRole = previousRole
+		if previousRole == nextRole {
+			return nil
+		}
+		if previousRole == "owner" && nextRole != "owner" {
+			var ownerCount int64
+			if err := tenantdb.MustScoped(tx, membership.TenantID).
+				Model(&models.Membership{}).
+				Where("role = ?", "owner").
+				Count(&ownerCount).Error; err != nil {
+				return fmt.Errorf("count tenant owners: %w", err)
+			}
+			if ownerCount <= 1 {
+				return fmt.Errorf("%w: the last tenant owner cannot be demoted by OIDC group mapping", apperror.ErrConflict)
+			}
+		}
+		if err := tenantdb.MustScoped(tx, membership.TenantID).
+			Model(&models.Membership{}).
+			Where("user_id = ?", membership.UserID).
 			Updates(map[string]any{"role": nextRole, "updated_at": now}).Error; err != nil {
 			return fmt.Errorf("update oidc membership role: %w", err)
 		}
-		if downgraded {
+		if roleRank(nextRole) < roleRank(previousRole) {
 			if err := revokeUserTenantSessions(tx, membership.TenantID, membership.UserID, now); err != nil {
 				return fmt.Errorf("revoke downgraded oidc sessions: %w", err)
 			}
@@ -365,12 +408,14 @@ func (s *Service) syncOIDCMembershipRole(ctx context.Context, membership *models
 		}).Error; err != nil {
 			return fmt.Errorf("record oidc role sync audit: %w", err)
 		}
+		resolvedRole = nextRole
+		changed = true
 		return nil
 	}); err != nil {
-		return err
+		return false, err
 	}
-	membership.Role = nextRole
-	return nil
+	membership.Role = resolvedRole
+	return changed, nil
 }
 
 func revokeUserTenantSessions(tx *gorm.DB, tenantID, userID string, now time.Time) error {

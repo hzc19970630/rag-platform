@@ -15,7 +15,7 @@ live Feishu Open Platform REST APIs when configured with `appId` + credentials.
 from __future__ import annotations
 
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from common import (
     ACLData,
@@ -23,11 +23,37 @@ from common import (
     ManifestPage,
     PluginItem,
     TokenCache,
+    UpstreamHTTPError,
+    decode_cursor,
+    encode_cursor,
     http_json_request,
+    is_updated_since,
     paginate_items,
+    parse_strict_int,
     safe_path_segment,
     serve_plugin,
+    validate_upstream_url,
 )
+
+_FEISHU_TOKEN_EXPIRED_CODES = frozenset({99991663, 99991664, 99991668})
+_FEISHU_RATE_LIMIT_CODES = frozenset({99991400, 99991429})
+_FEISHU_FORBIDDEN_CODES = frozenset({99991672, 1061004, 131006})
+_FEISHU_NOT_FOUND_CODES = frozenset({131005, 1061007, 1770002})
+
+
+def _check_feishu_response(resp: Dict[str, Any], op: str) -> None:
+    code = resp.get("code", 0)
+    if code == 0:
+        return
+    if code in _FEISHU_TOKEN_EXPIRED_CODES:
+        raise UpstreamHTTPError(401, f"feishu {op} unauthorized")
+    if code in _FEISHU_RATE_LIMIT_CODES:
+        raise UpstreamHTTPError(429, f"feishu {op} rate limited")
+    if code in _FEISHU_FORBIDDEN_CODES:
+        raise UpstreamHTTPError(403, f"feishu {op} forbidden")
+    if code in _FEISHU_NOT_FOUND_CODES:
+        raise UpstreamHTTPError(404, f"feishu {op} not found")
+    raise UpstreamHTTPError(502, f"feishu {op} failed (code {code})")
 
 
 def _demo_feishu_items() -> Tuple[List[PluginItem], List[str]]:
@@ -121,32 +147,51 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
                     "items": {"type": "string"},
                     "description": "Wiki space IDs to synchronize.",
                 },
-                "folderTokens": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Cloud Drive folder tokens to synchronize.",
-                },
                 "includeSubNodes": {"type": "boolean", "default": True},
                 "useDemoData": {
                     "type": "boolean",
-                    "default": True,
-                    "description": "Use built-in reference fixtures when no live Feishu token is supplied.",
+                    "default": False,
+                    "description": "Use built-in reference fixtures (development/demo only).",
                 },
             },
         }
 
-    def _is_live_mode(self, config: Dict[str, Any], credential: Optional[Dict[str, Any]]) -> bool:
-        if config.get("useDemoData") is True:
-            return False
-        return bool(credential and credential.get("token") and config.get("apiBaseUrl"))
+    def _is_demo_mode(self, config: Dict[str, Any]) -> bool:
+        return config.get("useDemoData") is True
 
-    def _get_live_token(self, config: Dict[str, Any], credential: Dict[str, Any]) -> str:
+    def _parse_space_ids(self, config: Dict[str, Any], *, required: bool) -> List[str]:
+        raw = config.get("spaceIds")
+        if raw is None:
+            spaces: List[str] = []
+        elif not isinstance(raw, list):
+            raise ValueError("feishu config.spaceIds must be a list of space IDs")
+        else:
+            spaces = [str(s).strip() for s in raw if str(s).strip()]
+        if required and not spaces:
+            raise ValueError("feishu live mode requires non-empty config.spaceIds")
+        return spaces
+
+    def _require_live_config(
+        self, config: Dict[str, Any], credential: Optional[Dict[str, Any]]
+    ) -> Tuple[str, Dict[str, Any]]:
+        if not credential or not str(credential.get("token") or "").strip():
+            raise ValueError("feishu live mode requires credential.token (or set useDemoData=true for fixtures)")
+        raw_base = config.get("apiBaseUrl")
+        if raw_base is not None and not str(raw_base).strip():
+            raise ValueError("feishu live mode requires a non-empty config.apiBaseUrl")
+        base_url = str(raw_base or "https://open.feishu.cn").strip().rstrip("/")
+        validate_upstream_url(base_url, resolve_dns=False)
+        return base_url, credential
+
+    def _get_live_token_with_key(
+        self, config: Dict[str, Any], credential: Dict[str, Any]
+    ) -> Tuple[str, Optional[str]]:
         # Bearer credential may carry either a pre-minted tenant_access_token or
         # an app_secret when appId is configured in pluginConfig.
         token = str(credential.get("token") or "").strip()
         app_id = str(config.get("appId") or "").strip()
         if app_id and not token.startswith("t-"):
-            base_url = str(config.get("apiBaseUrl") or "https://open.feishu.cn").rstrip("/")
+            base_url = str(config.get("apiBaseUrl") or "https://open.feishu.cn").strip().rstrip("/")
             cache_key = TokenCache.make_key("feishu", base_url, app_id, token)
 
             def _fetch() -> Tuple[str, float]:
@@ -156,8 +201,9 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
                     body={"app_id": app_id, "app_secret": token},
                     allowed_origin=base_url,
                 )
-                if resp.get("code", 0) != 0 or not resp.get("tenant_access_token"):
-                    raise ValueError(f"feishu auth failed: {resp.get('msg', 'unknown error')}")
+                _check_feishu_response(resp, "auth")
+                if not resp.get("tenant_access_token"):
+                    raise UpstreamHTTPError(401, "feishu auth failed: missing tenant_access_token")
                 raw_ttl = resp.get("expire") if resp.get("expire") is not None else resp.get("expires_in", 7200)
                 try:
                     ttl = float(raw_ttl)
@@ -165,8 +211,39 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
                     ttl = 7200.0
                 return str(resp["tenant_access_token"]), ttl
 
-            return self._token_cache.get_or_fetch(cache_key, _fetch)
+            return self._token_cache.get_or_fetch(cache_key, _fetch), cache_key
+        return token, None
+
+    def _get_live_token(self, config: Dict[str, Any], credential: Dict[str, Any]) -> str:
+        token, _ = self._get_live_token_with_key(config, credential)
         return token
+
+    def _call_with_token(
+        self,
+        config: Dict[str, Any],
+        credential: Dict[str, Any],
+        fn: Callable[[str], Dict[str, Any]],
+        *,
+        op: str = "api",
+    ) -> Dict[str, Any]:
+        for attempt in range(2):
+            token, cache_key = self._get_live_token_with_key(config, credential)
+            try:
+                resp = fn(token)
+            except UpstreamHTTPError as exc:
+                if exc.status == 401 and attempt == 0 and cache_key:
+                    self._token_cache.invalidate_if_matches(cache_key, token)
+                    continue
+                raise
+            code = resp.get("code", 0)
+            if code in _FEISHU_TOKEN_EXPIRED_CODES:
+                if attempt == 0 and cache_key:
+                    self._token_cache.invalidate_if_matches(cache_key, token)
+                    continue
+                raise UpstreamHTTPError(401, f"feishu {op} unauthorized")
+            _check_feishu_response(resp, op)
+            return resp
+        raise UpstreamHTTPError(401, "feishu authentication failed")
 
     def _map_feishu_members_to_acl(self, members: List[Dict[str, Any]]) -> ACLData:
         acl = ACLData()
@@ -183,59 +260,122 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
                 acl.users.append(member_id)
         return acl
 
-    def _list_live_items(
-        self, config: Dict[str, Any], credential: Dict[str, Any]
-    ) -> Tuple[List[PluginItem], List[str]]:
-        base_url = str(config.get("apiBaseUrl") or "https://open.feishu.cn").rstrip("/")
-        tenant_token = self._get_live_token(config, credential)
-        headers = {"Authorization": f"Bearer {tenant_token}"}
-        space_ids = [str(s) for s in (config.get("spaceIds") or []) if str(s).strip()]
-        items: List[PluginItem] = []
-
-        for space_id in space_ids:
-            encoded_space = safe_path_segment(space_id, "spaceId")
-            page_token = ""
-            seen_tokens = set()
-            while True:
-                qs = urllib.parse.urlencode({"page_size": 50, **({"page_token": page_token} if page_token else {})})
-                resp = http_json_request(
-                    "GET",
-                    f"{base_url}/open-apis/wiki/v2/spaces/{encoded_space}/nodes?{qs}",
-                    headers=headers,
-                    allowed_origin=base_url,
+    def _fetch_live_page(
+        self,
+        config: Dict[str, Any],
+        credential: Dict[str, Any],
+        *,
+        cursor: str,
+        page_size: int,
+        since: str,
+        max_items: int,
+    ) -> ManifestPage:
+        base_url, cred = self._require_live_config(config, credential)
+        space_ids = self._parse_space_ids(config, required=True)
+        space_idx = 0
+        page_token = ""
+        if cursor:
+            state = decode_cursor(cursor)
+            if "spaceIdx" in state:
+                space_idx = parse_strict_int(
+                    state["spaceIdx"], 0, name="cursor spaceIdx", minimum=0, allow_none=False
                 )
-                data = resp.get("data") or {}
-                for node in data.get("items") or []:
-                    obj_token = str(node.get("obj_token") or node.get("node_token") or "").strip()
-                    obj_type = str(node.get("obj_type") or "docx").strip()
-                    title = str(node.get("title") or obj_token).strip()
-                    if not obj_token:
-                        continue
-                    encoded_obj = safe_path_segment(obj_token, "obj_token")
-                    perm_resp = http_json_request(
-                        "GET",
-                        f"{base_url}/open-apis/drive/v1/permissions/{encoded_obj}/members?type={urllib.parse.quote(obj_type, safe='')}",
-                        headers=headers,
-                        allowed_origin=base_url,
-                    )
-                    acl = self._map_feishu_members_to_acl((perm_resp.get("data") or {}).get("items") or [])
-                    items.append(
-                        PluginItem(
-                            id=f"feishu:wiki:{space_id}:{obj_token}",
-                            path=f"/{space_id}/{title}.md",
-                            version=str(node.get("obj_edit_time") or node.get("node_create_time") or "1"),
-                            updated_at=str(node.get("obj_edit_time") or ""),
-                            content=b"",
-                            url=f"{base_url}/open-apis/docx/v1/documents/{encoded_obj}/raw_content",
-                            acl=acl,
-                        )
-                    )
-                next_token = str(data.get("page_token") or "").strip()
-                if not data.get("has_more") or not next_token or next_token in seen_tokens:
-                    break
-                seen_tokens.add(next_token)
-                page_token = next_token
-        return items, []
+            if "pageToken" in state:
+                if not isinstance(state["pageToken"], str):
+                    raise ValueError("invalid cursor pageToken")
+                page_token = state["pageToken"].strip()
+
+        effective_limit = max(
+            1,
+            min(
+                parse_strict_int(page_size, 50, name="pageSize", minimum=1),
+                parse_strict_int(max_items, 500, name="maxItems", minimum=1),
+                50,
+            ),
+        )
+        since_norm = (since or "").strip()
+        if since_norm:
+            # Validate `since` format fail-closed before calling upstream.
+            is_updated_since(None, since_norm)
+
+        if space_idx >= len(space_ids):
+            return ManifestPage(
+                items=[],
+                has_more=False,
+                next_cursor="",
+                sync_mode="incremental" if since_norm else "",
+            )
+
+        space_id = space_ids[space_idx]
+        encoded_space = safe_path_segment(space_id, "spaceId")
+        qs = urllib.parse.urlencode(
+            {"page_size": effective_limit, **({"page_token": page_token} if page_token else {})}
+        )
+        resp = self._call_with_token(
+            config,
+            cred,
+            lambda tok: http_json_request(
+                "GET",
+                f"{base_url}/open-apis/wiki/v2/spaces/{encoded_space}/nodes?{qs}",
+                headers={"Authorization": f"Bearer {tok}"},
+                allowed_origin=base_url,
+            ),
+            op="wiki nodes",
+        )
+        data = resp.get("data") or {}
+        items: List[PluginItem] = []
+        for node in data.get("items") or []:
+            obj_token = str(node.get("obj_token") or node.get("node_token") or "").strip()
+            obj_type = str(node.get("obj_type") or "docx").strip()
+            title = str(node.get("title") or obj_token).strip()
+            if not obj_token:
+                continue
+            updated_at = str(node.get("obj_edit_time") or "")
+            if since_norm and not is_updated_since(updated_at, since_norm):
+                continue
+            encoded_obj = safe_path_segment(obj_token, "obj_token")
+            perm_resp = self._call_with_token(
+                config,
+                cred,
+                lambda tok, eo=encoded_obj, ot=obj_type: http_json_request(
+                    "GET",
+                    f"{base_url}/open-apis/drive/v1/permissions/{eo}/members?type={urllib.parse.quote(ot, safe='')}",
+                    headers={"Authorization": f"Bearer {tok}"},
+                    allowed_origin=base_url,
+                ),
+                op="permissions",
+            )
+            acl = self._map_feishu_members_to_acl((perm_resp.get("data") or {}).get("items") or [])
+            items.append(
+                PluginItem(
+                    id=f"feishu:wiki:{space_id}:{obj_token}",
+                    path=f"/{space_id}/{title}.md",
+                    version=str(node.get("obj_edit_time") or node.get("node_create_time") or "1"),
+                    updated_at=updated_at,
+                    content=b"",
+                    url=f"{base_url}/open-apis/docx/v1/documents/{encoded_obj}/raw_content",
+                    acl=acl,
+                )
+            )
+
+        next_token = str(data.get("page_token") or "").strip()
+        space_has_more = bool(data.get("has_more")) and bool(next_token) and next_token != page_token
+        if space_has_more:
+            has_more = True
+            next_cursor = encode_cursor({"spaceIdx": space_idx, "pageToken": next_token})
+        elif space_idx + 1 < len(space_ids):
+            has_more = True
+            next_cursor = encode_cursor({"spaceIdx": space_idx + 1, "pageToken": ""})
+        else:
+            has_more = False
+            next_cursor = ""
+
+        return ManifestPage(
+            items=[it.to_manifest_dict() for it in items],
+            has_more=has_more,
+            next_cursor=next_cursor,
+            sync_mode="incremental" if since_norm else "",
+        )
 
     def test_connection(
         self,
@@ -243,14 +383,30 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
         config: Dict[str, Any],
         credential: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            self._get_live_token(config, credential)
-            items, _ = self._list_live_items(config, credential)
+        if not self._is_demo_mode(config):
+            base_url, cred = self._require_live_config(config, credential)
+            self._get_live_token(config, cred)
+            space_ids = self._parse_space_ids(config, required=False)
+            if space_ids:
+                page = self._fetch_live_page(config, cred, cursor="", page_size=5, since="", max_items=5)
+                sample_count = len(page.items)
+            else:
+                probe = self._call_with_token(
+                    config,
+                    cred,
+                    lambda tok: http_json_request(
+                        "GET",
+                        f"{base_url}/open-apis/wiki/v2/spaces?page_size=5",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        allowed_origin=base_url,
+                    ),
+                    op="wiki spaces probe",
+                )
+                sample_count = len((probe.get("data") or {}).get("items") or [])
             return {
                 "ok": True,
-                "message": f"Feishu Open Platform reachable ({len(items)} wiki/drive nodes)",
-                "sampleCount": len(items),
+                "message": f"Feishu Open Platform reachable ({sample_count} sample wiki/drive nodes)",
+                "sampleCount": sample_count,
             }
         items, _ = _demo_feishu_items()
         return {
@@ -270,21 +426,28 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
         since: str,
         max_items: int,
     ) -> ManifestPage:
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            items, deleted = self._list_live_items(config, credential)
-        else:
-            items, deleted = _demo_feishu_items()
-            space_filter = {str(s) for s in (config.get("spaceIds") or []) if str(s).strip()}
-            if space_filter:
-                items = [it for it in items if any(f":{sp}:" in it.id for sp in space_filter)]
+        if not self._is_demo_mode(config):
+            _, cred = self._require_live_config(config, credential)
+            return self._fetch_live_page(
+                config,
+                cred,
+                cursor=cursor,
+                page_size=page_size,
+                since=since,
+                max_items=max_items,
+            )
+
+        items, deleted = _demo_feishu_items()
+        space_filter = set(self._parse_space_ids(config, required=False))
+        if space_filter:
+            items = [it for it in items if any(f":{sp}:" in it.id for sp in space_filter)]
 
         default_acl = ACLData(departments=["feishu:dept:od_default"])
         return paginate_items(
             items,
             deleted,
             cursor=cursor,
-            page_size=page_size,
+            page_size=min(page_size, max_items),
             since=since,
             default_acl=default_acl,
         )
@@ -297,17 +460,20 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
         item: Dict[str, Any],
     ) -> Tuple[bytes, str]:
         item_id = str(item.get("id") or "")
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            base_url = str(config.get("apiBaseUrl") or "https://open.feishu.cn").rstrip("/")
-            token = self._get_live_token(config, credential)
+        if not self._is_demo_mode(config):
+            base_url, cred = self._require_live_config(config, credential)
             obj_token = item_id.rsplit(":", 1)[-1]
             encoded_obj = safe_path_segment(obj_token, "feishu document token")
-            resp = http_json_request(
-                "GET",
-                f"{base_url}/open-apis/docx/v1/documents/{encoded_obj}/raw_content",
-                headers={"Authorization": f"Bearer {token}"},
-                allowed_origin=base_url,
+            resp = self._call_with_token(
+                config,
+                cred,
+                lambda tok: http_json_request(
+                    "GET",
+                    f"{base_url}/open-apis/docx/v1/documents/{encoded_obj}/raw_content",
+                    headers={"Authorization": f"Bearer {tok}"},
+                    allowed_origin=base_url,
+                ),
+                op="document content",
             )
             text = str((resp.get("data") or {}).get("content") or "")
             return text.encode("utf-8"), "text/markdown; charset=utf-8"

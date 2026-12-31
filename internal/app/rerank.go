@@ -2,6 +2,8 @@ package app
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -20,10 +22,15 @@ func NewReranker(cfg config.Config) (retrieval.Reranker, error) {
 	case "lexical":
 		return retrieval.LexicalReranker{}, nil
 	case "remote":
+		protocol := strings.TrimSpace(cfg.Rerank.Protocol)
+		if protocol == "" {
+			protocol = strings.TrimSpace(os.Getenv("RERANK_PROTOCOL"))
+		}
 		return rerank.NewRemoteReranker(rerank.RemoteRerankerOptions{
 			BaseURL:   cfg.Rerank.BaseURL,
 			APIKey:    cfg.Rerank.APIKey,
 			Model:     cfg.Rerank.Model,
+			Protocol:  protocol,
 			Timeout:   time.Duration(cfg.Rerank.TimeoutSec) * time.Second,
 			HealthURL: cfg.Rerank.HealthURL,
 		})

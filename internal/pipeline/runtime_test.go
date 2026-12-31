@@ -403,3 +403,85 @@ func TestRuntimeSplitBrainFencingPreventsStaleOwnerCommit(t *testing.T) {
 		t.Fatalf("stale StartFenced/FailAndFinish mutated worker-b inbox row: %+v", row)
 	}
 }
+
+func TestRuntimeVerifyLeaseTxCheckLeaseAndCompletePreFencing(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	// Unclaimed runtime (owner == "") treats VerifyLeaseTx and CheckLease as no-ops.
+	unclaimed := NewRuntime(db, nil, time.Minute)
+	if err := unclaimed.CheckLease(ctx, "run:parse"); err != nil {
+		t.Fatalf("unclaimed CheckLease = %v, want nil", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return unclaimed.VerifyLeaseTx(tx, ctx, "run:parse")
+	}); err != nil {
+		t.Fatalf("unclaimed VerifyLeaseTx = %v, want nil", err)
+	}
+
+	// Claim with workerA: both CheckLease and VerifyLeaseTx succeed while owned.
+	workerA := NewRuntime(db, nil, time.Minute)
+	if claimed, err := workerA.Claim(ctx, "run:parse", "ingestion", 1); err != nil || !claimed {
+		t.Fatalf("workerA claim = (%v, %v)", claimed, err)
+	}
+	if err := workerA.CheckLease(ctx, "run:parse"); err != nil {
+		t.Fatalf("owned CheckLease = %v, want nil", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return workerA.VerifyLeaseTx(tx, ctx, "run:parse")
+	}); err != nil {
+		t.Fatalf("owned VerifyLeaseTx = %v, want nil", err)
+	}
+
+	// Transfer lease to worker-b: CheckLease, VerifyLeaseTx, and Complete must
+	// all fail with ErrLeaseLost, and Complete must NOT invoke stage.Succeed!
+	if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", "run:parse").
+		Update("lease_owner", "worker-b").Error; err != nil {
+		t.Fatalf("steal lease: %v", err)
+	}
+	if err := workerA.CheckLease(ctx, "run:parse"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stolen CheckLease = %v, want ErrLeaseLost", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return workerA.VerifyLeaseTx(tx, ctx, "run:parse")
+	}); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stolen VerifyLeaseTx = %v, want ErrLeaseLost", err)
+	}
+	stage := &fakeStage{}
+	if err := workerA.Complete(ctx, "run:parse", stage); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stolen Complete = %v, want ErrLeaseLost", err)
+	}
+	if stage.succeeded != 0 {
+		t.Fatalf("Complete must verify/lock task_inbox BEFORE calling stage.Succeed, got succeeded=%d", stage.succeeded)
+	}
+}
+
+func TestRuntimeExpiredLeaseFailsCheckAndVerifyEvenWithMatchingOwner(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	workerA := NewRuntime(db, nil, time.Minute)
+	if claimed, err := workerA.Claim(ctx, "run:expire", "ingestion", 1); err != nil || !claimed {
+		t.Fatalf("workerA claim = (%v, %v)", claimed, err)
+	}
+	// Expire lease_until while keeping lease_owner unchanged.
+	expired := time.Now().Add(-time.Second)
+	if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", "run:expire").
+		Update("lease_until", &expired).Error; err != nil {
+		t.Fatalf("expire lease_until: %v", err)
+	}
+	if err := workerA.CheckLease(ctx, "run:expire"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expired CheckLease = %v, want ErrLeaseLost", err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return workerA.VerifyLeaseTx(tx, ctx, "run:expire")
+	}); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expired VerifyLeaseTx = %v, want ErrLeaseLost", err)
+	}
+	stage := &fakeStage{}
+	if err := workerA.Complete(ctx, "run:expire", stage); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("expired Complete = %v, want ErrLeaseLost", err)
+	}
+	if stage.succeeded != 0 {
+		t.Fatalf("expired Complete must not call stage.Succeed, got %d", stage.succeeded)
+	}
+}

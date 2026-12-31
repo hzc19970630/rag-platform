@@ -852,3 +852,151 @@ def test_p0_7_sse_unicode_separators_keepalive_revocation_progress_reconnect_and
             assert terr.value.code == "stream_incomplete"
 
     asyncio.run(run_async())
+
+
+def test_p1_20_openai_truncation_event_error_override_and_replay_retry_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    # 1. OpenAI chat_completions_stream rejects EOF without [DONE] with stream_incomplete (sync & async).
+    missing_done = (
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1",'
+        '"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+    ).encode("utf-8")
+
+    def missing_done_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=missing_done)
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(missing_done_handler)) as api:
+        seen = []
+        with pytest.raises(RagApiError) as err:
+            for chunk in api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]):
+                seen.append(chunk)
+        assert len(seen) == 1
+        assert err.value.code == "stream_incomplete"
+
+    # 2. OpenAI chat_completions_stream rejects truncated JSON fragment at EOF (ignore_eof_partial=False).
+    eof_partial = (
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1",'
+        '"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+        'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"cut'
+    ).encode("utf-8")
+
+    def eof_partial_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=eof_partial)
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(eof_partial_handler)) as api:
+        with pytest.raises(RagApiError) as err:
+            list(api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]))
+        assert err.value.code == "invalid_sse_event"
+
+    # 3. event: error overrides JSON type and preserves raw_type as code fallback (ask_stream & chat_completions_stream).
+    event_err_override = (
+        'event: error\ndata: {"type":"rate_limit_error","message":"too many requests"}\n\n'
+    ).encode("utf-8")
+
+    def event_err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=event_err_override)
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(event_err_handler)) as api:
+        with pytest.raises(RagApiError) as ask_err:
+            list(api.ask_stream("q", session_id="s1", request_id="req-e1"))
+        assert ask_err.value.code == "rate_limit_error"
+        assert "too many requests" in ask_err.value.message
+
+        with pytest.raises(RagApiError) as oai_err:
+            list(api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]))
+        assert oai_err.value.code == "rate_limit_error"
+        assert "too many requests" in oai_err.value.message
+
+    # 4. ask_stream replay uses max_retries=0 so 503s cap at 5 consecutive replay GETs (no retry amplification).
+    sync_post_calls = 0
+    sync_replay_calls = 0
+
+    def sync_replay_503(request: httpx.Request) -> httpx.Response:
+        nonlocal sync_post_calls, sync_replay_calls
+        if request.url.path.endswith("/sessions/s1/messages"):
+            sync_post_calls += 1
+            body = b'event: delta\ndata: {"request_id":"req-cap","sequence":1,"type":"delta","data":{"delta":"ok"}}\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+        sync_replay_calls += 1
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    with RagClient(
+        "http://test/api/v1",
+        "test-key",
+        max_retries=3,
+        retry_base_delay=0.001,
+        transport=httpx.MockTransport(sync_replay_503),
+    ) as api:
+        with pytest.raises(RagApiError) as cap_err:
+            list(api.ask_stream("q", session_id="s1", request_id="req-cap"))
+        assert cap_err.value.status == 503
+    assert sync_post_calls == 1
+    assert sync_replay_calls == 5
+
+    # 5. Async parity for all P1-20 invariants.
+    async def run_async() -> None:
+        async def noop_sleep(_: float) -> None:
+            return None
+
+        monkeypatch.setattr(asyncio, "sleep", noop_sleep)
+
+        async with AsyncRagClient(
+            "http://test/api/v1", "test-key", transport=httpx.MockTransport(missing_done_handler)
+        ) as api:
+            with pytest.raises(RagApiError) as err:
+                async for _ in api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]):
+                    pass
+            assert err.value.code == "stream_incomplete"
+
+        async with AsyncRagClient(
+            "http://test/api/v1", "test-key", transport=httpx.MockTransport(eof_partial_handler)
+        ) as api:
+            with pytest.raises(RagApiError) as err:
+                async for _ in api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]):
+                    pass
+            assert err.value.code == "invalid_sse_event"
+
+        async with AsyncRagClient(
+            "http://test/api/v1", "test-key", transport=httpx.MockTransport(event_err_handler)
+        ) as api:
+            with pytest.raises(RagApiError) as ask_err:
+                async for _ in api.ask_stream("q", session_id="s1", request_id="req-ae1"):
+                    pass
+            assert ask_err.value.code == "rate_limit_error"
+            assert "too many requests" in ask_err.value.message
+
+            with pytest.raises(RagApiError) as oai_err:
+                async for _ in api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]):
+                    pass
+            assert oai_err.value.code == "rate_limit_error"
+
+        async_post_calls = 0
+        async_replay_calls = 0
+
+        def async_replay_503(request: httpx.Request) -> httpx.Response:
+            nonlocal async_post_calls, async_replay_calls
+            if request.url.path.endswith("/sessions/s1/messages"):
+                async_post_calls += 1
+                body = b'event: delta\ndata: {"request_id":"req-acap","sequence":1,"type":"delta","data":{"delta":"ok"}}\n\n'
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            async_replay_calls += 1
+            return httpx.Response(503, json={"error": "unavailable"})
+
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            max_retries=3,
+            retry_base_delay=0.001,
+            transport=httpx.MockTransport(async_replay_503),
+        ) as api:
+            with pytest.raises(RagApiError) as cap_err:
+                async for _ in api.ask_stream("q", session_id="s1", request_id="req-acap"):
+                    pass
+            assert cap_err.value.status == 503
+        assert async_post_calls == 1
+        assert async_replay_calls == 5
+
+    asyncio.run(run_async())

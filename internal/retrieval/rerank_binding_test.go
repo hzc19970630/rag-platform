@@ -68,7 +68,7 @@ func TestRetrieveReranksWithTheKnowledgeBaseBinding(t *testing.T) {
 	reranker := &recordingModelReranker{}
 	service := NewService(Options{
 		DB: db, Reranker: reranker, RerankModels: staticRerankModel{model: "kb-rerank"},
-		Channels: []RecallChannel{emptyKeywordChannel{}}, Defaults: baseParams(),
+		Channels: []RecallChannel{fixedHitsChannel{name: ChannelKeyword, hits: degradeHits()}}, Defaults: baseParams(),
 	})
 	if _, err := service.Retrieve(context.Background(), authz.AuthorizationScope{
 		TenantID: "tenant-1", KnowledgeBaseIDs: []string{"kb-1"}, ACLVersion: "1",

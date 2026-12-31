@@ -895,3 +895,58 @@ func TestPurgeUploadSessionsHonorsLimit(t *testing.T) {
 		t.Fatalf("purge batch 2 = (%d, %v), want (1, nil)", purged, err)
 	}
 }
+
+type deferredAbortMultipart struct {
+	*memoryMultipart
+	abortErr error
+}
+
+func (f *deferredAbortMultipart) AbortMultipart(ctx context.Context, key, uploadID string) error {
+	if f.abortErr != nil {
+		return f.abortErr
+	}
+	return f.memoryMultipart.AbortMultipart(ctx, key, uploadID)
+}
+
+func TestCollectKnowledgeBaseUploadsTxDefersAbortUntilPostCommit(t *testing.T) {
+	service, db, multipart, principal := newUploadFixture(t, UploadSupport{PartSize: 4, MaxActivePerTenant: 5, MaxActivePerKB: 5})
+	ctx := context.Background()
+	if _, err := service.CreateUploadSession(ctx, principal, CreateUploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "a.txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: "kb-defer-1",
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	var abortFn func(context.Context) error
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		abortFn, err = service.CollectKnowledgeBaseUploadsTx(ctx, tx, "tenant-a", "kb-a")
+		if err != nil {
+			return err
+		}
+		if multipart.abortedCount() != 0 {
+			t.Fatalf("CollectKnowledgeBaseUploadsTx must not call AbortMultipart inside tx, got %d", multipart.abortedCount())
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("tx: %v", err)
+	}
+	if abortFn == nil {
+		t.Fatal("expected non-nil post-commit abort closure")
+	}
+	if err := abortFn(ctx); err != nil {
+		t.Fatalf("post-commit abortFn: %v", err)
+	}
+	if multipart.abortedCount() != 1 {
+		t.Fatalf("aborted count = %d, want 1", multipart.abortedCount())
+	}
+
+	// Ignorable storage errors (e.g. NoSuchUpload) do not fail post-commit cleanup.
+	service.uploads.Multipart = &deferredAbortMultipart{
+		memoryMultipart: multipart,
+		abortErr:        errors.New("NoSuchUpload: upload already finished"),
+	}
+	if err := abortFn(ctx); err != nil {
+		t.Fatalf("ignorable NoSuchUpload error should be swallowed, got %v", err)
+	}
+}

@@ -7,16 +7,22 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/rerank"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type staticRoutes map[string]modelregistry.ProviderRoute
@@ -95,20 +101,53 @@ func TestRoutingChatterDispatchesToTenantProvider(t *testing.T) {
 	}
 }
 
-func TestRoutingRerankerDispatchesAndSkipsOffline(t *testing.T) {
+func TestRoutingRerankerWrapsOfflineWhenRoutesPresentAndFallsBackSafely(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(writer, `{"results":[{"index":0,"relevance_score":0.9},{"index":1,"relevance_score":0.1}]}`)
+		_, _ = io.WriteString(writer, `{"results":[{"index":1,"relevance_score":0.95},{"index":0,"relevance_score":0.1}]}`)
 	}))
 	defer server.Close()
+
+	// Without routes, offline rerankers stay unwrapped.
+	unwrapped := newRoutingReranker(retrieval.NoopReranker{}, nil, 0)
+	if _, ok := unwrapped.(retrieval.ModelReranker); ok {
+		t.Fatal("nil routes must leave offline reranker unwrapped")
+	}
 
 	routes := staticRoutes{"tenant-rerank": {
 		ProviderID: "provider-2", Kind: modelregistry.ProviderKindOpenAICompatible,
 		BaseURL: server.URL, Model: "tenant-rerank", Capability: model.CapabilityRerank, UpdatedAt: time.Now(),
 	}}
-	reranker := newRoutingReranker(retrieval.LexicalReranker{}, routes, 0)
-	if _, ok := reranker.(retrieval.ModelReranker); ok {
-		t.Fatal("offline rerankers must not be wrapped; they ignore the resolved model")
+	candidates := []retrieval.Candidate{{ChunkID: "a", Content: "first"}, {ChunkID: "b", Content: "second"}}
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
+
+	// With routes present, NoopReranker AND LexicalReranker MUST be wrapped so
+	// tenant KB bindings route to the tenant provider, and unknown models fall
+	// back safely without panicking on a ModelReranker type assertion.
+	for _, fallback := range []retrieval.Reranker{retrieval.NoopReranker{}, retrieval.LexicalReranker{}} {
+		routed := newRoutingReranker(fallback, routes, 0)
+		mr, ok := routed.(retrieval.ModelReranker)
+		if !ok {
+			t.Fatalf("expected %s reranker to be wrapped when routes != nil", fallback.Name())
+		}
+		if routed.Name() != fallback.Name() {
+			t.Fatalf("wrapped reranker Name() = %q, want %q", routed.Name(), fallback.Name())
+		}
+		scored, err := mr.RerankWithModel(ctx, "tenant-rerank", "query", candidates)
+		if err != nil {
+			t.Fatalf("tenant rerank over %s fallback: %v", fallback.Name(), err)
+		}
+		if scored[0].ChunkID != "b" || scored[0].RerankScore == nil {
+			t.Fatalf("expected tenant provider to rank b first over %s fallback, got %+v", fallback.Name(), scored)
+		}
+		// ErrNotFound fallback must NOT panic when fallback does not implement ModelReranker.
+		fallbackOut, err := mr.RerankWithModel(ctx, "unregistered-model", "first", candidates)
+		if err != nil {
+			t.Fatalf("fallback on unknown model over %s: %v", fallback.Name(), err)
+		}
+		if len(fallbackOut) != 2 {
+			t.Fatalf("expected 2 candidates from %s fallback, got %d", fallback.Name(), len(fallbackOut))
+		}
 	}
 
 	remote, err := rerank.NewRemoteReranker(rerank.RemoteRerankerOptions{BaseURL: server.URL, Model: "deploy-rerank"})
@@ -116,14 +155,12 @@ func TestRoutingRerankerDispatchesAndSkipsOffline(t *testing.T) {
 		t.Fatalf("build deployment reranker: %v", err)
 	}
 	routed := newRoutingReranker(remote, routes, 0)
-	candidates := []retrieval.Candidate{{ChunkID: "a", Content: "first"}, {ChunkID: "b", Content: "second"}}
-	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
 	scored, err := routed.(retrieval.ModelReranker).RerankWithModel(ctx, "tenant-rerank", "query", candidates)
 	if err != nil {
 		t.Fatalf("rerank: %v", err)
 	}
-	if scored[0].ChunkID != "a" || scored[0].RerankScore == nil {
-		t.Fatalf("expected the provider to score the first candidate, got %+v", scored)
+	if scored[0].ChunkID != "b" || scored[0].RerankScore == nil {
+		t.Fatalf("expected the provider to score candidate b first, got %+v", scored)
 	}
 }
 
@@ -427,5 +464,206 @@ func TestAdapterCacheEvictionClosesIdleConnectionsAndOllamaHealthURLTrimsTrailin
 	}
 	if err := rc.Close(); err != nil {
 		t.Fatalf("routingChatter.Close: %v", err)
+	}
+}
+
+func TestOCRVisionModelFourHopWiring(t *testing.T) {
+	var seenModels []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		seenModels = append(seenModels, payload.Model)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"`+payload.Model+`","choices":[{"message":{"role":"assistant","content":"ocr text"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	}))
+	defer server.Close()
+
+	cfg := config.Config{
+		Chat: config.ChatConfig{
+			Source:         "remote",
+			BaseURL:        server.URL,
+			Model:          "deepseek-chat",
+			OCRVisionModel: "gpt-4o-mini",
+			MaxTokens:      256,
+			TimeoutSec:     5,
+		},
+		Rerank:    config.RerankConfig{Source: "none"},
+		Embedding: config.EmbeddingConfig{Source: "hash", Dimension: 64},
+	}
+
+	// Hop 1 & 2: NewChatter wires VisionModels into RemoteChatter, and
+	// routingChatter.SupportsVisionModel forwards model name to fallback.
+	chatter, err := NewChatter(cfg)
+	if err != nil {
+		t.Fatalf("NewChatter: %v", err)
+	}
+	routed := newRoutingChatter(chatter, staticRoutes{}, 5*time.Second)
+
+	// Missing tenant context -> fallback check must still honor deployment OCRVisionModel.
+	if !model.ChatterSupportsVisionFor(context.Background(), routed, "gpt-4o-mini") {
+		t.Fatal("expected deployment OCR_VISION_MODEL to support vision without tenant context")
+	}
+	// With tenant context but model not in tenant routes (ErrNotFound) -> fallback check must still honor it.
+	tenantCtx := tenantdb.WithTenant(context.Background(), "tenant-1")
+	if !model.ChatterSupportsVisionFor(tenantCtx, routed, "gpt-4o-mini") {
+		t.Fatal("expected deployment OCR_VISION_MODEL to support vision on ErrNotFound fallback")
+	}
+	// Non-vision primary chat model must stay false.
+	if model.ChatterSupportsVisionFor(tenantCtx, routed, "deepseek-chat") {
+		t.Fatal("expected non-vision primary chat model to report SupportsVision=false")
+	}
+
+	// Vision request targeting OCR_VISION_MODEL succeeds through Complete.
+	visionReq := model.ChatRequest{
+		Model: "gpt-4o-mini",
+		Query: "extract text",
+		Images: []model.ImagePart{{
+			MimeType: "image/png",
+			Content:  []byte{0x89, 0x50, 0x4e, 0x47},
+		}},
+	}
+	resp, err := routed.Complete(tenantCtx, visionReq)
+	if err != nil {
+		t.Fatalf("Complete with OCR_VISION_MODEL image request: %v", err)
+	}
+	if resp.Text != "ocr text" {
+		t.Fatalf("unexpected OCR response: %+v", resp)
+	}
+
+	// Same image request targeting non-vision model must be rejected before hitting upstream.
+	nonVisionReq := visionReq
+	nonVisionReq.Model = "deepseek-chat"
+	if _, err := routed.Complete(tenantCtx, nonVisionReq); err == nil {
+		t.Fatal("expected image request for non-vision chat model to be rejected")
+	}
+	if len(seenModels) != 1 || seenModels[0] != "gpt-4o-mini" {
+		t.Fatalf("expected only gpt-4o-mini upstream call, got %#v", seenModels)
+	}
+
+	// Hop 3 & 4: newModelRegistry registers/marks OCR_VISION_MODEL with SupportsVision=true
+	// and catalog exposes SupportsVision accurately.
+	db, err := gorm.Open(sqlite.Open("file:"+filepath.Join(t.TempDir(), "models.db")+"?_pragma=busy_timeout(5000)"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.ModelProvider{}, &models.ModelCatalogEntry{}); err != nil {
+		t.Fatalf("migrate model catalog tables: %v", err)
+	}
+	reg, err := newModelRegistry(db, cfg, "deepseek-chat", "none", "hash-v1", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("newModelRegistry: %v", err)
+	}
+	catalog, err := reg.ListCatalog(tenantCtx, "tenant-1")
+	if err != nil {
+		t.Fatalf("ListCatalog: %v", err)
+	}
+	foundVision := false
+	foundPrimary := false
+	for _, item := range catalog {
+		if item.Capability != model.CapabilityChat {
+			continue
+		}
+		if item.Model == "gpt-4o-mini" {
+			foundVision = true
+			if !item.SupportsVision {
+				t.Fatalf("expected catalog entry for OCR_VISION_MODEL to have SupportsVision=true, got %+v", item)
+			}
+		}
+		if item.Model == "deepseek-chat" {
+			foundPrimary = true
+			if item.SupportsVision {
+				t.Fatalf("expected primary non-vision model to have SupportsVision=false, got %+v", item)
+			}
+		}
+	}
+	if !foundVision || !foundPrimary {
+		t.Fatalf("expected both gpt-4o-mini and deepseek-chat in chat catalog, got %+v", catalog)
+	}
+
+	// When OCRVisionModel equals primary Chat.Model, empty-model fallback also supports vision,
+	// while unrelated text-only aliases stay SupportsVision=false (no global SupportsVision=true leak).
+	sameCfg := cfg
+	sameCfg.Chat.OCRVisionModel = sameCfg.Chat.Model
+	sameChatter, err := NewChatter(sameCfg)
+	if err != nil {
+		t.Fatalf("NewChatter same model: %v", err)
+	}
+	sameRouted := newRoutingChatter(sameChatter, staticRoutes{}, 5*time.Second)
+	if !model.ChatterSupportsVisionFor(tenantCtx, sameRouted, "") {
+		t.Fatal("expected empty model fallback to support vision when OCRVisionModel == Chat.Model")
+	}
+	if model.ChatterSupportsVisionFor(tenantCtx, sameRouted, "text-only-alias") {
+		t.Fatal("unrelated text-only alias must stay SupportsVision=false when OCRVisionModel == Chat.Model")
+	}
+
+	// L2: defaultProviderHealthURL for rerank strips /rerank and DashScope paths before appending /health.
+	if got := defaultProviderHealthURL(modelregistry.ProviderRoute{
+		Kind: modelregistry.ProviderKindOpenAICompatible, Capability: model.CapabilityRerank,
+		BaseURL: "https://api.jina.ai/v1/rerank/",
+	}); got != "https://api.jina.ai/v1/health" {
+		t.Fatalf("rerank health URL = %q, want https://api.jina.ai/v1/health", got)
+	}
+	if got := defaultProviderHealthURL(modelregistry.ProviderRoute{
+		Kind: modelregistry.ProviderKindOpenAICompatible, Capability: model.CapabilityRerank,
+		BaseURL: "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+	}); got != "https://dashscope.aliyuncs.com/api/v1/health" {
+		t.Fatalf("dashscope rerank health URL = %q, want https://dashscope.aliyuncs.com/api/v1/health", got)
+	}
+}
+
+func TestNewRerankerWiresProtocolFromConfigAndEnv(t *testing.T) {
+	var seenKeys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, ok := body["texts"]; ok {
+			seenKeys = append(seenKeys, "texts")
+		} else {
+			seenKeys = append(seenKeys, "documents")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `[{"index":0,"score":0.88}]`)
+	}))
+	defer server.Close()
+
+	// 1. Explicit cfg.Rerank.Protocol="tei".
+	rr, err := NewReranker(config.Config{
+		Rerank: config.RerankConfig{
+			Source:     "remote",
+			BaseURL:    server.URL + "/rerank",
+			Model:      "bge-reranker",
+			Protocol:   "tei",
+			TimeoutSec: 5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReranker with explicit protocol: %v", err)
+	}
+	if _, err := rr.Rerank(context.Background(), "query", []retrieval.Candidate{{ChunkID: "c1", Content: "doc"}}); err != nil {
+		t.Fatalf("rerank tei config: %v", err)
+	}
+
+	// 2. Empty cfg.Rerank.Protocol falls back to RERANK_PROTOCOL env var.
+	t.Setenv("RERANK_PROTOCOL", "tei")
+	rrEnv, err := NewReranker(config.Config{
+		Rerank: config.RerankConfig{
+			Source:     "remote",
+			BaseURL:    server.URL + "/rerank",
+			Model:      "bge-reranker",
+			TimeoutSec: 5,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewReranker with env protocol: %v", err)
+	}
+	if _, err := rrEnv.Rerank(context.Background(), "query", []retrieval.Candidate{{ChunkID: "c1", Content: "doc"}}); err != nil {
+		t.Fatalf("rerank tei env: %v", err)
+	}
+	if len(seenKeys) != 2 || seenKeys[0] != "texts" || seenKeys[1] != "texts" {
+		t.Fatalf("expected TEI texts payload in both calls, got %#v", seenKeys)
 	}
 }

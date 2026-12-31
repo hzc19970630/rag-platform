@@ -101,7 +101,10 @@ func (s *Service) processRelation(ctx context.Context, task Task) error {
 	if err := ValidateRelationStageTransition(run.Status, task.Stage); err != nil {
 		return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, err)
 	}
-	if err := s.runtime().Start(ctx, projectionStage{task: task, run: run}); err != nil {
+	if err := s.runtime().StartFenced(ctx, task.IdempotencyKey, projectionStage{task: task, run: run}); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+		}
 		return err
 	}
 	if s.timeout > 0 {
@@ -113,7 +116,7 @@ func (s *Service) processRelation(ctx context.Context, task Task) error {
 	var packages []ingestion.EvidencePackage
 	switch task.Stage {
 	case StageCollect:
-		packages, processErr = s.collectRelation(processCtx, run)
+		packages, processErr = s.collectRelation(processCtx, run, task.IdempotencyKey)
 	case StageExtract:
 		// A task enqueued before units existed only fans out the current packages
 		// into units; the stage row stays open until the last unit completes.
@@ -122,29 +125,36 @@ func (s *Service) processRelation(ctx context.Context, task Task) error {
 			processErr = apperror.Terminalf("no_evidence", "no current EvidencePackage is available for projection")
 		}
 	case StageFinalize:
-		processErr = s.finalizeRelation(processCtx, run)
+		processErr = s.finalizeRelationFenced(processCtx, run, task.IdempotencyKey)
 	}
-	if leaseLost() {
+	if leaseLost() || errors.Is(processErr, pipeline.ErrLeaseLost) {
 		return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
 	}
 	if processErr != nil {
 		terminal := apperror.IsTerminal(processErr)
-		if err := s.failStage(ctx, task, run, processErr); err != nil {
+		code, message := splitError(processErr)
+		if err := s.runtime().FailAndFinish(ctx, task.IdempotencyKey, projectionStage{task: task, run: run}, code, message, processErr, !terminal); err != nil {
+			if errors.Is(err, pipeline.ErrLeaseLost) {
+				return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+			}
 			return err
 		}
 		if terminal {
-			return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, processErr)
-		}
-		if err := s.runtime().RetainFailedInbox(ctx, task.IdempotencyKey, processErr.Error()); err != nil {
-			return err
+			return nil
 		}
 		retainOnReturn = true
 		return processErr
 	}
-	return s.runtime().Complete(ctx, task.IdempotencyKey, projectionStage{task: task, run: run, packages: packages, unitChunks: s.unitChunks})
+	if err := s.runtime().Complete(ctx, task.IdempotencyKey, projectionStage{task: task, run: run, packages: packages, unitChunks: s.unitChunks}); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+		}
+		return err
+	}
+	return nil
 }
 
-func (s *Service) collectRelation(ctx context.Context, run *models.ProjectionRun) ([]ingestion.EvidencePackage, error) {
+func (s *Service) collectRelation(ctx context.Context, run *models.ProjectionRun, leaseKey string) ([]ingestion.EvidencePackage, error) {
 	knowledgeBase, err := s.loadKnowledgeBase(ctx, run.TenantID, run.KnowledgeBaseID)
 	if err != nil {
 		return nil, apperror.Terminal("knowledge_base_missing", err)
@@ -165,6 +175,9 @@ func (s *Service) collectRelation(ctx context.Context, run *models.ProjectionRun
 	}
 	sourceHash := s.relationSourceHash(packages, knowledgeBase.ACLVersion)
 	err = tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := s.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
 		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
 			"source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
 			"model": s.relation.Model(), "prompt_version": s.relation.PromptVersion(),

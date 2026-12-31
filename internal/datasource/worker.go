@@ -35,13 +35,14 @@ var (
 )
 
 type cursorState struct {
-	ManifestHash         string   `json:"manifestHash,omitempty"`
-	Position             int      `json:"position"`
-	Phase                string   `json:"phase,omitempty"`
-	UnmappedKeys         []string `json:"unmappedKeys,omitempty"`
-	StartCursor          string   `json:"startCursor,omitempty"`
-	NextCursor           string   `json:"nextCursor,omitempty"`
-	LegalHeldExternalIDs []string `json:"legalHeldExternalIds,omitempty"`
+	ManifestHash         string            `json:"manifestHash,omitempty"`
+	Position             int               `json:"position"`
+	Phase                string            `json:"phase,omitempty"`
+	UnmappedKeys         []string          `json:"unmappedKeys,omitempty"`
+	StartCursor          string            `json:"startCursor,omitempty"`
+	NextCursor           string            `json:"nextCursor,omitempty"`
+	LegalHeldExternalIDs []string          `json:"legalHeldExternalIds,omitempty"`
+	PolicyBlockedItems   map[string]string `json:"policyBlockedItems,omitempty"`
 }
 
 type syncCounters struct {
@@ -83,18 +84,19 @@ func (w *Worker) SetFormatRegistry(registry formats.Registry) {
 }
 
 type syncExecution struct {
-	connector    models.Connector
-	run          models.SyncRun
-	state        cursorState
-	counters     syncCounters
-	summary      string
-	config       ConnectorConfig
-	credential   *Credentials
-	resolver     *tenantPrincipalResolver
-	rulesByKey   map[string][]ExternalACLRule
-	wildcardRule []ExternalACLRule
-	aclChanged   bool
-	unmappedSeen map[string]struct{}
+	connector          models.Connector
+	run                models.SyncRun
+	state              cursorState
+	counters           syncCounters
+	summary            string
+	config             ConnectorConfig
+	credential         *Credentials
+	resolver           *tenantPrincipalResolver
+	rulesByKey         map[string][]ExternalACLRule
+	wildcardRule       []ExternalACLRule
+	aclChanged         bool
+	unmappedSeen       map[string]struct{}
+	knownPolicyBlocked map[string]string
 }
 
 func (e *syncExecution) recordUnmapped(keys []string) {
@@ -208,12 +210,14 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 			Phase:                cursorPhaseItems,
 			StartCursor:          startCursor,
 			LegalHeldExternalIDs: exec.state.LegalHeldExternalIDs,
+			PolicyBlockedItems:   cloneStringMap(exec.state.PolicyBlockedItems),
 		}
 	}
 	if exec.state.Phase == "" {
 		exec.state.Phase = cursorPhaseItems
 	}
 	exec.counters.total = len(manifest.Items)
+	exec.knownPolicyBlocked = w.loadKnownPolicyBlocked(ctx, exec)
 
 	if exec.config.ACLMode != "" && exec.config.ACLMode != ACLModeKnowledgeBase {
 		resolver, err := loadTenantPrincipalResolver(ctx, w.db, exec.connector.TenantID)
@@ -467,6 +471,7 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 
 	mapping := mappings[item.ExternalID]
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && unchangedByMetadata(*mapping, item) {
+		delete(exec.state.PolicyBlockedItems, item.ExternalID)
 		if exec.config.ACLMode == ACLModeSourceItemACL && mapping.ACLHash != aclHash {
 			return w.syncItemACLOnly(ctx, exec, mapping, item.Version, itemGrants, aclHash, index)
 		}
@@ -492,6 +497,7 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 		return w.recordItemFailure(ctx, exec, index, item.ExternalID, err)
 	}
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && mapping.ContentHash == file.ContentHash {
+		delete(exec.state.PolicyBlockedItems, item.ExternalID)
 		if exec.config.ACLMode == ACLModeSourceItemACL && mapping.ACLHash != aclHash {
 			return w.syncItemACLOnly(ctx, exec, mapping, item.Version, itemGrants, aclHash, index)
 		}
@@ -521,9 +527,86 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 			}
 			return fmt.Errorf("ingest manifest item %q: %w", item.ExternalID, err)
 		}
+		if errors.Is(err, apperror.ErrLegalHoldActive) || errors.Is(err, apperror.ErrDLPBlocked) {
+			return w.recordPolicyBlockedItem(ctx, exec, mapping, item, file.ContentHash, itemGrants, aclHash, index, err)
+		}
 		return w.recordItemFailure(ctx, exec, index, item.ExternalID, err)
 	}
 	return w.persistSyncedMapping(ctx, exec, item, filename, file.ContentHash, aclHash, itemGrants, result, index, mapping, mappings)
+}
+
+func (w *Worker) recordPolicyBlockedItem(
+	ctx context.Context,
+	exec *syncExecution,
+	mapping *models.ConnectorItem,
+	item ManifestItem,
+	contentHash string,
+	itemGrants []resolvedGrant,
+	aclHash string,
+	index int,
+	ingestErr error,
+) error {
+	fp := policyBlockFingerprint(item.Version, contentHash)
+	if exec.state.PolicyBlockedItems == nil {
+		exec.state.PolicyBlockedItems = map[string]string{}
+	}
+	if fp != "" {
+		exec.state.PolicyBlockedItems[item.ExternalID] = fp
+	}
+	alreadyKnown := fp != "" && exec.knownPolicyBlocked[item.ExternalID] == fp
+	if alreadyKnown {
+		exec.counters.skipped++
+		slog.Info("datasource worker skipping already-known policy-blocked item update",
+			"tenant_id", exec.connector.TenantID,
+			"connector_id", exec.connector.ID,
+			"run_id", exec.run.ID,
+			"external_id", item.ExternalID)
+	} else {
+		exec.counters.failed++
+		exec.summary = appendSummary(exec.summary, item.ExternalID, ingestErr)
+	}
+	exec.state.Position = index + 1
+
+	reconcileACL := mapping != nil &&
+		mapping.Status == ItemActive &&
+		mapping.DocumentID != nil &&
+		*mapping.DocumentID != "" &&
+		exec.config.ACLMode == ACLModeSourceItemACL &&
+		mapping.ACLHash != aclHash
+	if !reconcileACL {
+		return w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary)
+	}
+
+	now := time.Now().UTC()
+	var changed bool
+	err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+		var aclErr error
+		changed, aclErr = reconcileDocumentSourceACLsTx(tx, exec.connector.TenantID, exec.connector.KnowledgeBaseID, exec.connector.ID, *mapping.DocumentID, itemGrants, now)
+		if aclErr != nil {
+			return aclErr
+		}
+		if err := tenantdb.MustScoped(tx, exec.connector.TenantID).
+			Model(&models.ConnectorItem{}).
+			Where("id = ?", mapping.ID).
+			Updates(map[string]any{"acl_hash": aclHash, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary)
+	})
+	if err != nil {
+		if errors.Is(err, errSyncLeaseLost) {
+			return err
+		}
+		return fmt.Errorf("reconcile acl on policy-blocked item %q: %w", item.ExternalID, err)
+	}
+	if changed {
+		exec.aclChanged = true
+		if w.ingestion != nil && *mapping.DocumentID != "" {
+			w.ingestion.SyncDocumentIndex(ctx, exec.connector.TenantID, *mapping.DocumentID)
+		}
+	}
+	mapping.ACLHash = aclHash
+	return nil
 }
 
 func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mapping *models.ConnectorItem, remoteVersion string, grants []resolvedGrant, aclHash string, index int) error {
@@ -638,6 +721,7 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 	} else {
 		exec.counters.updated++
 	}
+	delete(exec.state.PolicyBlockedItems, item.ExternalID)
 	exec.state.Position = index + 1
 	var aclChanged bool
 	err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
@@ -677,6 +761,56 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 	stored := row
 	mappings[item.ExternalID] = &stored
 	return nil
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func policyBlockFingerprint(version, contentHash string) string {
+	v := strings.TrimSpace(version)
+	h := strings.TrimSpace(contentHash)
+	if v != "" && h != "" {
+		return v + ":" + h
+	}
+	if h != "" {
+		return h
+	}
+	return v
+}
+
+func (w *Worker) loadKnownPolicyBlocked(ctx context.Context, exec *syncExecution) map[string]string {
+	known := map[string]string{}
+	if w.db != nil {
+		var prev models.SyncRun
+		err := tenantdb.MustScoped(w.db.WithContext(ctx), exec.connector.TenantID).
+			Select("cursor").
+			Where("connector_id = ? AND id <> ? AND status IN ?",
+				exec.connector.ID, exec.run.ID, []string{StatusSucceeded, StatusPartial, StatusFailed}).
+			Order("finished_at DESC, created_at DESC, id DESC").
+			First(&prev).Error
+		if err == nil {
+			prevState := decodeCursor(prev.Cursor)
+			for id, fp := range prevState.PolicyBlockedItems {
+				if trimmedID, trimmedFP := strings.TrimSpace(id), strings.TrimSpace(fp); trimmedID != "" && trimmedFP != "" {
+					known[trimmedID] = trimmedFP
+				}
+			}
+		}
+	}
+	for id, fp := range exec.state.PolicyBlockedItems {
+		if trimmedID, trimmedFP := strings.TrimSpace(id), strings.TrimSpace(fp); trimmedID != "" && trimmedFP != "" {
+			known[trimmedID] = trimmedFP
+		}
+	}
+	return known
 }
 
 func (w *Worker) loadKnownLegalHeld(ctx context.Context, exec *syncExecution) map[string]struct{} {
@@ -876,6 +1010,7 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			return fmt.Errorf("tombstone connector item %q: %w", mapping.ExternalID, err)
 		}
 		delete(stillHeld, mapping.ExternalID)
+		delete(exec.state.PolicyBlockedItems, mapping.ExternalID)
 		exec.counters.deleted++
 		mapping.Status = ItemTombstoned
 		if sourceACLDeleted || exec.config.ACLMode == ACLModeSourceItemACL {
@@ -1085,11 +1220,19 @@ func (w *Worker) supportedFilename(name string) bool {
 }
 
 // terminalIngestError separates item-level rejections from infrastructure
-// failures. A quota or validation error will not resolve on retry, but a
-// database or object-storage error should abort the attempt and preserve the
-// cursor for a later retry.
+// failures. A quota, policy/legal-hold, or validation error will not resolve
+// on retry, but a database or object-storage error should abort the attempt
+// and preserve the cursor for a later retry.
 func terminalIngestError(err error) bool {
-	if errors.Is(err, apperror.ErrQuotaExceeded) || errors.Is(err, apperror.ErrNotFound) || errors.Is(err, apperror.ErrForbidden) {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, apperror.ErrQuotaExceeded) ||
+		errors.Is(err, apperror.ErrNotFound) ||
+		errors.Is(err, apperror.ErrForbidden) ||
+		errors.Is(err, apperror.ErrLegalHoldActive) ||
+		errors.Is(err, apperror.ErrDLPBlocked) ||
+		apperror.IsTerminal(err) {
 		return true
 	}
 	message := err.Error()

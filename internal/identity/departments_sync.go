@@ -92,6 +92,66 @@ func (s *Service) ListIdentityGroups(ctx context.Context, principal authz.Princi
 	return out, nil
 }
 
+// retainUsersBySiblingSCIMGroupsTx returns, for each department in depts, the
+// set of user IDs still granted that department through any surviving sibling
+// SCIM group (id <> excludeGroupID) in the tenant.
+func retainUsersBySiblingSCIMGroupsTx(tx *gorm.DB, tenantID, excludeGroupID string, depts []models.Department) (map[string]map[string]struct{}, error) {
+	retained := make(map[string]map[string]struct{}, len(depts))
+	if len(depts) == 0 || !tx.Migrator().HasTable(&models.SCIMGroup{}) || !tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+		return retained, nil
+	}
+	var otherGroups []models.SCIMGroup
+	q := tx.Where("tenant_id = ?", tenantID)
+	if excludeGroupID != "" {
+		q = q.Where("id <> ?", excludeGroupID)
+	}
+	if err := q.Find(&otherGroups).Error; err != nil {
+		return nil, fmt.Errorf("load sibling scim groups: %w", err)
+	}
+	if len(otherGroups) == 0 {
+		return retained, nil
+	}
+	deptIDsByKey := make(map[string][]string, len(depts))
+	for _, dept := range depts {
+		if key := normalizeGroupKey(dept.ExternalGroupKey); key != "" {
+			deptIDsByKey[key] = append(deptIDsByKey[key], dept.ID)
+		}
+	}
+	groupToDeptIDs := make(map[string][]string)
+	matchedGroupIDs := make([]string, 0)
+	for _, g := range otherGroups {
+		seenDept := make(map[string]struct{})
+		for _, cand := range scimGroupKeyCandidates(g) {
+			for _, deptID := range deptIDsByKey[cand] {
+				if _, dup := seenDept[deptID]; dup {
+					continue
+				}
+				seenDept[deptID] = struct{}{}
+				groupToDeptIDs[g.ID] = append(groupToDeptIDs[g.ID], deptID)
+			}
+		}
+		if len(groupToDeptIDs[g.ID]) > 0 {
+			matchedGroupIDs = append(matchedGroupIDs, g.ID)
+		}
+	}
+	if len(matchedGroupIDs) == 0 {
+		return retained, nil
+	}
+	var members []models.SCIMGroupMember
+	if err := tx.Where("tenant_id = ? AND group_id IN ?", tenantID, matchedGroupIDs).Find(&members).Error; err != nil {
+		return nil, fmt.Errorf("load retained scim group members: %w", err)
+	}
+	for _, m := range members {
+		for _, deptID := range groupToDeptIDs[m.GroupID] {
+			if retained[deptID] == nil {
+				retained[deptID] = make(map[string]struct{})
+			}
+			retained[deptID][m.UserID] = struct{}{}
+		}
+	}
+	return retained, nil
+}
+
 // cleanupDetachedSCIMDepartmentsTx removes SCIM-managed department memberships
 // from any department that previously matched a SCIM group's displayName or
 // externalId before a rename/update and no longer matches the updated group
@@ -133,46 +193,18 @@ func cleanupDetachedSCIMDepartmentsTx(tx *gorm.DB, tenantID string, previous, cu
 	if len(detached) == 0 {
 		return false, nil
 	}
-	var otherGroups []models.SCIMGroup
-	if tx.Migrator().HasTable(&models.SCIMGroup{}) {
-		if err := tx.Where("tenant_id = ? AND id <> ?", tenantID, current.ID).Find(&otherGroups).Error; err != nil {
-			return false, fmt.Errorf("load sibling scim groups for rename cleanup: %w", err)
-		}
+	retainedByDept, err := retainUsersBySiblingSCIMGroupsTx(tx, tenantID, current.ID, detached)
+	if err != nil {
+		return false, err
 	}
 	changed := false
 	for _, dept := range detached {
-		deptKey := normalizeGroupKey(dept.ExternalGroupKey)
-		var matchingGroupIDs []string
-		for _, g := range otherGroups {
-			for _, cand := range scimGroupKeyCandidates(g) {
-				if cand == deptKey {
-					matchingGroupIDs = append(matchingGroupIDs, g.ID)
-					break
-				}
-			}
-		}
-		if len(matchingGroupIDs) == 0 {
-			res := tx.Where("tenant_id = ? AND department_id = ? AND source = ?", tenantID, dept.ID, models.DepartmentSourceSCIM).
-				Delete(&models.DepartmentMember{})
-			if res.Error != nil {
-				return false, fmt.Errorf("clear detached scim department members: %w", res.Error)
-			}
-			if res.RowsAffected > 0 {
-				changed = true
-			}
-			continue
-		}
-		var keepUsers []string
-		if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
-			if err := tx.Model(&models.SCIMGroupMember{}).
-				Where("tenant_id = ? AND group_id IN ?", tenantID, matchingGroupIDs).
-				Distinct("user_id").
-				Pluck("user_id", &keepUsers).Error; err != nil {
-				return false, fmt.Errorf("load retained scim group members: %w", err)
-			}
-		}
 		q := tx.Where("tenant_id = ? AND department_id = ? AND source = ?", tenantID, dept.ID, models.DepartmentSourceSCIM)
-		if len(keepUsers) > 0 {
+		if keep := retainedByDept[dept.ID]; len(keep) > 0 {
+			keepUsers := make([]string, 0, len(keep))
+			for uid := range keep {
+				keepUsers = append(keepUsers, uid)
+			}
 			q = q.Where("user_id NOT IN ?", keepUsers)
 		}
 		res := q.Delete(&models.DepartmentMember{})
@@ -250,22 +282,40 @@ func syncSCIMGroupToDepartmentsTx(tx *gorm.DB, tenantID string, group models.SCI
 	for _, key := range scimGroupKeyCandidates(group) {
 		candSet[key] = struct{}{}
 	}
+	matchedDepts := make([]models.Department, 0, 2)
 	matchedDeptIDs := make([]string, 0, 2)
 	for _, dept := range boundDepts {
 		if _, ok := candSet[normalizeGroupKey(dept.ExternalGroupKey)]; ok {
+			matchedDepts = append(matchedDepts, dept)
 			matchedDeptIDs = append(matchedDeptIDs, dept.ID)
 		}
 	}
-	if len(matchedDeptIDs) == 0 {
+	if len(matchedDepts) == 0 {
 		return changed, nil
 	}
+	retainedByDept, err := retainUsersBySiblingSCIMGroupsTx(tx, tenantID, group.ID, matchedDepts)
+	if err != nil {
+		return false, err
+	}
 	if deleted {
-		res := tx.Where("tenant_id = ? AND department_id IN ? AND source = ?", tenantID, matchedDeptIDs, models.DepartmentSourceSCIM).
-			Delete(&models.DepartmentMember{})
-		if res.Error != nil {
-			return false, fmt.Errorf("clear scim department members on group delete: %w", res.Error)
+		for _, dept := range matchedDepts {
+			q := tx.Where("tenant_id = ? AND department_id = ? AND source = ?", tenantID, dept.ID, models.DepartmentSourceSCIM)
+			if keep := retainedByDept[dept.ID]; len(keep) > 0 {
+				keepUsers := make([]string, 0, len(keep))
+				for uid := range keep {
+					keepUsers = append(keepUsers, uid)
+				}
+				q = q.Where("user_id NOT IN ?", keepUsers)
+			}
+			res := q.Delete(&models.DepartmentMember{})
+			if res.Error != nil {
+				return false, fmt.Errorf("clear scim department members on group delete: %w", res.Error)
+			}
+			if res.RowsAffected > 0 {
+				changed = true
+			}
 		}
-		return changed || res.RowsAffected > 0, nil
+		return changed, nil
 	}
 
 	nextSet := make(map[string]struct{}, len(nextMemberIDs))
@@ -277,26 +327,31 @@ func syncSCIMGroupToDepartmentsTx(tx *gorm.DB, tenantID string, group models.SCI
 		return false, fmt.Errorf("load department members for scim sync: %w", err)
 	}
 	existingByDeptUser := make(map[string]string, len(existing))
-	staleUserSet := make(map[string]struct{})
-	staleUserIDs := make([]string, 0)
+	staleByDept := make(map[string][]string, len(matchedDeptIDs))
 	for _, row := range existing {
 		existingByDeptUser[row.DepartmentID+"|"+row.UserID] = row.Source
 		if row.Source == models.DepartmentSourceSCIM {
-			if _, keep := nextSet[row.UserID]; !keep {
-				if _, seen := staleUserSet[row.UserID]; !seen {
-					staleUserSet[row.UserID] = struct{}{}
-					staleUserIDs = append(staleUserIDs, row.UserID)
-				}
+			_, inNext := nextSet[row.UserID]
+			_, inSibling := retainedByDept[row.DepartmentID][row.UserID]
+			if !inNext && !inSibling {
+				staleByDept[row.DepartmentID] = append(staleByDept[row.DepartmentID], row.UserID)
 			}
 		}
 	}
-	if len(staleUserIDs) > 0 {
-		if err := tx.Where("tenant_id = ? AND department_id IN ? AND user_id IN ? AND source = ?",
-			tenantID, matchedDeptIDs, staleUserIDs, models.DepartmentSourceSCIM).
-			Delete(&models.DepartmentMember{}).Error; err != nil {
-			return false, fmt.Errorf("remove stale scim department members: %w", err)
+	for _, deptID := range matchedDeptIDs {
+		staleUserIDs := staleByDept[deptID]
+		if len(staleUserIDs) == 0 {
+			continue
 		}
-		changed = true
+		res := tx.Where("tenant_id = ? AND department_id = ? AND user_id IN ? AND source = ?",
+			tenantID, deptID, staleUserIDs, models.DepartmentSourceSCIM).
+			Delete(&models.DepartmentMember{})
+		if res.Error != nil {
+			return false, fmt.Errorf("remove stale scim department members: %w", res.Error)
+		}
+		if res.RowsAffected > 0 {
+			changed = true
+		}
 	}
 	toInsert := make([]models.DepartmentMember, 0, len(nextMemberIDs)*len(matchedDeptIDs))
 	for _, deptID := range matchedDeptIDs {
@@ -334,27 +389,26 @@ func (s *Service) syncUserDepartmentsFromGroups(ctx context.Context, tenantID, u
 		Find(&boundDepts).Error; err != nil {
 		return fmt.Errorf("load bound departments for %s sync: %w", source, err)
 	}
-	if len(boundDepts) == 0 {
-		return nil
-	}
-	groupKeySet := make(map[string]struct{}, len(groups)*2)
-	for _, raw := range groups {
-		norm := normalizeGroupKey(raw)
-		if norm == "" {
-			continue
-		}
-		groupKeySet[norm] = struct{}{}
-		// Extract CN from LDAP DN (e.g. "cn=risk-team,ou=groups,dc=corp" -> "risk-team").
-		if strings.HasPrefix(norm, "cn=") {
-			if comma := strings.IndexByte(norm, ','); comma > 3 {
-				groupKeySet[strings.TrimSpace(norm[3:comma])] = struct{}{}
+	matchedSet := make(map[string]struct{}, 4)
+	if len(boundDepts) > 0 {
+		groupKeySet := make(map[string]struct{}, len(groups)*2)
+		for _, raw := range groups {
+			norm := normalizeGroupKey(raw)
+			if norm == "" {
+				continue
+			}
+			groupKeySet[norm] = struct{}{}
+			// Extract CN from LDAP DN (e.g. "cn=risk-team,ou=groups,dc=corp" -> "risk-team").
+			if strings.HasPrefix(norm, "cn=") {
+				if comma := strings.IndexByte(norm, ','); comma > 3 {
+					groupKeySet[strings.TrimSpace(norm[3:comma])] = struct{}{}
+				}
 			}
 		}
-	}
-	matchedSet := make(map[string]struct{}, 4)
-	for _, dept := range boundDepts {
-		if _, ok := groupKeySet[normalizeGroupKey(dept.ExternalGroupKey)]; ok {
-			matchedSet[dept.ID] = struct{}{}
+		for _, dept := range boundDepts {
+			if _, ok := groupKeySet[normalizeGroupKey(dept.ExternalGroupKey)]; ok {
+				matchedSet[dept.ID] = struct{}{}
+			}
 		}
 	}
 

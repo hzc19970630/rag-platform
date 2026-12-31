@@ -541,4 +541,69 @@ describe("streamAnswer", () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain("/requests/req%2F123%3Fx%3D1/cancel");
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe("POST");
   });
+
+  it("re-throws postError without emitting not_found when replay returns an SSE error(not_found) frame at sequence 0", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("Bad Gateway", { status: 502, statusText: "Bad Gateway" }))
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(0, "error", { code: "not_found", message: "request not found" }),
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    const err = await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-sse-404",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0, 0],
+      onEvent: (event) => events.push(event),
+    }).catch((cause: unknown) => cause);
+
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(502);
+    expect(events).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("delivers non-error events with sequence=0 and clears postError after forward progress", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("transient drop"))
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(0, "status", { state: "QUEUED" }),
+          eventBlock(1, "delta", { delta: "Hello" }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "not_found", message: "evicted" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    const err = await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-seq0",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0, 0],
+      onEvent: (event) => events.push(event),
+    }).catch((cause: unknown) => cause);
+
+    // sequence=0 status event was NOT dropped, and because sequence advanced to 1,
+    // postError was cleared so the later 404 surfaces as 404 (not the old TypeError).
+    expect(events.map((e) => ({ seq: e.sequence, type: e.type }))).toEqual([
+      { seq: 0, type: "status" },
+      { seq: 1, type: "delta" },
+    ]);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(404);
+  });
 });

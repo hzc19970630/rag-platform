@@ -287,17 +287,28 @@ class AsyncRagClient:
                 return False
             seq = _coerce_sequence(event.get("sequence"))
             event_type = event.get("type")
-            if event_type != "error" and seq > 0 and seq <= last_sequence:
+            if event_type == "error":
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                err_val = event.get("error")
+                err_code = ""
+                err_msg = ""
+                if isinstance(err_val, str) and err_val:
+                    err_code = err_val
+                elif isinstance(err_val, dict):
+                    err_code = str(err_val.get("code") or err_val.get("type") or "")
+                    err_msg = str(err_val.get("message") or "")
+                code = str(data.get("code") or event.get("code") or err_code or "error")
+                message = str(data.get("message") or event.get("message") or err_msg or "")
+                if code == "tail_timeout":
+                    if seq > last_sequence:
+                        last_sequence = seq
+                    tail_timeout = True
+                    return False
+                raise RagApiError(0, code, message)
+            if seq > 0 and seq <= last_sequence:
                 return False
             if seq > last_sequence:
                 last_sequence = seq
-            if event_type == "error":
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                code = str(data.get("code") or "error")
-                if code == "tail_timeout":
-                    tail_timeout = True
-                    return False
-                raise RagApiError(0, code, str(data.get("message") or ""))
             if event_type == "complete":
                 complete = True
             return True
@@ -335,6 +346,7 @@ class AsyncRagClient:
                     "events",
                     params={"stream": "1", "after": str(before)},
                     extra_headers=extra_headers,
+                    max_retries=0,
                     request_id=request_id,
                 ):
                     if process(event):
@@ -526,7 +538,12 @@ class AsyncRagClient:
             body["max_tokens"] = max_tokens
         if rag_options is not None:
             body["rag_options"] = rag_options
-        async for event in self._stream_iter("chat_completions", json=body):
+        async for event in self._stream_iter(
+            "chat_completions",
+            json=body,
+            ignore_eof_partial=False,
+            require_done=True,
+        ):
             _raise_if_openai_stream_error(event)
             yield event
 
@@ -585,6 +602,9 @@ class AsyncRagClient:
         json: Any = None,
         params: dict[str, str] | None = None,
         extra_headers: dict[str, str] | None = None,
+        max_retries: int | None = None,
+        ignore_eof_partial: bool = True,
+        require_done: bool = False,
         **path_args: str,
     ) -> AsyncIterator[dict[str, Any]]:
         method, path = OPERATIONS[operation]
@@ -594,8 +614,9 @@ class AsyncRagClient:
         headers = self._headers("text/event-stream", has_body=has_body)
         if extra_headers:
             headers.update(extra_headers)
+        effective_retries = self._max_retries if max_retries is None else max(0, int(max_retries))
         retryable = normalized_method in _RETRYABLE_METHODS
-        max_attempts = (self._max_retries + 1) if retryable else 1
+        max_attempts = (effective_retries + 1) if retryable else 1
 
         for attempt in range(max_attempts):
             retry_wait: float | None = None
@@ -628,7 +649,11 @@ class AsyncRagClient:
                                 f"expected an event stream, got {content_type!r}",
                             )
                         stream_started = True
-                        async for event in _aiter_sse(_aiter_sse_lines_from_bytes(response.aiter_bytes())):
+                        async for event in _aiter_sse(
+                            _aiter_sse_lines_from_bytes(response.aiter_bytes()),
+                            ignore_eof_partial=ignore_eof_partial,
+                            require_done=require_done,
+                        ):
                             yield event
                         return
             except httpx.TransportError:
@@ -675,10 +700,16 @@ async def _aiter_sse_lines_from_bytes(chunks: AsyncIterator[bytes]) -> AsyncIter
         yield line
 
 
-async def _aiter_sse(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]:
+async def _aiter_sse(
+    lines: AsyncIterator[str],
+    *,
+    ignore_eof_partial: bool = True,
+    require_done: bool = False,
+) -> AsyncIterator[dict[str, Any]]:
     data: list[str] = []
     event_type: str | None = None
     event_id: str | None = None
+    saw_done = False
     async for raw_line in lines:
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if line == "":
@@ -687,6 +718,7 @@ async def _aiter_sse(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]
                 data = []
                 trimmed = payload.strip()
                 if trimmed == "[DONE]":
+                    saw_done = True
                     return
                 if trimmed:
                     yield _decode_event(payload, event_type=event_type, event_id=event_id)
@@ -704,9 +736,17 @@ async def _aiter_sse(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]
     if data:
         payload = "\n".join(data)
         trimmed = payload.strip()
-        if trimmed and trimmed != "[DONE]":
+        if trimmed == "[DONE]":
+            saw_done = True
+        elif trimmed:
             try:
                 yield _decode_event(payload, event_type=event_type, event_id=event_id)
             except RagApiError as err:
-                if err.code != "invalid_sse_event":
+                if not ignore_eof_partial or err.code != "invalid_sse_event":
                     raise
+    if require_done and not saw_done:
+        raise RagApiError(
+            0,
+            "stream_incomplete",
+            "OpenAI completion stream ended before [DONE]",
+        )

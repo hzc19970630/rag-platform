@@ -3,7 +3,9 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -37,8 +39,12 @@ func enterAnswerTail(registry *observability.Registry) func() {
 
 // tailAnswerStream replays persisted events until a terminal event arrives or
 // the tail budget is spent. Every event is already durable, so a reconnect
-// resumes from the last sequence without re-running the answer.
-func tailAnswerStream(ctx context.Context, service *conversation.Service, principal authz.Principal, requestID string, after int, cfg config.Config, stream *sseStream, registry *observability.Registry) {
+// resumes from the last sequence without re-running the answer. When
+// subscribeLive is true (fresh POST, requeued retry, or stream=1 from after=0)
+// and Redis Pub/Sub live deltas are available, ephemeral EventDelta frames are
+// streamed immediately for low time-to-first-token while DB delta rows are
+// deduplicated and any lagged/dropped trailing suffix is reconciled seamlessly.
+func tailAnswerStream(ctx context.Context, service *conversation.Service, principal authz.Principal, requestID string, after int, subscribeLive bool, cfg config.Config, stream *sseStream, registry *observability.Registry) {
 	defer enterAnswerTail(registry)()
 	poll := time.Duration(cfg.Answer.PollIntervalMS) * time.Millisecond
 	if poll <= 0 {
@@ -47,6 +53,52 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 	tailTimeout := time.Duration(cfg.Answer.TailTimeoutSec) * time.Second
 	if tailTimeout <= 0 {
 		tailTimeout = 180 * time.Second
+	}
+	var (
+		liveDeltas         <-chan string
+		stopLive           func()
+		receivedLiveDeltas bool
+		emittedDBDeltas    bool
+		streamedLiveText   strings.Builder
+		dbDeltaText        strings.Builder
+	)
+	if subscribeLive {
+		var ok bool
+		liveDeltas, stopLive, ok = service.SubscribeLiveDeltas(ctx, principal.TenantID, requestID)
+		if ok {
+			defer stopLive()
+		}
+	}
+	emitLiveChunk := func(chunk string) error {
+		if chunk == "" || emittedDBDeltas {
+			return nil
+		}
+		receivedLiveDeltas = true
+		streamedLiveText.WriteString(chunk)
+		return stream.emit(conversation.Event{
+			EventID:   fmt.Sprintf("%s:%d", requestID, after),
+			RequestID: requestID,
+			Sequence:  0,
+			Type:      conversation.EventDelta,
+			Data:      map[string]any{"delta": chunk},
+		})
+	}
+	drainLiveDeltas := func() bool {
+		for liveDeltas != nil && !emittedDBDeltas {
+			select {
+			case chunk, ok := <-liveDeltas:
+				if !ok {
+					liveDeltas = nil
+					return true
+				}
+				if err := emitLiveChunk(chunk); err != nil {
+					return false
+				}
+			default:
+				return true
+			}
+		}
+		return true
 	}
 	deadline := time.Now().Add(tailTimeout)
 	for {
@@ -61,7 +113,43 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 			_ = stream.emit(conversation.Event{RequestID: requestID, Type: conversation.EventError, Data: sseErrorData(err)})
 			return
 		}
+		if len(events) > 0 && !drainLiveDeltas() {
+			return
+		}
 		for _, event := range events {
+			if event.Type == conversation.EventDelta {
+				if !drainLiveDeltas() {
+					return
+				}
+				chunk, _ := event.Data["delta"].(string)
+				dbDeltaText.WriteString(chunk)
+				if receivedLiveDeltas {
+					dbAll := dbDeltaText.String()
+					liveAll := streamedLiveText.String()
+					if strings.HasPrefix(dbAll, liveAll) && len(dbAll) > len(liveAll) {
+						suffix := dbAll[len(liveAll):]
+						suffixEvent := conversation.Event{
+							EventID:   event.EventID,
+							RequestID: event.RequestID,
+							Sequence:  event.Sequence,
+							Type:      conversation.EventDelta,
+							Data:      map[string]any{"delta": suffix},
+						}
+						if err := stream.emit(suffixEvent); err != nil {
+							return
+						}
+						streamedLiveText.WriteString(suffix)
+						emittedDBDeltas = true
+					}
+					after = event.Sequence
+					continue
+				}
+				emittedDBDeltas = true
+			} else if event.Type == conversation.EventAnswer || event.Type == conversation.EventComplete {
+				if !drainLiveDeltas() {
+					return
+				}
+			}
 			if err := stream.emit(event); err != nil {
 				return
 			}
@@ -77,10 +165,35 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 			}})
 			return
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(poll):
+		timer := time.NewTimer(poll)
+	waitPoll:
+		for {
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			case chunk, ok := <-liveDeltas:
+				if !ok {
+					liveDeltas = nil
+					continue
+				}
+				if err := emitLiveChunk(chunk); err != nil {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					return
+				}
+			case <-timer.C:
+				break waitPoll
+			}
 		}
 	}
 }

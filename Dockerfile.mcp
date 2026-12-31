@@ -2,12 +2,13 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6a
 ARG TARGETOS
 ARG TARGETARCH
 ARG GOPROXY=https://goproxy.cn,direct
+ARG GOSUMDB=sum.golang.org
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN GOPROXY=${GOPROXY} go mod download
+RUN GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB} go mod download
 COPY . .
 RUN LDFLAGS="-buildid= -X github.com/hzc19970630/rag-platform/internal/buildinfo.Version=${VERSION} -X github.com/hzc19970630/rag-platform/internal/buildinfo.Commit=${COMMIT} -X github.com/hzc19970630/rag-platform/internal/buildinfo.Date=${BUILD_DATE}" && \
     BUILD_OS="${TARGETOS:-linux}" && \

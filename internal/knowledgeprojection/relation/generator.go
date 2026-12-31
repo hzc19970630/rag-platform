@@ -2,6 +2,7 @@ package relation
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,11 +12,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/evidence"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
+	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 )
 
@@ -28,6 +32,14 @@ const (
 	defaultRelationCharsPerCall = 1500
 )
 
+// BudgetGovernance enforces tenant/KB model budgets and records token usage
+// for relation extraction LLM calls.
+type BudgetGovernance interface {
+	CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
+	ReleaseBudgetReservation(ctx context.Context, tenantID, knowledgeBaseID, requestID string)
+}
+
 // Extractor is the Relation Projection generator. It asks the configured chat
 // adapter for RelationProjectionPackageV1 JSON and always merges deterministic
 // [[subject|predicate|object]] triples. The deterministic path keeps local and
@@ -38,6 +50,7 @@ type Extractor struct {
 	template      string
 	promptVersion string
 	cache         projectioncache.Cache
+	governance    BudgetGovernance
 	charBudget    int
 }
 
@@ -50,6 +63,14 @@ type ExtractStats struct {
 // SetCache enables per-package extraction caching. A nil cache keeps the
 // previous full-extraction behavior.
 func (e *Extractor) SetCache(cache projectioncache.Cache) { e.cache = cache }
+
+// SetGovernance attaches optional model budget enforcement and usage metering
+// for relation extraction calls.
+func (e *Extractor) SetGovernance(gov BudgetGovernance) {
+	if e != nil {
+		e.governance = gov
+	}
+}
 
 // SetCharBudget bounds one model call by content size. Values outside 500..6000
 // fall back to the default; the chunk-count cap still applies.
@@ -286,14 +307,66 @@ func (e *Extractor) extractBatch(ctx context.Context, pkg evidence.Package, chun
 		evidence = append(evidence, model.EvidenceItem{Index: index + 1, ChunkID: chunk.ID, HeadingPath: chunk.HeadingPath, Text: chunk.Content})
 		byIndex[index+1] = chunk.ID
 	}
+	const relationQuery = "Extract entities and relations from the evidence. Return the JSON object only."
+	var (
+		budgetReserved bool
+		usageRecorded  bool
+		reqID          string
+	)
+	tenantID := strings.TrimSpace(pkg.TenantID)
+	if e.governance != nil && tenantID != "" {
+		reqID = newRelationBudgetRequestID()
+		checkRes, budgetErr := e.governance.CheckBudget(ctx, tenantID, pkg.KnowledgeBaseID, "relation_extraction", reqID, "system")
+		if budgetErr != nil {
+			return RelationProjectionPackage{}, fmt.Errorf("relation extraction budget check: %w", budgetErr)
+		}
+		if strings.TrimSpace(checkRes.ReservationID) != "" {
+			reqID = checkRes.ReservationID
+		}
+		budgetReserved = true
+		defer func() {
+			if budgetReserved && !usageRecorded {
+				e.governance.ReleaseBudgetReservation(context.WithoutCancel(ctx), tenantID, pkg.KnowledgeBaseID, reqID)
+			}
+		}()
+	}
 	response, err := e.chatter.Complete(ctx, model.ChatRequest{
 		ContextTemplate: e.template,
-		Query:           "Extract entities and relations from the evidence. Return the JSON object only.",
+		Query:           relationQuery,
 		Evidence:        evidence,
 		MaxTokens:       1024,
 	})
 	if err != nil {
 		return RelationProjectionPackage{}, fmt.Errorf("relation extraction call failed: %w", err)
+	}
+	if e.governance != nil && tenantID != "" {
+		usedModel := strings.TrimSpace(response.Model)
+		if usedModel == "" {
+			usedModel = strings.TrimSpace(e.chatter.Name())
+		}
+		promptTokens := response.PromptTokens
+		completionTokens := response.CompletionTokens
+		if promptTokens == 0 && completionTokens == 0 {
+			promptTokens = token.Estimate(relationQuery)
+			for _, item := range evidence {
+				promptTokens += token.Estimate(item.HeadingPath) + token.Estimate(item.Text)
+			}
+			completionTokens = token.Estimate(response.Text)
+		}
+		if recordErr := e.governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
+			TenantID:         tenantID,
+			KnowledgeBaseID:  pkg.KnowledgeBaseID,
+			Operation:        "relation_extraction",
+			Model:            usedModel,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			RequestID:        reqID,
+			ActorID:          "system",
+		}); recordErr != nil {
+			slog.Warn("relation_extraction_usage_record_failed", "tenant_id", tenantID, "knowledge_base_id", pkg.KnowledgeBaseID, "model", usedModel, "error", recordErr)
+		} else if usedModel != "" {
+			usageRecorded = true
+		}
 	}
 	parsed, ok := parseRelationJSON(response.Text)
 	if !ok {
@@ -749,4 +822,12 @@ func evidenceChunks(pkg evidence.Package) []evidence.Chunk {
 		return chunks[i].ID < chunks[j].ID
 	})
 	return chunks
+}
+
+func newRelationBudgetRequestID() string {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err == nil {
+		return "relation:" + hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("relation:%d", time.Now().UTC().UnixNano())
 }

@@ -82,7 +82,8 @@ _TOKEN_RE = re.compile(
     r"[\u4e00-\u9fff\u3400-\u4dbf]|"
     r"[A-Za-z0-9]+(?:[.,/_-][A-Za-z0-9]+)*"
 )
-_PIPE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*$")
+_PIPE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*(?::?-{1,}:?\s*\|?)?\s*$")
+_HTML_ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -187,6 +188,90 @@ def extract_table_cells(text: str) -> List[str]:
             if norm:
                 cells.append(norm)
     return cells
+
+
+def extract_table_rows(text: str) -> List[List[str]]:
+    """Extract normalized 2D table rows from Markdown pipe tables and/or HTML tables."""
+    rows: List[List[str]] = []
+    if not text:
+        return rows
+    html_rows = _HTML_ROW_RE.findall(text)
+    if html_rows:
+        for raw_row in html_rows:
+            raw_cells = _HTML_CELL_RE.findall(raw_row)
+            if not raw_cells:
+                continue
+            norm_cells = [_normalize_cell(cell) for cell in raw_cells]
+            if any(norm_cells):
+                rows.append(norm_cells)
+    remaining = _HTML_ROW_RE.sub("\n", text) if html_rows else text
+    for raw_line in remaining.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line or "|" not in line:
+            continue
+        if _PIPE_SEP_RE.match(line):
+            continue
+        stripped = line[1:] if line.startswith("|") else line
+        if stripped.endswith("|"):
+            stripped = stripped[:-1]
+        parts = stripped.split("|")
+        if len(parts) < 2:
+            continue
+        norm_cells = [_normalize_cell(part) for part in parts]
+        if any(norm_cells):
+            rows.append(norm_cells)
+    return rows
+
+
+def _table_structure_features(rows: Sequence[Sequence[str]]) -> List[str]:
+    """Encode positional (row_idx, col_idx, cell) and adjacency tuples for structure F1."""
+    features: List[str] = []
+    for row_idx, row in enumerate(rows):
+        for col_idx, cell in enumerate(row):
+            if cell:
+                features.append(f"pos:{row_idx}:{col_idx}:{cell}")
+        for col_idx in range(len(row) - 1):
+            features.append(f"row_adj:{row[col_idx]}->{row[col_idx + 1]}")
+        if row_idx + 1 < len(rows):
+            next_row = rows[row_idx + 1]
+            shared_cols = min(len(row), len(next_row))
+            for col_idx in range(shared_cols):
+                features.append(f"col_adj:{col_idx}:{row[col_idx]}->{next_row[col_idx]}")
+    return features
+
+
+def compute_table_structure_f1(
+    reference_text: str,
+    hypothesis_text: str,
+    *,
+    reference_rows: Optional[Sequence[Sequence[str]]] = None,
+    hypothesis_rows: Optional[Sequence[Sequence[str]]] = None,
+) -> Optional[float]:
+    """Compute structure-aware table F1 combining coordinates and row/column adjacency.
+
+    Unlike bag-of-cells F1, positional `(row_idx, col_idx, cell)` and adjacency
+    tuples penalize swapped columns, swapped rows, and merged/split cells even
+    when every cell string is preserved.
+    """
+    if reference_rows is not None:
+        ref_rows = [
+            [_normalize_cell(c) for c in row]
+            for row in reference_rows
+            if any(_normalize_cell(c) for c in row)
+        ]
+    else:
+        ref_rows = extract_table_rows(reference_text)
+    if not ref_rows:
+        return None
+    if hypothesis_rows is not None:
+        hyp_rows = [
+            [_normalize_cell(c) for c in row]
+            for row in hypothesis_rows
+            if any(_normalize_cell(c) for c in row)
+        ]
+    else:
+        hyp_rows = extract_table_rows(hypothesis_text)
+    return compute_multiset_f1(_table_structure_features(ref_rows), _table_structure_features(hyp_rows))
 
 
 def compute_table_cell_f1(
@@ -873,6 +958,16 @@ class _LiveClient:
             cursor = next_cursor
         return "\n".join(texts)
 
+    def fetch_document_content(self, doc_id: str) -> Dict[str, Any]:
+        status, raw = self.request("GET", f"/documents/{doc_id}/content")
+        if status != 200 or not raw:
+            return {}
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            return payload if isinstance(payload, dict) else {}
+        except ValueError:
+            return {}
+
     def fetch_index_estimate(self, doc_id: str) -> Dict[str, Any]:
         status, raw = self.request("GET", f"/documents/{doc_id}/index-estimate")
         if status != 200 or not raw:
@@ -883,18 +978,42 @@ class _LiveClient:
             return {}
 
 
+def _extract_text_from_content(preview: Dict[str, Any]) -> str:
+    """Extract non-overlapping document text from GET /documents/{id}/content preview blocks."""
+    if not isinstance(preview, dict):
+        return ""
+    blocks = preview.get("blocks")
+    if not isinstance(blocks, list):
+        return ""
+    parts: List[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def _detect_live_fallback(
     profile: str,
     version_meta: Dict[str, Any],
     estimate: Dict[str, Any],
+    preview: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str, List[str]]:
+    preview_meta = preview or {}
     coverage = estimate.get("pageCoverage") or []
     engines: List[str] = []
     for entry in coverage:
         model = str(entry.get("model") or entry.get("engine") or "").strip()
         if model and model not in engines:
             engines.append(model)
-    parser_ver = str(version_meta.get("parserVersion") or estimate.get("parserVersion") or "").lower()
+    parser_ver = str(
+        preview_meta.get("parserVersion")
+        or version_meta.get("parserVersion")
+        or estimate.get("parserVersion")
+        or ""
+    ).lower()
     lower_engines = [e.lower() for e in engines]
 
     if any("fallback" in e for e in lower_engines) or "fallback" in parser_ver:
@@ -925,10 +1044,12 @@ def _score_document_result(doc: Dict[str, Any], observed: Dict[str, Any]) -> Dic
         cer = compute_cer(doc["ground_truth_text"], extracted)
         token_f1 = compute_cjk_latin_token_f1(doc["ground_truth_text"], extracted)
         table_f1 = compute_table_cell_f1(doc.get("ground_truth_tables") or [], extracted)
+        table_structure_f1 = compute_table_structure_f1(doc["ground_truth_text"], extracted)
     else:
         cer = 1.0
         token_f1 = 0.0
         table_f1 = 0.0 if (doc.get("ground_truth_tables") or []) else None
+        table_structure_f1 = 0.0 if extract_table_rows(doc["ground_truth_text"]) else None
     return {
         "id": doc["id"],
         "filename": doc["filename"],
@@ -942,6 +1063,7 @@ def _score_document_result(doc: Dict[str, Any], observed: Dict[str, Any]) -> Dic
         "cer": cer,
         "cjk_latin_token_f1": token_f1,
         "table_cell_f1": table_f1,
+        "table_structure_f1": table_structure_f1,
         "fallback_triggered": bool(observed.get("fallback_triggered", False)),
         "fallback_reason": str(observed.get("fallback_reason") or ""),
         "engines_observed": list(observed.get("engines_observed") or []),
@@ -964,6 +1086,11 @@ def aggregate_profile_results(
     cers = [float(item["cer"]) for item in doc_results]
     token_f1s = [float(item["cjk_latin_token_f1"]) for item in doc_results]
     table_f1s = [float(item["table_cell_f1"]) for item in doc_results if item["table_cell_f1"] is not None]
+    table_struct_f1s = [
+        float(item["table_structure_f1"])
+        for item in doc_results
+        if item.get("table_structure_f1") is not None
+    ]
     per_page_latencies: List[float] = []
     for item in doc_results:
         per_page_latencies.extend([float(item["ms_per_page"])] * max(1, int(item["page_count"])))
@@ -976,6 +1103,7 @@ def aggregate_profile_results(
         "mean_cer": round(sum(cers) / float(len(cers)), 4) if cers else 0.0,
         "mean_cjk_latin_token_f1": round(sum(token_f1s) / float(len(token_f1s)), 4) if token_f1s else 0.0,
         "mean_table_cell_f1": round(sum(table_f1s) / float(len(table_f1s)), 4) if table_f1s else None,
+        "mean_table_structure_f1": round(sum(table_struct_f1s) / float(len(table_struct_f1s)), 4) if table_struct_f1s else None,
         "latency_mean_ms_per_page": round(sum(per_page_latencies) / float(len(per_page_latencies)), 2) if per_page_latencies else 0.0,
         "latency_p50_ms_per_page": percentile(per_page_latencies, 50.0),
         "latency_p95_ms_per_page": percentile(per_page_latencies, 95.0),
@@ -1058,9 +1186,12 @@ def run_live(
                     version = client.wait_terminal(doc_id, timeout_sec=doc_timeout, poll_interval=poll_interval)
                     elapsed_ms = (time.monotonic() - started) * 1000.0
                     status = str(version.get("status") or "FAILED")
+                    preview = client.fetch_document_content(doc_id) if status == "EVIDENCE_READY" else {}
                     estimate = client.fetch_index_estimate(doc_id) if status == "EVIDENCE_READY" else {}
-                    extracted_text = client.fetch_chunks_text(doc_id) if status == "EVIDENCE_READY" else ""
-                    fallback, fallback_reason, engines = _detect_live_fallback(profile, version, estimate)
+                    extracted_text = _extract_text_from_content(preview) if status == "EVIDENCE_READY" else ""
+                    if status == "EVIDENCE_READY" and not extracted_text.strip():
+                        extracted_text = client.fetch_chunks_text(doc_id)
+                    fallback, fallback_reason, engines = _detect_live_fallback(profile, version, estimate, preview)
                     err_msg = ""
                     if status != "EVIDENCE_READY":
                         err_msg = f"{version.get('errorCode', '')}: {version.get('errorMessage', '')}".strip(": ")
@@ -1146,6 +1277,7 @@ def validate_report(report: Dict[str, Any]) -> None:
         "mean_cer",
         "mean_cjk_latin_token_f1",
         "mean_table_cell_f1",
+        "mean_table_structure_f1",
         "latency_mean_ms_per_page",
         "latency_p50_ms_per_page",
         "latency_p95_ms_per_page",
@@ -1165,6 +1297,8 @@ def validate_report(report: Dict[str, Any]) -> None:
             raise ValueError(f"invalid token F1 for {name}")
         if summary["mean_table_cell_f1"] is not None and not (0.0 <= summary["mean_table_cell_f1"] <= 1.0):
             raise ValueError(f"invalid table cell F1 for {name}")
+        if summary["mean_table_structure_f1"] is not None and not (0.0 <= summary["mean_table_structure_f1"] <= 1.0):
+            raise ValueError(f"invalid table structure F1 for {name}")
         if not (0.0 <= summary["failure_rate"] <= 1.0):
             raise ValueError(f"invalid failure_rate for {name}")
         if not (0.0 <= summary["fallback_rate"] <= 1.0):
@@ -1189,28 +1323,32 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         "",
         "## Profile Comparison",
         "",
-        "| Profile | Tier | CER (lower better) | CJK/Latin Token F1 | Table Cell F1 | p50 ms/page | p95 ms/page | Failure Rate | Fallback Rate |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Profile | Tier | CER (lower better) | CJK/Latin Token F1 | Table Cell F1 | Table Structure F1 | p50 ms/page | p95 ms/page | Failure Rate | Fallback Rate |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for profile_name, entry in report["profiles"].items():
         s = entry["summary"]
         table_f1_str = f"{s['mean_table_cell_f1']:.4f}" if s["mean_table_cell_f1"] is not None else "n/a"
+        table_struct_f1_str = (
+            f"{s['mean_table_structure_f1']:.4f}" if s["mean_table_structure_f1"] is not None else "n/a"
+        )
         lines.append(
             f"| `{profile_name}` | `{entry['deployment_tier']}` | "
-            f"{s['mean_cer']:.4f} | {s['mean_cjk_latin_token_f1']:.4f} | {table_f1_str} | "
+            f"{s['mean_cer']:.4f} | {s['mean_cjk_latin_token_f1']:.4f} | {table_f1_str} | {table_struct_f1_str} | "
             f"{s['latency_p50_ms_per_page']:.1f} | {s['latency_p95_ms_per_page']:.1f} | "
             f"{s['failure_rate'] * 100:.1f}% | {s['fallback_rate'] * 100:.1f}% |"
         )
     lines.extend(["", "## Per-Document Breakdown", ""])
-    lines.append("| Profile | Document | Domain | Pages | Status | CER | Token F1 | Table F1 | ms/page | Fallback |")
-    lines.append("| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |")
+    lines.append("| Profile | Document | Domain | Pages | Status | CER | Token F1 | Table F1 | Table Struct F1 | ms/page | Fallback |")
+    lines.append("| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |")
     for profile_name, entry in report["profiles"].items():
         for doc in entry["documents"]:
             tf1 = f"{doc['table_cell_f1']:.4f}" if doc["table_cell_f1"] is not None else "n/a"
+            tsf1 = f"{doc['table_structure_f1']:.4f}" if doc.get("table_structure_f1") is not None else "n/a"
             fb = doc["fallback_reason"] or ("yes" if doc["fallback_triggered"] else "no")
             lines.append(
                 f"| `{profile_name}` | `{doc['filename']}` | {doc['domain']} | {doc['page_count']} | "
-                f"`{doc['status']}` | {doc['cer']:.4f} | {doc['cjk_latin_token_f1']:.4f} | {tf1} | "
+                f"`{doc['status']}` | {doc['cer']:.4f} | {doc['cjk_latin_token_f1']:.4f} | {tf1} | {tsf1} | "
                 f"{doc['ms_per_page']:.1f} | {fb} |"
             )
     lines.append("")
@@ -1301,6 +1439,55 @@ class _BenchmarkSelfTests(unittest.TestCase):
         self.assertAlmostEqual(f1, 0.75, places=3)
         self.assertIsNone(compute_table_cell_f1([], md_table))
 
+    def test_table_structure_f1_penalizes_swapped_columns_and_rows(self):
+        ref_md = (
+            "| 科目 | 2026 | 2025 |\n"
+            "| --- | --- | --- |\n"
+            "| 货币资金 | 128,450.60 | 112,300.00 |\n"
+            "| 应收账款 | 45,820.15 | 41,910.40 |"
+        )
+        ref_cells = [
+            "科目", "2026", "2025",
+            "货币资金", "128,450.60", "112,300.00",
+            "应收账款", "45,820.15", "41,910.40",
+        ]
+        self.assertEqual(compute_table_structure_f1(ref_md, ref_md), 1.0)
+        html_same = (
+            "<table>"
+            "<tr><th>科目</th><th>2026</th><th>2025</th></tr>"
+            "<tr><td>货币资金</td><td>128,450.60</td><td>112,300.00</td></tr>"
+            "<tr><td>应收账款</td><td>45,820.15</td><td>41,910.40</td></tr>"
+            "</table>"
+        )
+        self.assertEqual(compute_table_structure_f1(ref_md, html_same), 1.0)
+
+        # Swapped columns: bag-of-cells F1 stays 1.0, structure F1 drops sharply!
+        swapped_cols = (
+            "| 2025 | 2026 | 科目 |\n"
+            "| --- | --- | --- |\n"
+            "| 112,300.00 | 128,450.60 | 货币资金 |\n"
+            "| 41,910.40 | 45,820.15 | 应收账款 |"
+        )
+        self.assertEqual(compute_table_cell_f1(ref_cells, swapped_cols), 1.0)
+        col_struct_f1 = compute_table_structure_f1(ref_md, swapped_cols)
+        self.assertIsNotNone(col_struct_f1)
+        self.assertLess(col_struct_f1, 0.5)
+
+        # Swapped data rows: bag-of-cells F1 stays 1.0, structure F1 drops below 1.0!
+        swapped_rows = (
+            "| 科目 | 2026 | 2025 |\n"
+            "| --- | --- | --- |\n"
+            "| 应收账款 | 45,820.15 | 41,910.40 |\n"
+            "| 货币资金 | 128,450.60 | 112,300.00 |"
+        )
+        self.assertEqual(compute_table_cell_f1(ref_cells, swapped_rows), 1.0)
+        row_struct_f1 = compute_table_structure_f1(ref_md, swapped_rows)
+        self.assertIsNotNone(row_struct_f1)
+        self.assertLess(row_struct_f1, 0.6)
+
+        # Non-tabular document returns None.
+        self.assertIsNone(compute_table_structure_f1("Plain prose without tables.", "Plain prose."))
+
     def test_percentiles(self):
         vals = [100.0, 200.0, 300.0, 400.0, 1000.0]
         self.assertEqual(percentile(vals, 50), 300.0)
@@ -1384,7 +1571,7 @@ class _BenchmarkSelfTests(unittest.TestCase):
                     return
                 if self.path == "/api/v1/knowledge-bases/kb-mock-1/documents":
                     doc_id = f"doc-{len(store) + 1}"
-                    matched = fixtures[min(len(store), len(fixtures) - 1)]
+                    matched = fixtures[len(store) % len(fixtures)]
                     store[doc_id] = matched
                     self._send_json(202, {"document": {"id": doc_id}})
                     return
@@ -1401,25 +1588,39 @@ class _BenchmarkSelfTests(unittest.TestCase):
                         self._send_json(404, {"error": "missing"})
                         return
                     if leaf == "status":
-                        self._send_json(200, {"version": {"status": "EVIDENCE_READY", "parserVersion": "docreader-b42-v1"}})
+                        # Real /documents/{id}/status does NOT include parserVersion.
+                        self._send_json(200, {"version": {"status": "EVIDENCE_READY"}})
+                        return
+                    if leaf == "content":
+                        blocks = [
+                            {"text": line, "pageNumber": 1}
+                            for line in doc["ground_truth_text"].splitlines()
+                            if line.strip()
+                        ]
+                        self._send_json(200, {
+                            "documentId": doc_id,
+                            "parserVersion": "docreader-b42-v1",
+                            "blocks": blocks,
+                        })
                         return
                     if leaf == "index-estimate":
                         self._send_json(200, {"pageCoverage": [{"page": 1, "source": "ocr", "model": "tesseract"}]})
                         return
                     if leaf == "chunks":
+                        # Deliberately overlap chunks so CER > 0.0 if /chunks were used instead of /content.
                         qs = urllib.parse.parse_qs(parsed.query)
                         cursor = int((qs.get("cursor") or ["0"])[0])
                         lines = doc["ground_truth_text"].splitlines()
                         mid = max(1, len(lines) // 2)
                         if cursor == 0:
                             self._send_json(200, {
-                                "items": [{"content": "\n".join(lines[:mid])}],
+                                "items": [{"content": "\n".join(lines[: mid + 2])}],
                                 "hasMore": len(lines) > mid,
                                 "nextCursor": mid,
                             })
                         else:
                             self._send_json(200, {
-                                "items": [{"content": "\n".join(lines[cursor:])}],
+                                "items": [{"content": "\n".join(lines[max(0, cursor - 2) :])}],
                                 "hasMore": False,
                                 "nextCursor": len(lines),
                             })
@@ -1444,7 +1645,10 @@ class _BenchmarkSelfTests(unittest.TestCase):
             self.assertEqual(key_client.headers.get("Authorization"), "Bearer rk_test_123")
             self.assertNotIn("X-API-Key", key_client.headers)
             report = run_live(
-                {"local_offline_rapidocr": f"http://127.0.0.1:{port}/api/v1"},
+                {
+                    "local_offline_rapidocr": f"http://127.0.0.1:{port}/api/v1",
+                    "external_mineru": f"http://127.0.0.1:{port}/api/v1",
+                },
                 "mock-live-corpus",
                 fixtures,
                 auth_mode="dev",
@@ -1455,12 +1659,18 @@ class _BenchmarkSelfTests(unittest.TestCase):
             self.assertFalse(report["is_synthetic_dry_run"])
             prof = report["profiles"]["local_offline_rapidocr"]["summary"]
             self.assertEqual(prof["documents_succeeded"], 2)
+            # Non-overlapping /content blocks yield exact CER=0.0 (proving overlapped /chunks was NOT used).
             self.assertEqual(prof["mean_cer"], 0.0)
             self.assertEqual(prof["mean_cjk_latin_token_f1"], 1.0)
             self.assertEqual(prof["mean_table_cell_f1"], 1.0)
+            self.assertEqual(prof["mean_table_structure_f1"], 1.0)
             # Server reported tesseract under rapidocr profile -> fallback detected cleanly!
             self.assertEqual(prof["fallback_rate"], 1.0)
-            self.assertEqual(deleted_kbs, ["kb-mock-1"])
+            # external_mineru reads parserVersion='docreader-b42-v1' from /content -> fallback detected cleanly!
+            mineru_prof = report["profiles"]["external_mineru"]
+            self.assertEqual(mineru_prof["summary"]["fallback_rate"], 1.0)
+            self.assertEqual(mineru_prof["documents"][0]["fallback_reason"], "mineru_fallback_to_local_docreader")
+            self.assertEqual(deleted_kbs, ["kb-mock-1", "kb-mock-1"])
         finally:
             server.shutdown()
             server.server_close()

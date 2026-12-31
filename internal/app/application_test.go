@@ -6,22 +6,37 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/compliance"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/contracts/vectorindex"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
+	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/knowledgebase"
+	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection/relation"
+	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection/wiki"
+	"github.com/hzc19970630/rag-platform/internal/legalhold"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
+	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
+	"github.com/hzc19970630/rag-platform/internal/platform/llm"
+	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
+	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -515,5 +530,264 @@ func TestMaintenancePoolOptionsCapsWorkerAndAPI(t *testing.T) {
 	cappedSmall := maintenancePoolOptions(small, RoleWorker)
 	if cappedSmall.MaxOpenConns != 3 || cappedSmall.MaxIdleConns != 2 {
 		t.Fatalf("unexpected small maintenance pool: %+v", cappedSmall)
+	}
+}
+
+func TestCompositionRootWirings(t *testing.T) {
+	// 1. P1-6c: legalHoldDownloadSigningKeys fails closed in production unless keys were explicitly configured.
+	t.Run("legalHoldDownloadSigningKeys fails closed in production without explicit keys", func(t *testing.T) {
+		prodImplicit := config.Config{
+			AppEnv: "production",
+			Auth: config.AuthConfig{
+				SigningKeys:         []string{"dev:dev-default-secret"},
+				ActiveKeyID:         "dev",
+				SigningKeysExplicit: false,
+			},
+		}
+		active, all := legalHoldDownloadSigningKeys(prodImplicit)
+		if active != "" || len(all) != 0 {
+			t.Fatalf("production implicit signing keys = (%q, %v), want empty", active, all)
+		}
+		if _, err := legalhold.NewServiceChecked(nil, nil, nil, nil, legalhold.Options{
+			DownloadSigningKey:                active,
+			DownloadVerifyKeys:                all,
+			RequireExplicitDownloadSigningKey: true,
+		}); err == nil {
+			t.Fatal("legalhold.NewServiceChecked must fail closed in production without explicit signing keys")
+		}
+
+		prodExplicit := prodImplicit
+		prodExplicit.Auth.SigningKeys = []string{"prod1:prod-explicit-secret-0123456789abcdef"}
+		prodExplicit.Auth.ActiveKeyID = "prod1"
+		prodExplicit.Auth.SigningKeysExplicit = true
+		active, all = legalHoldDownloadSigningKeys(prodExplicit)
+		if active != "prod-explicit-secret-0123456789abcdef" || len(all) != 1 || all[0] != active {
+			t.Fatalf("production explicit signing keys = (%q, %v), want explicit key", active, all)
+		}
+
+		devImplicit := prodImplicit
+		devImplicit.AppEnv = "development"
+		active, all = legalHoldDownloadSigningKeys(devImplicit)
+		if active != "dev-default-secret" || len(all) != 1 {
+			t.Fatalf("development signing keys = (%q, %v), want dev secret", active, all)
+		}
+	})
+
+	// 2. End-to-end buildApplication & openProjectionService wiring verification.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sqlite handle: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.AuthorizationRevision{}, &models.AuditLog{},
+		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{},
+		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.UploadSession{},
+		&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.AnswerJob{},
+		&models.LegalHold{}, &models.RetentionPolicy{}, &models.EDiscoveryExport{},
+		&models.DLPPolicy{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.ModelBudgetPolicy{}, &models.ModelUsageEvent{},
+		&models.WikiPage{}, &models.WikiPageVersion{}, &models.WikiPageSource{}, &models.KnowledgeIndexRecord{},
+		&models.GraphSnapshot{}, &models.GraphEntity{}, &models.GraphRelation{}, &models.GraphRelationSource{},
+		&models.ProjectionRun{}, &models.ProjectionUnit{}, &models.ProjectionStageRun{}, &models.KnowledgeProjectionState{},
+		&models.ProjectionChange{}, &models.WikiGeneration{}, &models.WikiGenerationPage{}, &models.ProjectionGenerationCache{},
+		&models.RetrievalEvalRun{},
+	); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	maintDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open maint sqlite: %v", err)
+	}
+
+	var osDeleteCalls atomic.Int32
+	osServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "_delete_by_query") {
+			osDeleteCalls.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"acknowledged":true,"deleted":1}`))
+	}))
+	defer osServer.Close()
+
+	searchDeps, err := buildKeywordSearchers(config.SearchConfig{
+		Backend:               "opensearch",
+		OpenSearchEndpoints:   []string{osServer.URL},
+		OpenSearchIndexPrefix: "test-chunks",
+		OpenSearchTimeoutSec:  2,
+	}, db, nil)
+	if err != nil {
+		t.Fatalf("buildKeywordSearchers(opensearch): %v", err)
+	}
+	mw, ok := searchDeps.index.(*evidenceindex.MultiWriter)
+	if !ok {
+		t.Fatalf("searchDeps.index = %T, want *evidenceindex.MultiWriter", searchDeps.index)
+	}
+	mw.SetMaintenanceDB(maintDB)
+	if got := reflect.ValueOf(mw).Elem().FieldByName("maintenanceDB").Pointer(); got != reflect.ValueOf(maintDB).Pointer() {
+		t.Fatal("MultiWriter.SetMaintenanceDB did not retain maintenance handle")
+	}
+
+	authzSvc, err := authz.NewService(authz.NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("authz.NewService: %v", err)
+	}
+	promptReg, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("prompts.Load: %v", err)
+	}
+	embedder := ingestion.NewLocalEmbedder(64)
+	chatter := llm.NewLocalChatter()
+	catalog, err := modelregistry.New(db, modelregistry.Options{})
+	if err != nil {
+		t.Fatalf("modelregistry.New: %v", err)
+	}
+	cfg := config.Config{
+		AppEnv: "production",
+		Auth: config.AuthConfig{
+			SigningKeys:         []string{"prod1:prod-explicit-secret-0123456789abcdef"},
+			ActiveKeyID:         "prod1",
+			SigningKeysExplicit: true,
+		},
+		Chat: config.ChatConfig{
+			QueryRewriteEnabled:    true,
+			QueryRewriteTimeoutSec: 5,
+			TimeoutSec:             10,
+			ToolMaxRounds:          2,
+			ToolMaxCalls:           4,
+			ToolTimeoutSec:         5,
+		},
+		Retrieval: config.RetrievalConfig{
+			TopK: 5, EmbeddingTopK: 5, KeywordTopK: 5,
+			ContextTokenLimit: 2000, RRFK: 60, ExpansionScoreFactor: 0.5,
+		},
+		Chunk: config.ChunkConfig{Strategy: "token_aware", Size: 500, Overlap: 50, MinSize: 50},
+		Limits: config.LimitsConfig{
+			EDiscoveryDownloadTTLSeconds: 300,
+			EDiscoveryExportTTLHours:     24,
+			DocumentRetentionDays:        30,
+		},
+	}
+	infra := &infraDeps{
+		authorization:            authzSvc,
+		embedder:                 embedder,
+		chatter:                  chatter,
+		routedChatter:            chatter,
+		prompts:                  promptReg,
+		modelCatalog:             catalog,
+		indexWriter:              searchDeps.index,
+		keywordSearcher:          searchDeps.keyword,
+		knowledgeKeywordSearcher: searchDeps.knowledge,
+		knowledgeIndexWriter:     searchDeps.knowledgeWriter,
+		openSearch:               searchDeps.openSearch,
+		dlpService:               dlp.NewService(db, observability.New()),
+	}
+
+	// Verify production fail-closed inside buildApplication when SigningKeysExplicit == false.
+	badCfg := cfg
+	badCfg.Auth.SigningKeysExplicit = false
+	if _, err := buildApplication(badCfg, observability.New(), db, maintDB, infra, &closerStack{}); err == nil {
+		t.Fatal("buildApplication must fail closed in production when Auth.SigningKeysExplicit is false")
+	}
+
+	// Verify full buildApplication succeeds when explicit keys are provided.
+	appInstance, err := buildApplication(cfg, observability.New(), db, maintDB, infra, &closerStack{})
+	if err != nil {
+		t.Fatalf("buildApplication: %v", err)
+	}
+
+	// Verify P1-15b: queryRewriter, wikiGenerator, and relationExtractor all have governance wired to infra.modelCatalog.
+	rewriterField := reflect.ValueOf(appInstance.Retrieval).Elem().FieldByName("rewriter")
+	if rewriterField.IsNil() {
+		t.Fatal("Retrieval.rewriter must be wired when QueryRewriteEnabled is true")
+	}
+	rwGov := rewriterField.Elem().Elem().FieldByName("governance")
+	if rwGov.IsNil() || rwGov.Elem().Pointer() != reflect.ValueOf(catalog).Pointer() {
+		t.Fatalf("queryRewriter.governance not wired to modelCatalog")
+	}
+
+	projVal := reflect.ValueOf(appInstance.Projection).Elem()
+	wikiGov := projVal.FieldByName("generator").Elem().FieldByName("governance")
+	if wikiGov.IsNil() || wikiGov.Elem().Pointer() != reflect.ValueOf(catalog).Pointer() {
+		t.Fatalf("wikiGenerator.governance not wired to modelCatalog")
+	}
+	relGov := projVal.FieldByName("relation").Elem().FieldByName("governance")
+	if relGov.IsNil() || relGov.Elem().Pointer() != reflect.ValueOf(catalog).Pointer() {
+		t.Fatalf("relationExtractor.governance not wired to modelCatalog")
+	}
+
+	// Verify P1-12a: knowledgeBaseService.SetSearchIndexCleaner(infra.openSearch) cleans OpenSearch on KB Delete.
+	now := time.Now().UTC()
+	principal := authz.Principal{TenantID: "tenant-a", SubjectID: "owner-a", CredentialType: "dev"}
+	_ = db.Create(&models.Membership{TenantID: "tenant-a", UserID: "owner-a", Role: "owner", CreatedAt: now, UpdatedAt: now}).Error
+	kbDel, err := appInstance.KnowledgeBase.Create(context.Background(), principal, knowledgebase.CreateInput{Name: "KB Delete OS"})
+	if err != nil {
+		t.Fatalf("create KB: %v", err)
+	}
+	if err := appInstance.KnowledgeBase.Delete(context.Background(), principal, kbDel.ID); err != nil {
+		t.Fatalf("delete KB: %v", err)
+	}
+	if osDeleteCalls.Load() == 0 {
+		t.Fatal("KnowledgeBase.Delete did not invoke wired OpenSearch SearchIndexCleaner")
+	}
+
+	// Verify P1-2b: conversationService.SetLegalHoldGuard blocks deleting conversations citing held documents.
+	kbHold, err := appInstance.KnowledgeBase.Create(context.Background(), principal, knowledgebase.CreateInput{Name: "KB Hold"})
+	if err != nil {
+		t.Fatalf("create KB Hold: %v", err)
+	}
+	_ = db.Create(&models.Document{
+		ID: "doc-held-app", TenantID: "tenant-a", KnowledgeBaseID: kbHold.ID, OwnerID: "owner-a",
+		Filename: "held.md", LatestVersionID: "ver-held-app", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now,
+	}).Error
+	_ = db.Create(&models.LegalHold{
+		ID: "lh-app-1", TenantID: "tenant-a", ScopeType: legalhold.ScopeDocument, ScopeID: "doc-held-app",
+		CaseNumber: "CASE-APP-1", Reason: "litigation", CreatedBy: "owner-a", StartsAt: now.Add(-time.Minute),
+		Status: "ACTIVE", CreatedAt: now, UpdatedAt: now,
+	}).Error
+	conv, err := appInstance.Conversation.CreateConversation(context.Background(), principal, conversation.CreateConversationInput{
+		KnowledgeBaseID: kbHold.ID, Title: "held-conv",
+	})
+	if err != nil {
+		t.Fatalf("create held conv: %v", err)
+	}
+	verID, chunkID := "ver-held-app", "chunk-held-app"
+	_ = db.Create(&models.Message{
+		ID: "msg-held-app", TenantID: "tenant-a", KnowledgeBaseID: kbHold.ID, ConversationID: conv.ID,
+		UserID: "owner-a", RequestID: "req-held-app", Role: conversation.MessageRoleAssistant,
+		Content: "cited [1]", Status: conversation.MessageStatusCompleted, CreatedAt: now, UpdatedAt: now,
+	}).Error
+	_ = db.Create(&models.MessageCitation{
+		ID: "cit-held-app", MessageID: "msg-held-app", TenantID: "tenant-a", KnowledgeBaseID: kbHold.ID,
+		DocumentID: "doc-held-app", DocumentVersionID: &verID, ChunkID: &chunkID,
+		CitationIndex: 1, Rank: 1, CreatedAt: now,
+	}).Error
+
+	if err := appInstance.Conversation.DeleteConversation(context.Background(), principal, conv.ID); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("DeleteConversation with active legal hold = %v, want ErrLegalHoldActive", err)
+	}
+
+	// Verify Low #9: nil receiver guards on SetGovernance and untyped-nil interfaces
+	// when infra.modelCatalog is nil.
+	var nilWikiGen *wiki.Generator
+	var nilRelExt *relation.Extractor
+	nilWikiGen.SetGovernance(catalog)
+	nilRelExt.SetGovernance(catalog)
+
+	infraNilCatalog := *infra
+	infraNilCatalog.modelCatalog = nil
+	appNilCatalog, err := buildApplication(cfg, observability.New(), db, maintDB, &infraNilCatalog, &closerStack{})
+	if err != nil {
+		t.Fatalf("buildApplication(nil modelCatalog): %v", err)
+	}
+	if modelsField := reflect.ValueOf(appNilCatalog.Conversation).Elem().FieldByName("models"); !modelsField.IsNil() {
+		t.Fatal("Conversation.models must remain untyped nil when modelCatalog is nil")
+	}
+	if rerankModelsField := reflect.ValueOf(appNilCatalog.Retrieval).Elem().FieldByName("rerankModels"); !rerankModelsField.IsNil() {
+		t.Fatal("Retrieval.rerankModels must remain untyped nil when modelCatalog is nil")
 	}
 }

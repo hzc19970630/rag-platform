@@ -23,22 +23,38 @@ func (r tenantChunkingResolver) ChunkerFor(ctx context.Context, tenantID, knowle
 	if err != nil {
 		return nil, err
 	}
-	return chunkerForPolicy(policy), nil
+	chunker, _ := ChunkerForPolicy(policy)
+	return chunker, nil
 }
 
-func chunkerForPolicy(policy tenantconfig.ChunkPolicy) ingestion.Chunker {
+// ChunkerForPolicy constructs the canonical chunker implementation and effective
+// strategy label for a resolved chunking policy. Both cmd/worker and
+// TenantChunkingResolver share this mapping so worker startup logs and
+// per-document chunking never diverge.
+func ChunkerForPolicy(policy tenantconfig.ChunkPolicy) (ingestion.Chunker, string) {
 	switch strings.ToLower(strings.TrimSpace(policy.Strategy)) {
-	case ingestion.StrategyTokenAware, ingestion.StrategyHierarchical:
-		return ingestion.NewTokenAwareChunker(ingestion.TokenAwareChunkerOptions{
+	case ingestion.StrategyMarkerAwareWindow, "rune":
+		c := ingestion.NewRuneChunker(ingestion.RuneChunkerOptions{
+			Size: policy.Size, Overlap: policy.Overlap, Markers: policy.Markers, MinSize: policy.MinSize,
+		})
+		return c, c.Strategy()
+	case ingestion.StrategyHierarchical:
+		c := ingestion.NewTokenAwareChunker(ingestion.TokenAwareChunkerOptions{
 			ChunkSize:    policy.Size,
 			OverlapRunes: policy.Overlap,
 			MinRunes:     policy.MinSize,
 			Markers:      policy.Markers,
-			Strategy:     policy.Strategy,
+			Strategy:     ingestion.StrategyHierarchical,
 		})
+		return c, c.Strategy()
 	default:
-		return ingestion.NewRuneChunker(ingestion.RuneChunkerOptions{
-			Size: policy.Size, Overlap: policy.Overlap, Markers: policy.Markers, MinSize: policy.MinSize,
+		c := ingestion.NewTokenAwareChunker(ingestion.TokenAwareChunkerOptions{
+			ChunkSize:    policy.Size,
+			OverlapRunes: policy.Overlap,
+			MinRunes:     policy.MinSize,
+			Markers:      policy.Markers,
+			Strategy:     ingestion.StrategyTokenAware,
 		})
+		return c, c.Strategy()
 	}
 }

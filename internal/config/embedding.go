@@ -14,8 +14,8 @@ import (
 // values does not require a rebuild; already-ingested documents keep their
 // chunks until they are explicitly reprocessed.
 type ChunkConfig struct {
-	// Strategy selects the chunking algorithm: marker_aware_window (default),
-	// token_aware, or hierarchical.
+	// Strategy selects the chunking algorithm: token_aware (default),
+	// hierarchical, or marker_aware_window.
 	Strategy string
 	// Size is the target maximum chunk length in runes.
 	Size int

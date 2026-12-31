@@ -100,10 +100,15 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
     [dlpQuery.data, selectedKbId],
   );
 
+  const selectedCustomRules = useMemo(
+    () => selectedPolicy?.customRules ?? [],
+    [selectedPolicy],
+  );
+
   useEffect(() => {
+    if (!dlpQuery.data) return;
     const scopeChanged = lastSyncedDlpKbId.current !== selectedKbId;
     if (!scopeChanged && dlpDirtyRef.current) return;
-    if (!dlpQuery.data && !scopeChanged) return;
     lastSyncedDlpKbId.current = selectedKbId;
     dlpDirtyRef.current = false;
     if (selectedPolicy) {
@@ -211,6 +216,7 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
             applyOnQuery,
             applyOnOutput,
             builtinRules,
+            customRules: selectedCustomRules,
           },
         }),
       );
@@ -373,7 +379,15 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
       <Card
         title={<Space><CheckCircleOutlined />{t("admin.compliance.dlpTitle")}</Space>}
         extra={(
-          <Button size="small" shape="round" type="primary" icon={<SaveOutlined />} loading={savingDlp} onClick={() => void saveDlpPolicy()}>
+          <Button
+            size="small"
+            shape="round"
+            type="primary"
+            icon={<SaveOutlined />}
+            loading={savingDlp}
+            disabled={!dlpQuery.isSuccess || dlpQuery.isError}
+            onClick={() => void saveDlpPolicy()}
+          >
             {t("common.save")}
           </Button>
         )}
@@ -442,7 +456,7 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
                 placeholder={t("admin.compliance.dlpTestPlaceholder")}
               />
               <Space>
-                <Button size="small" icon={<PlayCircleOutlined />} loading={testingDlp} disabled={!sampleText.trim()} onClick={() => void runDlpTest()}>
+                <Button size="small" icon={<PlayCircleOutlined />} loading={testingDlp} disabled={!sampleText.trim() || !dlpQuery.isSuccess || dlpQuery.isError} onClick={() => void runDlpTest()}>
                   {t("admin.compliance.dlpTestRun")}
                 </Button>
               </Space>

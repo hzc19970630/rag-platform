@@ -187,6 +187,10 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, cfg config.Config, deps Op
 			if !persistSession {
 				cleanupSession()
 			}
+			if spec, isErr := classifyAnswerFailure(result.Status, result.ErrorCode); isErr {
+				writeOpenAIErrorSpec(c, spec, nil)
+				return
+			}
 			resp := buildOpenAICompletionResponse(result, created, responseModel, responseSessionID, includeCitations)
 			if logger != nil {
 				logger.Info("openai_completion_finished", "request_id", result.RequestID, "status", result.Status, "citations", len(result.Citations), "stream", false)
@@ -256,6 +260,14 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, cfg config.Config, deps Op
 
 		if result.RequestID != "" {
 			stream.setRequestID(result.RequestID)
+		}
+		if spec, isErr := classifyAnswerFailure(result.Status, result.ErrorCode); isErr {
+			if !stream.isStarted() {
+				writeOpenAIErrorSpec(c, spec, nil)
+				return
+			}
+			_ = stream.emitErrorSpec(spec, nil)
+			return
 		}
 		if err := stream.ensureStarted(); err != nil {
 			return
@@ -593,6 +605,10 @@ func deltasMatchContent(deltas []string, totalBytes int, content string) bool {
 }
 
 func (s *openAISSEStream) emitError(err error) error {
+	return s.emitErrorSpec(classifyDomainError(err), err)
+}
+
+func (s *openAISSEStream) emitErrorSpec(spec domainErrorSpec, err error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.started {
@@ -603,7 +619,6 @@ func (s *openAISSEStream) emitError(err error) error {
 			close(s.done)
 		})
 	}
-	spec := classifyDomainError(err)
 	s.c.Set(errorCodeCtxKey, spec.code)
 	payload, marshalErr := json.Marshal(buildOpenAIErrorResponseFromSpec(spec, err))
 	if marshalErr != nil {
@@ -670,6 +685,8 @@ func buildOpenAIErrorResponseFromSpec(spec domainErrorSpec, err error) contract.
 		errType = "conflict_error"
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
+	case http.StatusRequestTimeout:
+		errType = "request_cancelled"
 	case http.StatusGatewayTimeout:
 		errType = "timeout_error"
 	}
@@ -682,11 +699,64 @@ func buildOpenAIErrorResponseFromSpec(spec domainErrorSpec, err error) contract.
 	}
 }
 
-func writeOpenAIError(c *gin.Context, err error) {
-	spec := classifyDomainError(err)
+// classifyAnswerFailure maps terminal non-refusal error statuses returned inside
+// conversation.AnswerResult to sanitized HTTP error specs shared by OpenAI
+// /v1/chat/completions and remote MCP ask. AnswerRefused stays a normal 200
+// response (finish_reason=content_filter on OpenAI) and is never classified as
+// an upstream failure.
+func classifyAnswerFailure(status, errorCode string) (domainErrorSpec, bool) {
+	switch status {
+	case conversation.AnswerTimedOut:
+		return domainErrorSpec{
+			status:  http.StatusGatewayTimeout,
+			code:    "gateway_timeout",
+			message: "upstream model request timed out",
+			matched: true,
+		}, true
+	case conversation.AnswerCancelled:
+		return domainErrorSpec{
+			status:  http.StatusRequestTimeout,
+			code:    "request_cancelled",
+			message: "request was cancelled",
+			matched: true,
+		}, true
+	case conversation.AnswerFailed:
+		switch errorCode {
+		case conversation.CodeModelError:
+			return domainErrorSpec{
+				status:  http.StatusBadGateway,
+				code:    "bad_gateway",
+				message: "upstream model service failed to generate an answer",
+				matched: true,
+			}, true
+		case apperror.CodeQuotaExceeded:
+			return domainErrorSpec{
+				status:  http.StatusTooManyRequests,
+				code:    apperror.CodeQuotaExceeded,
+				message: "model budget quota exceeded",
+				matched: true,
+			}, true
+		default:
+			return domainErrorSpec{
+				status:  http.StatusInternalServerError,
+				code:    apperror.CodeInternal,
+				message: "failed to generate an answer",
+				matched: true,
+			}, true
+		}
+	default:
+		return domainErrorSpec{}, false
+	}
+}
+
+func writeOpenAIErrorSpec(c *gin.Context, spec domainErrorSpec, err error) {
 	if spec.code == apperror.CodeRateLimited && c.Writer.Header().Get("Retry-After") == "" {
 		c.Header("Retry-After", "60")
 	}
 	c.Set(errorCodeCtxKey, spec.code)
 	c.AbortWithStatusJSON(spec.status, buildOpenAIErrorResponseFromSpec(spec, err))
+}
+
+func writeOpenAIError(c *gin.Context, err error) {
+	writeOpenAIErrorSpec(c, classifyDomainError(err), err)
 }

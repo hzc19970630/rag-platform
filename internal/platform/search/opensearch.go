@@ -870,6 +870,116 @@ func (s *OpenSearchSearcher) DeleteKnowledgeRecords(ctx context.Context, tenantI
 	return nil
 }
 
+// DeleteKnowledgeBase deletes all documents belonging to (tenantID,
+// knowledgeBaseID) from both `<prefix>_chunks` and `<prefix>_knowledge` using
+// `_delete_by_query?conflicts=proceed`. Both tenantID and knowledgeBaseID are
+// strictly required (fail closed).
+func (s *OpenSearchSearcher) DeleteKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return fmt.Errorf("opensearch delete knowledge base: tenant id is required")
+	}
+	knowledgeBaseID = strings.TrimSpace(knowledgeBaseID)
+	if knowledgeBaseID == "" {
+		return fmt.Errorf("opensearch delete knowledge base: knowledge base id is required")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"query": map[string]any{
+			"bool": map[string]any{
+				"filter": []map[string]any{
+					{"term": map[string]any{"tenant_id": tenantID}},
+					{"term": map[string]any{"knowledge_base_id": knowledgeBaseID}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode opensearch delete knowledge base: %w", err)
+	}
+	var errs []error
+	for _, indexName := range []string{s.chunksIndex, s.knowledgeIndex} {
+		respBytes, err := s.doJSON(ctx, http.MethodPost, "/"+indexName+"/_delete_by_query?conflicts=proceed", "application/json", payload, true)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("opensearch delete knowledge base %s in %s: %w", knowledgeBaseID, indexName, err))
+			continue
+		}
+		if len(respBytes) == 0 {
+			continue
+		}
+		var parsed openSearchDeleteByQueryResponse
+		if err := json.Unmarshal(respBytes, &parsed); err != nil {
+			errs = append(errs, fmt.Errorf("decode opensearch delete knowledge base response in %s: %w", indexName, err))
+			continue
+		}
+		if len(parsed.Failures) > 0 {
+			errs = append(errs, fmt.Errorf("opensearch delete knowledge base %s in %s had %d failure(s)", knowledgeBaseID, indexName, len(parsed.Failures)))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// UpdateFolderPathPrefix rewrites the leading folder_path prefix for every
+// chunk under (tenantID, knowledgeBaseID, oldPrefix) in `<prefix>_chunks` using
+// a single parameterized `_update_by_query?conflicts=proceed` call.
+func (s *OpenSearchSearcher) UpdateFolderPathPrefix(ctx context.Context, tenantID, knowledgeBaseID, oldPrefix, newPrefix string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return fmt.Errorf("opensearch update folder path prefix: tenant id is required")
+	}
+	knowledgeBaseID = strings.TrimSpace(knowledgeBaseID)
+	if knowledgeBaseID == "" {
+		return fmt.Errorf("opensearch update folder path prefix: knowledge base id is required")
+	}
+	oldPrefix = strings.TrimSpace(oldPrefix)
+	if !strings.HasPrefix(oldPrefix, "/") || !strings.HasSuffix(oldPrefix, "/") || oldPrefix == "/" {
+		return fmt.Errorf("opensearch update folder path prefix: old prefix %q must be a non-root slash-bounded folder path", oldPrefix)
+	}
+	newPrefix = strings.TrimSpace(newPrefix)
+	if !strings.HasPrefix(newPrefix, "/") || !strings.HasSuffix(newPrefix, "/") {
+		return fmt.Errorf("opensearch update folder path prefix: new prefix %q must be a slash-bounded folder path", newPrefix)
+	}
+	if oldPrefix == newPrefix {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"query": map[string]any{
+			"bool": map[string]any{
+				"filter": []map[string]any{
+					{"term": map[string]any{"tenant_id": tenantID}},
+					{"term": map[string]any{"knowledge_base_id": knowledgeBaseID}},
+					{"prefix": map[string]any{"folder_path": oldPrefix}},
+				},
+			},
+		},
+		"script": map[string]any{
+			"lang":   "painless",
+			"source": "if (ctx._source.folder_path != null && ctx._source.folder_path.startsWith(params.old_prefix)) { ctx._source.folder_path = params.new_prefix + ctx._source.folder_path.substring(params.old_prefix.length()); } else { ctx.op = 'noop'; }",
+			"params": map[string]any{
+				"old_prefix": oldPrefix,
+				"new_prefix": newPrefix,
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode opensearch update_by_query: %w", err)
+	}
+	respBytes, err := s.doJSON(ctx, http.MethodPost, "/"+s.chunksIndex+"/_update_by_query?conflicts=proceed", "application/json", payload, true)
+	if err != nil {
+		return fmt.Errorf("opensearch update folder path prefix: %w", err)
+	}
+	if len(respBytes) == 0 {
+		return nil
+	}
+	var parsed openSearchUpdateByQueryResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return fmt.Errorf("decode opensearch update_by_query response: %w", err)
+	}
+	if len(parsed.Failures) > 0 {
+		return fmt.Errorf("opensearch update folder path prefix had %d failure(s)", len(parsed.Failures))
+	}
+	return nil
+}
+
 // EnsureIndexes idempotently creates `<prefix>_chunks` and `<prefix>_knowledge`
 // with CJK-aware analysis settings and explicit keyword/text/boolean mappings.
 func (s *OpenSearchSearcher) EnsureIndexes(ctx context.Context) error {
@@ -1092,5 +1202,10 @@ type openSearchItemError struct {
 
 type openSearchDeleteByQueryResponse struct {
 	Deleted  int64             `json:"deleted"`
+	Failures []json.RawMessage `json:"failures"`
+}
+
+type openSearchUpdateByQueryResponse struct {
+	Updated  int64             `json:"updated"`
 	Failures []json.RawMessage `json:"failures"`
 }

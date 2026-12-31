@@ -11,7 +11,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out_dir="${1:-${repo_root}/deploy/tls/gm/certs}"
 cn="${2:-rag-gm.local}"
-tongsuo_image="${GM_TONGSUO_IMAGE:-ghcr.io/alibaba/tengine:latest}"
+tongsuo_image="${GM_TONGSUO_IMAGE:-ghcr.io/alibaba/tengine:3.2.0@sha256:8b0cd268ed04205ea6da4e98a7779acf0a386a323f2c47eb99c7938fb980f325}"
 
 mkdir -p "$out_dir"
 out_dir_abs="$(cd "$out_dir" && pwd)"

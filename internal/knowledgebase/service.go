@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -23,16 +24,27 @@ import (
 )
 
 type Service struct {
-	db           *gorm.DB
-	authz        *authz.Service
-	projection   ProjectionLifecycle
-	embedding    EmbeddingBinding
-	catalog      ModelCatalog
-	tenantParams TenantParamsResolver
-	quality      QualityGate
-	presets      PresetCatalog
-	uploads      UploadAborter
-	legalHold    LegalHoldChecker
+	db            *gorm.DB
+	authz         *authz.Service
+	projection    ProjectionLifecycle
+	embedding     EmbeddingBinding
+	catalog       ModelCatalog
+	tenantParams  TenantParamsResolver
+	quality       QualityGate
+	presets       PresetCatalog
+	uploads       UploadAborter
+	legalHold     LegalHoldChecker
+	searchCleaner SearchIndexCleaner
+}
+
+// SearchIndexCleaner removes derived external search records (chunks and
+// published wiki pages) after a knowledge base is deleted in PostgreSQL.
+type SearchIndexCleaner interface {
+	DeleteKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string) error
+}
+
+func (s *Service) SetSearchIndexCleaner(cleaner SearchIndexCleaner) {
+	s.searchCleaner = cleaner
 }
 
 // LegalHoldChecker blocks deleting a knowledge base covered by an active B32
@@ -46,10 +58,11 @@ func (s *Service) SetLegalHoldChecker(checker LegalHoldChecker) {
 	s.legalHold = checker
 }
 
-// UploadAborter removes storage-side multipart uploads before the knowledge
-// base row (and its upload sessions) is deleted.
+// UploadAborter collects active storage-side multipart uploads inside the
+// knowledge-base delete transaction and returns a post-commit callback so
+// external storage HTTP I/O never runs while PostgreSQL locks are held.
 type UploadAborter interface {
-	AbortKnowledgeBaseUploadsTx(ctx context.Context, tx *gorm.DB, tenantID, knowledgeBaseID string) error
+	CollectKnowledgeBaseUploadsTx(ctx context.Context, tx *gorm.DB, tenantID, knowledgeBaseID string) (func(context.Context) error, error)
 }
 
 func (s *Service) SetUploadAborter(aborter UploadAborter) {
@@ -763,10 +776,12 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 			return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, holdID, caseNumber)
 		}
 	}
+	var abortUploads func(context.Context) error
 	// The tenant lock is the same one uploads take, so an in-flight upload
 	// either commits before the delete (and is cascaded) or starts after it and
 	// fails authorization cleanly instead of hitting a foreign-key error.
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		abortUploads = nil
 		if err := persistence.LockTenantXact(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -774,9 +789,11 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 			return err
 		}
 		if s.uploads != nil {
-			if err := s.uploads.AbortKnowledgeBaseUploadsTx(ctx, tx, principal.TenantID, id); err != nil {
-				return fmt.Errorf("abort knowledge base uploads: %w", err)
+			abortFn, err := s.uploads.CollectKnowledgeBaseUploadsTx(ctx, tx, principal.TenantID, id)
+			if err != nil {
+				return fmt.Errorf("collect knowledge base uploads: %w", err)
 			}
+			abortUploads = abortFn
 		}
 		result := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", id).Delete(&models.KnowledgeBase{})
 		if result.Error != nil {
@@ -805,7 +822,30 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 	if err != nil {
 		return err
 	}
-	return s.authz.BumpRevision(ctx, principal.TenantID)
+	bumpErr := s.authz.BumpRevision(ctx, principal.TenantID)
+	if abortUploads != nil {
+		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if abortErr := abortUploads(abortCtx); abortErr != nil {
+			slog.Warn("knowledge_base_delete_abort_uploads_failed",
+				"tenant_id", principal.TenantID,
+				"knowledge_base_id", id,
+				"error", abortErr,
+			)
+		}
+		abortCancel()
+	}
+	if s.searchCleaner != nil {
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if cleanErr := s.searchCleaner.DeleteKnowledgeBase(cleanCtx, principal.TenantID, id); cleanErr != nil {
+			slog.Error("knowledge_base_delete_search_cleanup_failed",
+				"tenant_id", principal.TenantID,
+				"knowledge_base_id", id,
+				"error", cleanErr,
+			)
+		}
+		cleanCancel()
+	}
+	return bumpErr
 }
 
 func (s *Service) ListMembers(ctx context.Context, principal authz.Principal, id string) ([]models.KnowledgeBaseMember, error) {

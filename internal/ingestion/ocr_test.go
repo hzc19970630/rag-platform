@@ -8,6 +8,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -349,5 +350,80 @@ func TestVisionOCRTranscriberRetriesTransientTimeoutAndRespectsParentCancel(t *t
 	cancelT := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{DB: db, Chatter: cancelledChatter, Model: "qwen4-max"})
 	if got := cancelT.Transcribe(cancelledCtx, "t1", "hash-cancel", OCRPage{PageNumber: 10}); got.SkipReason != OCRSkipTimeout || cancelledChatter.seen != 0 {
 		t.Fatalf("cancelled parent must exit cleanly: %+v calls=%d", got, cancelledChatter.seen)
+	}
+}
+
+type trackingOCRGovernance struct {
+	checkedReqIDs  []string
+	recordedReqIDs []string
+	releasedReqIDs []string
+	releasedCtxErr []error
+}
+
+func (g *trackingOCRGovernance) CheckBudget(_ context.Context, _, _, _, requestID, _ string) (modelregistry.BudgetCheckResult, error) {
+	g.checkedReqIDs = append(g.checkedReqIDs, requestID)
+	return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: requestID}, nil
+}
+
+func (g *trackingOCRGovernance) RecordUsage(_ context.Context, input modelregistry.UsageRecordInput) error {
+	g.recordedReqIDs = append(g.recordedReqIDs, input.RequestID)
+	return nil
+}
+
+func (g *trackingOCRGovernance) RecordFallbackAudit(context.Context, string, string, string, string, string, string, string, string) {
+}
+
+func (g *trackingOCRGovernance) ReleaseBudgetReservation(ctx context.Context, _, _, requestID string) {
+	g.releasedReqIDs = append(g.releasedReqIDs, requestID)
+	g.releasedCtxErr = append(g.releasedCtxErr, ctx.Err())
+}
+
+func TestVisionOCRPassesUniqueRequestIDAndReleasesReservationOnFailureOrCancel(t *testing.T) {
+	// 1. Success passes matching unique non-empty ocrReqID to CheckBudget & RecordUsage (no release).
+	gov := &trackingOCRGovernance{}
+	okChatter := &scriptedOCRChatter{
+		handle: func(req model.ChatRequest) (model.ChatResponse, error) {
+			return model.ChatResponse{Text: "hello", Model: req.Model, PromptTokens: 10, CompletionTokens: 5}, nil
+		},
+	}
+	okT := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		Chatter:    okChatter,
+		Model:      "vlm-1",
+		Governance: gov,
+	})
+	res := okT.Transcribe(context.Background(), "t1", "h-ok", OCRPage{KnowledgeBaseID: "kb-1", PageNumber: 1, Content: []byte("img")})
+	if res.SkipReason != "" || len(gov.checkedReqIDs) != 1 || gov.checkedReqIDs[0] == "" {
+		t.Fatalf("expected non-empty ocrReqID on success, res=%+v checked=%v", res, gov.checkedReqIDs)
+	}
+	if len(gov.recordedReqIDs) != 1 || gov.recordedReqIDs[0] != gov.checkedReqIDs[0] {
+		t.Fatalf("RecordUsage must receive matching ocrReqID: checked=%v recorded=%v", gov.checkedReqIDs, gov.recordedReqIDs)
+	}
+	if len(gov.releasedReqIDs) != 0 {
+		t.Fatalf("successful OCR must not release after RecordUsage, got %v", gov.releasedReqIDs)
+	}
+
+	// 2. Failure / canceled context releases reservation with uncanceled context!
+	failGov := &trackingOCRGovernance{}
+	failChatter := &scriptedOCRChatter{
+		handle: func(model.ChatRequest) (model.ChatResponse, error) {
+			return model.ChatResponse{}, errors.New("provider error")
+		},
+	}
+	failT := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		Chatter:    failChatter,
+		Model:      "vlm-1",
+		Governance: failGov,
+	})
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	failRes := failT.Transcribe(cancelledCtx, "t1", "h-fail", OCRPage{KnowledgeBaseID: "kb-1", PageNumber: 2, Content: []byte("img")})
+	if failRes.SkipReason != OCRSkipTimeout {
+		t.Fatalf("expected timeout skip on canceled ctx, got %+v", failRes)
+	}
+	if len(failGov.checkedReqIDs) != 1 || len(failGov.releasedReqIDs) != 1 || failGov.releasedReqIDs[0] != failGov.checkedReqIDs[0] {
+		t.Fatalf("expected reservation released on cancel/failure: checked=%v released=%v", failGov.checkedReqIDs, failGov.releasedReqIDs)
+	}
+	if failGov.releasedCtxErr[0] != nil {
+		t.Fatalf("release must use context.WithoutCancel, got err=%v", failGov.releasedCtxErr[0])
 	}
 }

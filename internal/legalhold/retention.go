@@ -191,7 +191,7 @@ func (s *Service) ResolveRetention(ctx context.Context, tenantID, knowledgeBaseI
 // ExcludedKnowledgeBaseIDs for any KB that defines an explicit override policy
 // so KB overrides (including auto_expire_days = 0) are never clobbered.
 func (s *Service) ListAutoExpirePolicies(ctx context.Context) ([]AutoExpirePolicy, error) {
-	if !s.hasTable(s.db, &s.hasRetentionTable, &models.RetentionPolicy{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasRetentionTable, &models.RetentionPolicy{}) {
 		return nil, nil
 	}
 	var rows []models.RetentionPolicy
@@ -239,7 +239,7 @@ func (s *Service) resolvePolicyForKB(ctx context.Context, tenantID, kbID string)
 		ExpiryAction:           ExpiryActionDelete,
 		Source:                 "default",
 	}
-	if !s.hasTable(s.db, &s.hasRetentionTable, &models.RetentionPolicy{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasRetentionTable, &models.RetentionPolicy{}) {
 		return result, nil
 	}
 	var rows []models.RetentionPolicy
@@ -297,11 +297,11 @@ func (s *Service) resolvePolicyForKB(ctx context.Context, tenantID, kbID string)
 // CheckDocumentHold reports whether an active legal hold covers the document or
 // any of its versions using a single indexed SQL lookup (LIMIT 1).
 func (s *Service) CheckDocumentHold(ctx context.Context, tenantID, knowledgeBaseID, documentID string, versionIDs []string) (*HoldMatch, error) {
-	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return nil, nil
 	}
 	now := s.currentTime()
-	hasVersionsTable := s.hasTable(s.db, &s.hasDocVersionsTable, &models.DocumentVersion{})
+	hasVersionsTable := s.hasTable(s.contextDB(ctx), &s.hasDocVersionsTable, &models.DocumentVersion{})
 	var holds []models.LegalHold
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		query := activeHoldsOn(tx, tenantID, now)
@@ -341,7 +341,7 @@ func (s *Service) CheckDocumentHold(ctx context.Context, tenantID, knowledgeBase
 // with active version-scoped hold IDs.
 func (s *Service) BatchHeldDocumentIDs(ctx context.Context, tenantID string, docs []models.Document) (map[string]HoldMatch, error) {
 	matched := map[string]HoldMatch{}
-	if len(docs) == 0 || !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
+	if len(docs) == 0 || !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return matched, nil
 	}
 	now := s.currentTime()
@@ -433,7 +433,7 @@ func (s *Service) BatchHeldDocumentIDs(ctx context.Context, tenantID string, doc
 // CheckKnowledgeBaseHold reports whether an active legal hold covers the
 // knowledge base directly or via any document/version inside it.
 func (s *Service) CheckKnowledgeBaseHold(ctx context.Context, tenantID, knowledgeBaseID string) (*HoldMatch, error) {
-	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return nil, nil
 	}
 	now := s.currentTime()

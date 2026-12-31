@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,10 +19,17 @@ import (
 )
 
 const (
-	maxFolderDepth    = 16
-	maxFolderNameSize = 255
-	maxTagNameSize    = 64
+	maxFolderDepth                = 16
+	maxFolderNameSize             = 255
+	maxTagNameSize                = 64
+	folderIndexRefreshInlineLimit = 16
+	folderIndexRefreshConcurrency = 4
+	folderIndexRefreshTimeout     = 2 * time.Minute
 )
+
+type folderPathPrefixUpdater interface {
+	UpdateFolderPathPrefix(ctx context.Context, tenantID, knowledgeBaseID, oldPrefix, newPrefix string) error
+}
 
 // FolderUpdate changes a folder name and/or moves it under another folder.
 // nil means "keep", an empty ParentID means the root level.
@@ -147,9 +156,19 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 			return models.Folder{}, err
 		}
 	}
+	var (
+		actuallyMoved bool
+		oldPath       string
+		movedPath     string
+		movedKBID     string
+	)
 	// Every validation below re-runs inside the transaction: the KB lock makes
 	// the cycle/depth checks and the subtree rewrite one serial unit.
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		actuallyMoved = false
+		oldPath = ""
+		movedPath = ""
+		movedKBID = ""
 		if err := persistence.LockKnowledgeBaseXact(tx, principal.TenantID, folder.KnowledgeBaseID); err != nil {
 			return err
 		}
@@ -189,9 +208,10 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 				newDepth = parent.Depth + 1
 			}
 			delta = newDepth - current.Depth
+			escapedPath := escapeLikeValue(current.Path) + "%"
 			var deepest int
 			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Folder{}).
-				Where("knowledge_base_id = ? AND path LIKE ?", current.KnowledgeBaseID, current.Path+"%").
+				Where("knowledge_base_id = ? AND path LIKE ? ESCAPE '!'", current.KnowledgeBaseID, escapedPath).
 				Select("COALESCE(MAX(depth), 0)").Scan(&deepest).Error; err != nil {
 				return fmt.Errorf("load folder subtree depth: %w", err)
 			}
@@ -200,7 +220,7 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 			}
 			var subtree []models.Folder
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND path LIKE ?", current.KnowledgeBaseID, current.Path+"%").
+				Where("knowledge_base_id = ? AND path LIKE ? ESCAPE '!'", current.KnowledgeBaseID, escapedPath).
 				Find(&subtree).Error; err != nil {
 				return fmt.Errorf("load folder subtree: %w", err)
 			}
@@ -212,6 +232,10 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 					return fmt.Errorf("move folder subtree: %w", err)
 				}
 			}
+			actuallyMoved = true
+			oldPath = current.Path
+			movedPath = newPath
+			movedKBID = current.KnowledgeBaseID
 		}
 		updates := map[string]any{"name": name, "updated_at": time.Now().UTC()}
 		if moving {
@@ -232,32 +256,79 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 	if err != nil {
 		return models.Folder{}, err
 	}
-	if movingRequested {
+	if movingRequested || actuallyMoved {
 		if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
 			return models.Folder{}, err
 		}
-		if s.index != nil {
-			updatedFolder, loadErr := s.loadFolderByID(ctx, principal.TenantID, folder.ID)
-			if loadErr == nil {
-				var folderIDs []string
-				if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-					Model(&models.Folder{}).
-					Where("knowledge_base_id = ? AND path LIKE ?", updatedFolder.KnowledgeBaseID, updatedFolder.Path+"%").
-					Pluck("id", &folderIDs).Error; err == nil && len(folderIDs) > 0 {
-					var docs []models.Document
-					if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-						Select("id, latest_version_id").
-						Where("knowledge_base_id = ? AND folder_id IN ? AND deleted_at IS NULL AND status = ?", updatedFolder.KnowledgeBaseID, folderIDs, StatusEvidenceReady).
-						Find(&docs).Error; err == nil {
-						for _, doc := range docs {
-							s.syncVersionIndex(ctx, principal.TenantID, doc.ID, doc.LatestVersionID)
-						}
-					}
-				}
-			}
+		if actuallyMoved {
+			s.refreshMovedFolderIndex(ctx, principal.TenantID, movedKBID, oldPath, movedPath)
 		}
 	}
 	return s.loadFolderByID(ctx, principal.TenantID, folder.ID)
+}
+
+func (s *Service) refreshMovedFolderIndex(ctx context.Context, tenantID, knowledgeBaseID, oldPath, newPath string) {
+	if s.index == nil || oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	if updater, ok := s.index.(folderPathPrefixUpdater); ok {
+		if err := updater.UpdateFolderPathPrefix(tenantdb.WithTenant(ctx, tenantID), tenantID, knowledgeBaseID, oldPath, newPath); err == nil {
+			return
+		} else {
+			slog.Warn("folder_move_prefix_index_update_failed_falling_back",
+				"tenant_id", tenantID,
+				"knowledge_base_id", knowledgeBaseID,
+				"old_path", oldPath,
+				"new_path", newPath,
+				"error", err,
+			)
+		}
+	}
+	db := tenantdb.FromContext(ctx, s.db)
+	var folderIDs []string
+	if err := tenantdb.MustScoped(db, tenantID).
+		Model(&models.Folder{}).
+		Where("knowledge_base_id = ? AND path LIKE ? ESCAPE '!'", knowledgeBaseID, escapeLikeValue(newPath)+"%").
+		Pluck("id", &folderIDs).Error; err != nil || len(folderIDs) == 0 {
+		return
+	}
+	var docs []models.Document
+	if err := tenantdb.MustScoped(db, tenantID).
+		Select("id, latest_version_id").
+		Where("knowledge_base_id = ? AND folder_id IN ? AND deleted_at IS NULL AND status = ?", knowledgeBaseID, folderIDs, StatusEvidenceReady).
+		Find(&docs).Error; err != nil || len(docs) == 0 {
+		return
+	}
+	if len(docs) <= folderIndexRefreshInlineLimit {
+		for _, doc := range docs {
+			s.syncVersionIndex(ctx, tenantID, doc.ID, doc.LatestVersionID)
+		}
+		return
+	}
+	// Build a clean detached context carrying ONLY the tenant ID (never
+	// inheriting an HTTP request's *sql.Tx via context.WithoutCancel) so
+	// concurrent background workers never share or race on a request tx.
+	bgCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), tenantID), folderIndexRefreshTimeout)
+	go func() {
+		defer cancel()
+		sem := make(chan struct{}, folderIndexRefreshConcurrency)
+		var wg sync.WaitGroup
+		for _, doc := range docs {
+			select {
+			case <-bgCtx.Done():
+				wg.Wait()
+				return
+			case sem <- struct{}{}:
+			}
+			wg.Add(1)
+			go func(docID, versionID string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				s.syncVersionIndex(bgCtx, tenantID, docID, versionID)
+			}(doc.ID, doc.LatestVersionID)
+		}
+		wg.Wait()
+	}()
 }
 
 func (s *Service) DeleteFolder(ctx context.Context, principal authz.Principal, folderID string, recursive bool) error {
@@ -386,7 +457,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 			var preSubtree []models.Folder
 			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 				Select("id").
-				Where("knowledge_base_id = ? AND path LIKE ?", folder.KnowledgeBaseID, folder.Path+"%").
+				Where("knowledge_base_id = ? AND path LIKE ? ESCAPE '!'", folder.KnowledgeBaseID, escapeLikeValue(folder.Path)+"%").
 				Find(&preSubtree).Error; err != nil {
 				return fmt.Errorf("load folder subtree: %w", err)
 			}
@@ -420,7 +491,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 			}
 			var subtree []models.Folder
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND path LIKE ?", current.KnowledgeBaseID, current.Path+"%").
+				Where("knowledge_base_id = ? AND path LIKE ? ESCAPE '!'", current.KnowledgeBaseID, escapeLikeValue(current.Path)+"%").
 				Order("depth DESC").Find(&subtree).Error; err != nil {
 				return fmt.Errorf("load folder subtree: %w", err)
 			}
@@ -496,7 +567,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 }
 
 func (s *Service) loadFolder(ctx context.Context, tenantID, knowledgeBaseID, folderID string) (models.Folder, error) {
-	return s.loadFolderOn(ctx, s.db, tenantID, knowledgeBaseID, folderID)
+	return s.loadFolderOn(ctx, tenantdb.FromContext(ctx, s.db), tenantID, knowledgeBaseID, folderID)
 }
 
 func (s *Service) loadFolderOn(ctx context.Context, db *gorm.DB, tenantID, knowledgeBaseID, folderID string) (models.Folder, error) {
@@ -512,7 +583,7 @@ func (s *Service) loadFolderOn(ctx context.Context, db *gorm.DB, tenantID, knowl
 }
 
 func (s *Service) loadFolderByID(ctx context.Context, tenantID, folderID string) (models.Folder, error) {
-	return s.loadFolderByIDOn(ctx, s.db, tenantID, folderID)
+	return s.loadFolderByIDOn(ctx, tenantdb.FromContext(ctx, s.db), tenantID, folderID)
 }
 
 func (s *Service) loadFolderByIDOn(ctx context.Context, db *gorm.DB, tenantID, folderID string) (models.Folder, error) {
@@ -527,7 +598,7 @@ func (s *Service) loadFolderByIDOn(ctx context.Context, db *gorm.DB, tenantID, f
 }
 
 func (s *Service) ensureSiblingNameFree(ctx context.Context, tenantID, knowledgeBaseID, parentID, name, excludeID string) error {
-	return s.ensureSiblingNameFreeOn(ctx, s.db, tenantID, knowledgeBaseID, parentID, name, excludeID)
+	return s.ensureSiblingNameFreeOn(ctx, tenantdb.FromContext(ctx, s.db), tenantID, knowledgeBaseID, parentID, name, excludeID)
 }
 
 func (s *Service) ensureSiblingNameFreeOn(ctx context.Context, db *gorm.DB, tenantID, knowledgeBaseID, parentID, name, excludeID string) error {

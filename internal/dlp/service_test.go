@@ -523,3 +523,67 @@ func TestDLPCrossReplicaPubSubInvalidationAndOutageIsolation(t *testing.T) {
 		t.Fatal("expected StartInvalidationSubscriber on unreachable client to fail")
 	}
 }
+
+func TestUpsertPolicyPreservesCustomRulesWhenOmittedAndClearsWhenExplicitEmpty(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.KnowledgeBase{}, &models.DLPPolicy{}, &models.AuditLog{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-1", Name: "Fin", CreatedAt: now})
+	db.Create(&models.User{ID: "u-admin", Email: "a@fin.test", DisplayName: "Admin", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-1", UserID: "u-admin", Role: "admin", CreatedAt: now})
+
+	svc := NewService(db, nil)
+	ctx := context.Background()
+	admin := authz.Principal{TenantID: "t-1", SubjectID: "u-admin"}
+
+	custom := []CustomRuleConfig{
+		{Name: "acct_code", Pattern: `ACCT-\d{6}`, Action: ActionRedact, Replacement: "[ACCT]", Enabled: true},
+	}
+	created, err := svc.UpsertPolicy(ctx, admin, UpsertInput{
+		Enabled: true, Mode: ModeMask, ApplyOnIngest: true, ApplyOnQuery: true, ApplyOnOutput: true,
+		CustomRules: custom,
+	})
+	if err != nil || len(created.CustomRules) != 1 || created.CustomRules[0].Name != "acct_code" {
+		t.Fatalf("initial UpsertPolicy with custom rule: %+v err=%v", created, err)
+	}
+
+	// Updating mode with CustomRules == nil must preserve existing custom rules.
+	updated, err := svc.UpsertPolicy(ctx, admin, UpsertInput{
+		Enabled: true, Mode: ModeBlock, ApplyOnIngest: true, ApplyOnQuery: true, ApplyOnOutput: true,
+		CustomRules: nil,
+	})
+	if err != nil {
+		t.Fatalf("UpsertPolicy with nil CustomRules: %v", err)
+	}
+	if len(updated.CustomRules) != 1 || updated.CustomRules[0].Name != "acct_code" {
+		t.Fatalf("nil CustomRules wiped existing custom rules: %+v", updated.CustomRules)
+	}
+	// Verify persisted policy still enforces the preserved custom rule.
+	if _, err := svc.ApplyStage(ctx, "t-1", "", StageIngest, "customer ACCT-123456"); !errors.Is(err, apperror.ErrDLPBlocked) {
+		t.Fatalf("preserved custom rule did not trigger after update: %v", err)
+	}
+
+	// Explicit empty non-nil slice clears custom rules.
+	cleared, err := svc.UpsertPolicy(ctx, admin, UpsertInput{
+		Enabled: true, Mode: ModeBlock, ApplyOnIngest: true, ApplyOnQuery: true, ApplyOnOutput: true,
+		CustomRules: []CustomRuleConfig{},
+	})
+	if err != nil {
+		t.Fatalf("UpsertPolicy with empty CustomRules: %v", err)
+	}
+	if len(cleared.CustomRules) != 0 {
+		t.Fatalf("explicit empty CustomRules must clear custom rules, got %+v", cleared.CustomRules)
+	}
+	res, err := svc.ApplyStage(ctx, "t-1", "", StageIngest, "customer ACCT-123456")
+	if err != nil || res.Blocked || res.Modified {
+		t.Fatalf("cleared custom rule still fired: res=%+v err=%v", res, err)
+	}
+}

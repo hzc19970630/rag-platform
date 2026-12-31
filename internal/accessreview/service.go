@@ -11,9 +11,11 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Service owns B33 access review campaigns, hygiene findings, immediate
@@ -343,8 +345,15 @@ func (s *Service) DecideItem(ctx context.Context, principal authz.Principal, cam
 	var updated models.AccessReviewItem
 	shouldBumpRevision := false
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := persistence.LockResourceXact(tx, "access_review_campaign:"+principal.TenantID+":"+campaign.ID, persistence.DefaultXactLockTimeout); err != nil {
+			return err
+		}
 		var liveCampaign models.AccessReviewCampaign
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", campaign.ID).First(&liveCampaign).Error; err != nil {
+		campaignQuery := tenantdb.MustScoped(tx, principal.TenantID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			campaignQuery = campaignQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := campaignQuery.Where("id = ?", campaign.ID).First(&liveCampaign).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return apperror.ErrNotFound
 			}
@@ -354,7 +363,11 @@ func (s *Service) DecideItem(ctx context.Context, principal authz.Principal, cam
 			return fmt.Errorf("%w: campaign is %s", apperror.ErrConflict, liveCampaign.Status)
 		}
 		var item models.AccessReviewItem
-		if err := tenantdb.MustScoped(tx, principal.TenantID).
+		itemQuery := tenantdb.MustScoped(tx, principal.TenantID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			itemQuery = itemQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := itemQuery.
 			Where("campaign_id = ? AND id = ?", campaign.ID, itemID).
 			First(&item).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -448,6 +461,23 @@ func (s *Service) CompleteCampaign(ctx context.Context, principal authz.Principa
 	var summary CampaignSummary
 	now := s.currentTime()
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := persistence.LockResourceXact(tx, "access_review_campaign:"+principal.TenantID+":"+campaign.ID, persistence.DefaultXactLockTimeout); err != nil {
+			return err
+		}
+		var liveCampaign models.AccessReviewCampaign
+		campaignQuery := tenantdb.MustScoped(tx, principal.TenantID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			campaignQuery = campaignQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := campaignQuery.Where("id = ?", campaign.ID).First(&liveCampaign).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return fmt.Errorf("reload access review campaign: %w", err)
+		}
+		if liveCampaign.Status != CampaignStatusOpen {
+			return fmt.Errorf("%w: campaign is already %s", apperror.ErrConflict, liveCampaign.Status)
+		}
 		summaries, sumErr := summarizeCampaignsTx(tx, principal.TenantID, []string{campaign.ID})
 		if sumErr != nil {
 			return sumErr
@@ -471,6 +501,7 @@ func (s *Service) CompleteCampaign(ctx context.Context, principal authz.Principa
 		if res.RowsAffected == 0 {
 			return fmt.Errorf("%w: campaign is no longer open", apperror.ErrConflict)
 		}
+		campaign = liveCampaign
 		campaign.Status = CampaignStatusCompleted
 		campaign.CompletedBy = &completedBy
 		campaign.CompletedAt = &now
@@ -496,6 +527,23 @@ func (s *Service) CancelCampaign(ctx context.Context, principal authz.Principal,
 	var summary CampaignSummary
 	now := s.currentTime()
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := persistence.LockResourceXact(tx, "access_review_campaign:"+principal.TenantID+":"+campaign.ID, persistence.DefaultXactLockTimeout); err != nil {
+			return err
+		}
+		var liveCampaign models.AccessReviewCampaign
+		campaignQuery := tenantdb.MustScoped(tx, principal.TenantID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			campaignQuery = campaignQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := campaignQuery.Where("id = ?", campaign.ID).First(&liveCampaign).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return fmt.Errorf("reload access review campaign: %w", err)
+		}
+		if liveCampaign.Status != CampaignStatusOpen {
+			return fmt.Errorf("%w: campaign is already %s", apperror.ErrConflict, liveCampaign.Status)
+		}
 		summaries, sumErr := summarizeCampaignsTx(tx, principal.TenantID, []string{campaign.ID})
 		if sumErr != nil {
 			return sumErr
@@ -510,6 +558,7 @@ func (s *Service) CancelCampaign(ctx context.Context, principal authz.Principal,
 		if res.RowsAffected == 0 {
 			return fmt.Errorf("%w: campaign is no longer open", apperror.ErrConflict)
 		}
+		campaign = liveCampaign
 		campaign.Status = CampaignStatusCancelled
 		campaign.UpdatedAt = now
 		return recordAuditTx(tx, principal, "access_review_cancelled", "access_review", campaign.ID, true, "campaign_cancelled")

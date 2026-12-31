@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
@@ -452,7 +454,8 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		coalescer      *deltaCoalescer
 		bufferedDeltas []string
 	)
-	if !toolMode && s.canStreamDeltas(ctx, principal.TenantID, conversation.KnowledgeBaseID) {
+	canStream := !toolMode && s.canStreamDeltas(ctx, principal.TenantID, conversation.KnowledgeBaseID)
+	if canStream {
 		if !prepared.asyncStream && prepared.emitDelta != nil {
 			// Live sync SSE: push provisional deltas ephemerally to the active
 			// connection only without persisting unvalidated text to stream_events.
@@ -462,13 +465,19 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			})
 			call.onDelta = coalescer.Push
 		} else if prepared.asyncStream {
-			// Async worker: coalesce deltas in memory and persist them ONLY
-			// after DLP, citation validation, and ACL re-checks all succeed.
+			// Async worker: coalesce deltas in memory (and publish ephemeral
+			// live deltas over Redis Pub/Sub only when Output DLP is confirmed
+			// inactive), then persist them ONLY after DLP, citation validation,
+			// and ACL re-checks all succeed.
 			coalescer = newDeltaCoalescer(true, func(chunk string) error {
 				guard.markEvent(EventDelta, map[string]any{"delta": chunk})
 				bufferedDeltas = append(bufferedDeltas, chunk)
+				s.publishLiveDelta(ctx, principal.TenantID, requestID, chunk)
 				return nil
 			})
+			if s.hasLiveDeltaPubSub() {
+				coalescer.immediateFirst = true
+			}
 			call.onDelta = coalescer.Push
 		}
 	}
@@ -509,6 +518,9 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			})
 		}
 		code := CodeModelError
+		if errors.Is(generateErr, apperror.ErrQuotaExceeded) {
+			code = apperror.CodeQuotaExceeded
+		}
 		if errors.Is(generateErr, context.DeadlineExceeded) {
 			code = CodeTimeout
 		}
@@ -583,6 +595,9 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			promptTokens: response.PromptTokens, completionTokens: response.CompletionTokens,
 		})
 	}
+	if validation.InjectionSuspected {
+		_ = emitEvent(EventThinking, map[string]any{"injectionSuspected": true})
+	}
 
 	citations, dropped, err := s.resolveCitations(ctx, scope, validation.CitedIndexes, registry)
 	if err != nil {
@@ -623,10 +638,24 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerDelivering, "citationCount": len(citations)}); err != nil {
 		return AnswerResult{}, err
 	}
-	if prepared.asyncStream && len(bufferedDeltas) > 0 && strings.Join(bufferedDeltas, "") == response.Text {
-		for _, chunk := range bufferedDeltas {
-			if err := emitEvent(EventDelta, map[string]any{"delta": chunk}); err != nil {
-				return AnswerResult{}, err
+	if prepared.asyncStream {
+		if len(bufferedDeltas) > 0 {
+			deltasToEmit := bufferedDeltas
+			if strings.Join(bufferedDeltas, "") != response.Text {
+				deltasToEmit = chunkTextByRunes(response.Text, asyncDeltaMinRunes)
+			}
+			for _, chunk := range deltasToEmit {
+				if err := emitEvent(EventDelta, map[string]any{"delta": chunk}); err != nil {
+					return AnswerResult{}, err
+				}
+			}
+		} else if s.dlp != nil && !toolMode && !canStream && strings.TrimSpace(response.Text) != "" {
+			if _, isStreamer := s.chat.(model.StreamingChatter); isStreamer {
+				for _, chunk := range chunkTextByRunes(response.Text, asyncDeltaMinRunes) {
+					if err := emitEvent(EventDelta, map[string]any{"delta": chunk}); err != nil {
+						return AnswerResult{}, err
+					}
+				}
 			}
 		}
 	}
@@ -760,8 +789,11 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 		}
 		if err := s.persistCitations(writeCtx, messageID, input.principal, input.conversation, input.citations); err != nil {
 			// The message is already durable, so a silent error would leave the SSE
-			// tail waiting forever: terminate the stream explicitly.
-			_ = emitEvent(EventError, map[string]any{"code": "citation_persist_failed", "message": err.Error()})
+			// tail waiting forever: terminate the stream explicitly with a safe message.
+			slog.Error("conversation_citation_persist_failed",
+				"tenant_id", input.principal.TenantID, "request_id", input.requestID, "error", err,
+			)
+			_ = emitEvent(EventError, map[string]any{"code": "citation_persist_failed", "message": "failed to persist answer citations"})
 			return AnswerResult{}, err
 		}
 		if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
@@ -971,6 +1003,25 @@ func (c *deltaCoalescer) flushLocked() error {
 	return c.emit(chunk)
 }
 
+func chunkTextByRunes(text string, maxRunes int) []string {
+	if text == "" {
+		return nil
+	}
+	if maxRunes <= 0 {
+		return []string{text}
+	}
+	runes := []rune(text)
+	out := make([]string, 0, (len(runes)+maxRunes-1)/maxRunes)
+	for start := 0; start < len(runes); start += maxRunes {
+		end := start + maxRunes
+		if end > len(runes) {
+			end = len(runes)
+		}
+		out = append(out, string(runes[start:end]))
+	}
+	return out
+}
+
 func (s *Service) systemInstruction(evidence retrieval.EvidenceSet) (string, error) {
 	instruction, err := s.prompts.Render(prompts.SystemPrompt, nil)
 	if err != nil {
@@ -1016,16 +1067,22 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 	}
 	refs := make([]authz.ResourceRef, 0, len(indexes))
 	seenRefs := make(map[string]struct{}, len(indexes))
-	addRef := func(kbID, chunkID string) {
-		if chunkID == "" {
+	addRef := func(resType, kbID, resID string) {
+		kbID = strings.TrimSpace(kbID)
+		if resType == "" || kbID == "" || resID == "" {
 			return
 		}
-		key := kbID + "\x00" + chunkID
+		key := resType + "\x00" + kbID + "\x00" + resID
 		if _, exists := seenRefs[key]; exists {
 			return
 		}
 		seenRefs[key] = struct{}{}
-		refs = append(refs, authz.ResourceRef{TenantID: scope.TenantID, KnowledgeBaseID: kbID, ResourceID: chunkID, ResourceType: "chunk"})
+		refs = append(refs, authz.ResourceRef{
+			TenantID:        scope.TenantID,
+			KnowledgeBaseID: kbID,
+			ResourceID:      resID,
+			ResourceType:    resType,
+		})
 	}
 	views := make([]CitationView, 0, len(indexes))
 	candidates := make([]retrieval.Candidate, 0, len(indexes))
@@ -1038,14 +1095,22 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 		citation.Rank = rank + 1
 		views = append(views, citation)
 		candidates = append(candidates, candidate)
-		// Tool executors already enforced KB access for row evidence; there is
-		// no chunk row to re-check through the chunk authorization port.
-		if candidate.TableAssetID != "" {
+		kbID := strings.TrimSpace(candidate.KnowledgeBaseID)
+		if kbID == "" {
 			continue
 		}
-		addRef(candidate.KnowledgeBaseID, candidate.ChunkID)
+		if candidate.TableAssetID != "" {
+			// Table citations have no chunk row, so re-check their backing
+			// document through FilterReadable; missing DocumentID or
+			// KnowledgeBaseID fails closed.
+			if strings.TrimSpace(candidate.DocumentID) != "" {
+				addRef("document", kbID, candidate.DocumentID)
+			}
+			continue
+		}
+		addRef("chunk", kbID, candidate.ChunkID)
 		for _, sourceID := range candidate.SourceChunkIDs {
-			addRef(candidate.KnowledgeBaseID, sourceID)
+			addRef("chunk", kbID, sourceID)
 		}
 	}
 	readable, err := s.authz.FilterReadable(ctx, scope, refs)
@@ -1055,37 +1120,44 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 	allowed := make(map[string]bool, len(readable))
 	allowedAnyKB := make(map[string]bool)
 	for _, ref := range readable {
+		resType := ref.ResourceType
+		if resType == "" {
+			resType = "chunk"
+		}
 		if ref.KnowledgeBaseID != "" {
-			allowed[ref.KnowledgeBaseID+"\x00"+ref.ResourceID] = true
+			allowed[resType+"\x00"+ref.KnowledgeBaseID+"\x00"+ref.ResourceID] = true
 		} else {
-			allowedAnyKB[ref.ResourceID] = true
+			allowedAnyKB[resType+"\x00"+ref.ResourceID] = true
 		}
 	}
-	isAllowed := func(kbID, chunkID string) bool {
-		if chunkID == "" {
+	isAllowed := func(resType, kbID, resID string) bool {
+		kbID = strings.TrimSpace(kbID)
+		if resType == "" || kbID == "" || resID == "" {
 			return false
 		}
-		if allowed[kbID+"\x00"+chunkID] {
+		if allowed[resType+"\x00"+kbID+"\x00"+resID] {
 			return true
 		}
-		return allowedAnyKB[chunkID]
+		return allowedAnyKB[resType+"\x00"+resID]
 	}
 	kept := make([]CitationView, 0, len(views))
 	for idx, view := range views {
-		// Table rows were authorized by the tool executor and have no chunk
-		// row to re-check; chunk citations (and every backing source chunk of a
-		// derived wiki/relation candidate) still go through the ACL filter.
-		if view.TableAssetID != "" {
-			kept = append(kept, view)
+		kbID := strings.TrimSpace(candidates[idx].KnowledgeBaseID)
+		if kbID == "" {
 			continue
 		}
-		kbID := candidates[idx].KnowledgeBaseID
-		if !isAllowed(kbID, view.ChunkID) {
+		if view.TableAssetID != "" {
+			if strings.TrimSpace(candidates[idx].DocumentID) != "" && isAllowed("document", kbID, candidates[idx].DocumentID) {
+				kept = append(kept, view)
+			}
+			continue
+		}
+		if !isAllowed("chunk", kbID, view.ChunkID) {
 			continue
 		}
 		allSourcesAllowed := true
 		for _, sourceID := range candidates[idx].SourceChunkIDs {
-			if sourceID != "" && !isAllowed(kbID, sourceID) {
+			if sourceID != "" && !isAllowed("chunk", kbID, sourceID) {
 				allSourcesAllowed = false
 				break
 			}
@@ -1192,11 +1264,81 @@ func (s *Service) titleForConversation(ctx context.Context, conversation models.
 	if s.chat != nil && s.prompts != nil && s.chat.Name() != localChatName {
 		if rawTemplate, ok := s.prompts.Raw(prompts.ConversationTitle); ok {
 			template := strings.ReplaceAll(rawTemplate, "{{max_chars}}", strconv.Itoa(conversationTitleMaxRunes))
-			titleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			response, err := s.chat.Complete(titleCtx, model.ChatRequest{ContextTemplate: template, Query: query, MaxTokens: 32})
-			cancel()
-			if err == nil && strings.TrimSpace(response.Text) != "" {
-				title = truncateRunes(response.Text, conversationTitleMaxRunes)
+			tenantID := strings.TrimSpace(conversation.TenantID)
+			kbID := strings.TrimSpace(conversation.KnowledgeBaseID)
+			var (
+				gov            ModelBudgetGovernance
+				titleReqID     string
+				budgetReserved bool
+				usageRecorded  bool
+				skipLLM        bool
+			)
+			if s.models != nil && tenantID != "" {
+				if g, ok := s.models.(ModelBudgetGovernance); ok {
+					gov = g
+					if convID := strings.TrimSpace(conversation.ID); convID != "" {
+						titleReqID = "title:" + convID
+					} else if generated, genErr := newID("title"); genErr == nil {
+						titleReqID = generated
+					} else {
+						titleReqID = fmt.Sprintf("title:%d", time.Now().UTC().UnixNano())
+					}
+					checkRes, budgetErr := gov.CheckBudget(ctx, tenantID, kbID, "title", titleReqID, conversation.UserID)
+					if budgetErr != nil {
+						// Budget rejection degrades cleanly to the deterministic
+						// truncated title without failing the user's answer.
+						skipLLM = true
+					} else {
+						if strings.TrimSpace(checkRes.ReservationID) != "" {
+							titleReqID = checkRes.ReservationID
+						}
+						budgetReserved = true
+					}
+				}
+			}
+			if !skipLLM {
+				func() {
+					defer func() {
+						if budgetReserved && !usageRecorded {
+							s.releaseModelBudget(context.WithoutCancel(ctx), tenantID, kbID, titleReqID)
+						}
+					}()
+					titleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					response, err := s.chat.Complete(titleCtx, model.ChatRequest{ContextTemplate: template, Query: query, MaxTokens: 32})
+					cancel()
+					if err != nil {
+						return
+					}
+					if gov != nil && tenantID != "" {
+						usedModel := strings.TrimSpace(response.Model)
+						if usedModel == "" {
+							usedModel = s.chatName()
+						}
+						promptTokens := response.PromptTokens
+						completionTokens := response.CompletionTokens
+						if promptTokens == 0 && completionTokens == 0 {
+							promptTokens = token.Estimate(template) + token.Estimate(query)
+							completionTokens = token.Estimate(response.Text)
+						}
+						if recordErr := gov.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
+							TenantID:         tenantID,
+							KnowledgeBaseID:  kbID,
+							Operation:        "title",
+							Model:            usedModel,
+							PromptTokens:     promptTokens,
+							CompletionTokens: completionTokens,
+							RequestID:        titleReqID,
+							ActorID:          conversation.UserID,
+						}); recordErr != nil {
+							slog.Warn("conversation_title_usage_record_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "model", usedModel, "error", recordErr)
+						} else if usedModel != "" {
+							usageRecorded = true
+						}
+					}
+					if strings.TrimSpace(response.Text) != "" {
+						title = truncateRunes(response.Text, conversationTitleMaxRunes)
+					}
+				}()
 			}
 		}
 	}

@@ -23,9 +23,14 @@ from typing import Any
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from scripts.evalkit.dataset import DatasetError, load_set, validate_common
+    from scripts.evalkit.dataset import (
+        DatasetError,
+        load_set,
+        marker_matches_content,
+        validate_common,
+    )
 else:
-    from .dataset import DatasetError, load_set, validate_common
+    from .dataset import DatasetError, load_set, marker_matches_content, validate_common
 
 REPORT_SCHEMA_VERSION = "EvalIntegrityReportV1"
 
@@ -754,7 +759,7 @@ def evaluate_integrity(
             aligned_evidence = case.get("alignedEvidence") or []
             search_pool = target_contents if target_contents else all_fixture_contents
             for marker in aligned_evidence:
-                if isinstance(marker, str) and marker and not any(marker in doc for doc in search_pool):
+                if isinstance(marker, str) and marker and not any(marker_matches_content(marker, doc) for doc in search_pool):
                     violations.append(
                         IntegrityFinding(
                             rule="unmatched_aligned_evidence",

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ func startFakeCancelRedisWithControl(t *testing.T) (string, func(), func()) {
 	var (
 		mu    sync.Mutex
 		subs  = map[string]map[*fakeCancelPubSubConn]struct{}{}
+		kv    = map[string]string{}
 		conns = map[net.Conn]struct{}{}
 		wg    sync.WaitGroup
 	)
@@ -125,6 +127,46 @@ func startFakeCancelRedisWithControl(t *testing.T) (string, func(), func()) {
 							mu.Unlock()
 							sub.write(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx+1))
 						}
+					case "UNSUBSCRIBE":
+						for idx, ch := range args[1:] {
+							mu.Lock()
+							delete(subs[ch], sub)
+							mu.Unlock()
+							sub.write(fmt.Sprintf("*3\r\n$11\r\nunsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx))
+						}
+					case "SET":
+						if len(args) >= 3 {
+							mu.Lock()
+							kv[args[1]] = args[2]
+							mu.Unlock()
+						}
+						sub.write("+OK\r\n")
+					case "GET":
+						if len(args) < 2 {
+							sub.write("$-1\r\n")
+							continue
+						}
+						mu.Lock()
+						val, ok := kv[args[1]]
+						mu.Unlock()
+						if !ok {
+							sub.write("$-1\r\n")
+						} else {
+							sub.write(fmt.Sprintf("$%d\r\n%s\r\n", len(val), val))
+						}
+					case "MGET":
+						var b strings.Builder
+						b.WriteString(fmt.Sprintf("*%d\r\n", len(args)-1))
+						mu.Lock()
+						for _, key := range args[1:] {
+							if val, ok := kv[key]; ok {
+								b.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(val), val))
+							} else {
+								b.WriteString("$-1\r\n")
+							}
+						}
+						mu.Unlock()
+						sub.write(b.String())
 					case "PUBLISH":
 						if len(args) < 3 {
 							sub.write(":0\r\n")
@@ -276,4 +318,235 @@ func TestCancelSubscriberReconnectsAfterConnectionDrop(t *testing.T) {
 		}
 	}
 	t.Fatal("cancel subscriber did not reconnect and deliver cancel broadcast after connection drop")
+}
+
+func TestCancelMarkerPersistedBeforeRegisterImmediatelyCancels(t *testing.T) {
+	addr, stopBroker := startFakeCancelRedis(t)
+	defer stopBroker()
+
+	pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer pubClient.Close()
+	workerClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer workerClient.Close()
+
+	// Publish cancel BEFORE worker registers the active cancel entry (simulating
+	// a cancel arriving while the worker is booting or before RunAnswer/Ask registers).
+	notifier := NewRedisCancelNotifier(pubClient, CancelChannel)
+	if err := notifier.PublishCancel(context.Background(), "tenant-a", "req-early-cancel"); err != nil {
+		t.Fatalf("PublishCancel: %v", err)
+	}
+
+	svc := &Service{}
+	svc.SetCancelClient(workerClient)
+
+	reqCtx, _, unregister := svc.registerActiveCancel(context.Background(), "tenant-a", "user-a", "conv-1", "req-early-cancel")
+	defer unregister()
+
+	select {
+	case <-reqCtx.Done():
+	default:
+		t.Fatal("registerActiveCancel must immediately cancel when durable Redis cancel marker already exists")
+	}
+
+	// Uncancelled requests must remain active.
+	otherCtx, _, unregisterOther := svc.registerActiveCancel(context.Background(), "tenant-a", "user-a", "conv-1", "req-not-cancelled")
+	defer unregisterOther()
+	if otherCtx.Err() != nil {
+		t.Fatalf("unrelated request should not be cancelled, got %v", otherCtx.Err())
+	}
+}
+
+func TestCancelMarkerReconciledViaMGETAfterPubSubDisconnect(t *testing.T) {
+	addr, stopBroker, dropAll := startFakeCancelRedisWithControl(t)
+	defer stopBroker()
+
+	pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer pubClient.Close()
+	subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer subClient.Close()
+
+	svc := &Service{}
+	svc.SetCancelClient(subClient)
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	if err := svc.StartCancelSubscriber(subCtx); err != nil {
+		t.Fatalf("StartCancelSubscriber: %v", err)
+	}
+	defer svc.StopCancelSubscriber()
+
+	// Register active cancel before the disconnect.
+	reqCtx, _, unregister := svc.registerActiveCancel(context.Background(), "tenant-a", "user-a", "conv-1", "req-missed-pubsub")
+	defer unregister()
+
+	// Drop active Pub/Sub connections and immediately publish ONE cancel ONLY while
+	// subscriber is disconnected (Pub/Sub frame will be dropped, only the durable SET
+	// marker survives in Redis).
+	dropAll()
+	notifier := NewRedisCancelNotifier(pubClient, CancelChannel)
+	if err := notifier.PublishCancel(context.Background(), "tenant-a", "req-missed-pubsub"); err != nil {
+		t.Fatalf("PublishCancel during outage: %v", err)
+	}
+
+	select {
+	case <-reqCtx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("reconcileActiveCancels did not cancel active request via MGET after Pub/Sub reconnect")
+	}
+}
+
+func TestLiveDeltaPubSubDeliversChunksAndClosesCleanly(t *testing.T) {
+	addr, stopBroker := startFakeCancelRedis(t)
+	defer stopBroker()
+
+	pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer pubClient.Close()
+	subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer subClient.Close()
+
+	workerSvc := &Service{}
+	workerSvc.SetCancelClient(pubClient)
+	apiSvc := &Service{}
+	apiSvc.SetCancelClient(subClient)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, stop, ok := apiSvc.SubscribeLiveDeltas(ctx, "tenant-a", "req-live-1")
+	if !ok || ch == nil || stop == nil {
+		t.Fatalf("SubscribeLiveDeltas = (chNil=%v, stopNil=%v, ok=%v), want active subscription", ch == nil, stop == nil, ok)
+	}
+
+	want := []string{"Hello ", "world ", "[1]."}
+	for _, chunk := range want {
+		workerSvc.publishLiveDelta(ctx, "tenant-a", "req-live-1", chunk)
+	}
+
+	var got []string
+	deadline := time.After(2 * time.Second)
+	for len(got) < len(want) {
+		select {
+		case chunk, open := <-ch:
+			if !open {
+				t.Fatalf("channel closed early after %v", got)
+			}
+			got = append(got, chunk)
+		case <-deadline:
+			t.Fatalf("timed out waiting for live deltas, got %v want %v", got, want)
+		}
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("delta[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Idempotent stop must close channel cleanly without hanging.
+	stop()
+	stop()
+	select {
+	case _, open := <-ch:
+		if open {
+			t.Fatal("expected live delta channel to be closed after stop()")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("live delta channel did not close promptly after stop()")
+	}
+}
+
+func TestRedisBackoffShortCircuitsOutageAndRecoversAfterCooldown(t *testing.T) {
+	// Blackhole TCP listener accepts connections and never replies, simulating a
+	// hung Redis node during an outage.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	var accepted atomic.Int32
+	var connsMu sync.Mutex
+	var held []net.Conn
+	defer func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			connsMu.Lock()
+			held = append(held, c)
+			connsMu.Unlock()
+		}
+	}()
+
+	hungClient := redis.NewUniversalClient(&redis.UniversalOptions{
+		Addrs:        []string{ln.Addr().String()},
+		MaxRetries:   0,
+		DialTimeout:  100 * time.Millisecond,
+		ReadTimeout:  100 * time.Millisecond,
+		WriteTimeout: 100 * time.Millisecond,
+	})
+	defer hungClient.Close()
+
+	svc := &Service{redisBackoffTTL: 150 * time.Millisecond}
+	svc.SetCancelClient(hungClient)
+
+	// 1. First publish hits the tight timeout (~150ms) and arms the backoff window.
+	firstStart := time.Now()
+	svc.publishLiveDelta(context.Background(), "tenant-a", "req-outage", "chunk-0")
+	if elapsed := time.Since(firstStart); elapsed > time.Second {
+		t.Fatalf("first publishLiveDelta during outage took %v, want fast bounded timeout", elapsed)
+	}
+	if !svc.inRedisBackoff(time.Now()) {
+		t.Fatal("expected Redis backoff to be armed after outage failure")
+	}
+
+	// 2. Subsequent calls during cooldown short-circuit immediately without waiting on Redis.
+	burstStart := time.Now()
+	for i := 0; i < 30; i++ {
+		svc.publishLiveDelta(context.Background(), "tenant-a", "req-outage", "chunk")
+		if svc.hasCancelMarker(context.Background(), "tenant-a", "req-outage") {
+			t.Fatal("hasCancelMarker must return false during backoff")
+		}
+		if _, _, ok := svc.SubscribeLiveDeltas(context.Background(), "tenant-a", "req-outage"); ok {
+			t.Fatal("SubscribeLiveDeltas must return ok=false during backoff")
+		}
+	}
+	if elapsed := time.Since(burstStart); elapsed > 50*time.Millisecond {
+		t.Fatalf("backoff did not short-circuit repeated Redis calls: 90 calls took %v", elapsed)
+	}
+
+	// 3. Recovery after cooldown: swap in healthy broker and wait for TTL expiry
+	//    (testing explicit backoff expiry without calling SetCancelClient which resets it).
+	addr, stopHealthy := startFakeCancelRedis(t)
+	defer stopHealthy()
+	healthyClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer healthyClient.Close()
+
+	svc.cancelMu.Lock()
+	svc.cancelClient = healthyClient
+	svc.cancelMu.Unlock()
+
+	time.Sleep(180 * time.Millisecond)
+	if svc.inRedisBackoff(time.Now()) {
+		t.Fatal("expected backoff to expire after cooldown")
+	}
+	ch, stop, ok := svc.SubscribeLiveDeltas(context.Background(), "tenant-a", "req-recovered")
+	if !ok || ch == nil {
+		t.Fatal("SubscribeLiveDeltas did not recover after backoff cooldown")
+	}
+	defer stop()
+	svc.publishLiveDelta(context.Background(), "tenant-a", "req-recovered", "back online")
+	select {
+	case got := <-ch:
+		if got != "back online" {
+			t.Fatalf("recovered live delta = %q, want %q", got, "back online")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live delta after backoff recovery")
+	}
 }

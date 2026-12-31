@@ -583,4 +583,37 @@ describe("api client", () => {
     expect(getNormalized.get("accept")).toBe("text/event-stream");
     expect(getNormalized.get("last-event-id")).toBe("req-2:5");
   });
+
+  it("parses SSE per WHATWG spec: CR line endings, comments, single-space stripping, object-only JSON, and event: error priority", async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      // Comment line + standalone CR framing + extra leading space after data:
+      ': keepalive\revent: delta\rdata:  {"sequence":1,"type":"delta","data":{"delta":"  indented"}}\r\r',
+      // Non-object / array JSON frames must be ignored cleanly.
+      'event: delta\ndata: null\n\n',
+      'event: delta\ndata: [1, 2, 3]\n\n',
+      'event: delta\ndata: "plain"\n\n',
+      // CRLF split across chunk boundary (\r at end of chunk, \n at start of next)
+      'event: error\r',
+      '\ndata: {"sequence":0,"type":"rate_limit_error","message":"too fast"}\r\n\r\n',
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(encoder.encode(c));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+    ));
+
+    const events: StreamEvent[] = [];
+    await streamGet("/requests/req-whatwg/events", (event) => events.push(event));
+
+    expect(events).toHaveLength(2);
+    expect(events[0].type).toBe("delta");
+    expect(events[0].data).toEqual({ delta: "  indented" });
+    expect(events[1].type).toBe("error");
+    expect(events[1].data).toMatchObject({ code: "rate_limit_error", message: "too fast" });
+  });
 });

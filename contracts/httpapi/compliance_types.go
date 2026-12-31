@@ -355,7 +355,7 @@ type DLPPolicyUpsertRequest struct {
 	ApplyOnQuery    bool             `json:"applyOnQuery"`
 	ApplyOnOutput   bool             `json:"applyOnOutput"`
 	BuiltinRules    []DLPBuiltinRule `json:"builtinRules,omitempty"`
-	CustomRules     []DLPCustomRule  `json:"customRules,omitempty"`
+	CustomRules     *[]DLPCustomRule `json:"customRules,omitempty"`
 }
 
 type DLPTestRequest struct {

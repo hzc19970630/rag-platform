@@ -5,7 +5,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6a
 ARG TARGETOS
 ARG TARGETARCH
 ARG GOPROXY=https://goproxy.cn,https://mirrors.aliyun.com/goproxy/,direct
-ARG GOSUMDB=sum.golang.google.cn
+ARG GOSUMDB=sum.golang.org
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown

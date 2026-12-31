@@ -40,6 +40,7 @@ type Service struct {
 	hasExportsTable     atomic.Bool
 	hasDocVersionsTable atomic.Bool
 	hasDocumentsTable   atomic.Bool
+	hasTableAssetsTable atomic.Bool
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
@@ -79,6 +80,16 @@ var (
 	// the configured MaxExportBundleBytes disk safety budget.
 	ErrExportBundleTooLarge = errors.New("legalhold: ediscovery export bundle exceeds maximum size limit")
 )
+
+func (s *Service) contextDB(ctx context.Context) *gorm.DB {
+	if s == nil || s.db == nil {
+		if tx := tenantdb.TxFrom(ctx); tx != nil {
+			return tx.WithContext(ctx)
+		}
+		return nil
+	}
+	return tenantdb.FromContext(ctx, s.db)
+}
 
 func (s *Service) hasTable(db *gorm.DB, cached *atomic.Bool, model any) bool {
 	if s == nil || db == nil {

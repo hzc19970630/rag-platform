@@ -112,8 +112,12 @@ def _validate_cql_filter(raw: Any) -> str:
 
 
 def _is_allowed_sharepoint_download_url(download_url: str, base_url: str) -> bool:
-    parsed = validate_upstream_url(download_url, require_https=not is_loopback_host(urllib.parse.urlsplit(base_url).hostname or ""))
-    if (parsed.scheme.lower(), parsed.netloc.lower()) == url_origin(base_url):
+    parsed = validate_upstream_url(
+        download_url,
+        require_https=not is_loopback_host(urllib.parse.urlsplit(base_url).hostname or ""),
+        resolve_dns=False,
+    )
+    if url_origin(download_url) == url_origin(base_url):
         return True
     host = (parsed.hostname or "").lower().rstrip(".")
     return parsed.scheme.lower() == "https" and (
@@ -343,7 +347,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
                 "siteId": {"type": "string", "description": "SharePoint site ID for Microsoft Graph."},
                 "driveId": {"type": "string", "description": "Optional SharePoint drive ID."},
                 "deltaToken": {"type": "string", "description": "Optional starting Microsoft Graph deltaToken."},
-                "useDemoData": {"type": "boolean", "default": True},
+                "useDemoData": {"type": "boolean", "default": False},
             },
         }
 
@@ -353,10 +357,29 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             raise ValueError(f"unsupported provider {prov!r}; expected 'confluence' or 'sharepoint'")
         return prov
 
-    def _is_live_mode(self, config: Dict[str, Any], credential: Optional[Dict[str, Any]]) -> bool:
-        if config.get("useDemoData") is True:
-            return False
-        return bool(credential and (credential.get("token") or credential.get("password")) and config.get("baseUrl"))
+    def _is_demo_mode(self, config: Dict[str, Any]) -> bool:
+        return config.get("useDemoData") is True
+
+    def _require_live_config(
+        self, provider: str, config: Dict[str, Any], credential: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        has_cred = bool(
+            credential
+            and (str(credential.get("token") or "").strip() or str(credential.get("password") or "").strip())
+        )
+        if not has_cred:
+            raise ValueError(f"{provider} live mode requires credential (or set useDemoData=true for fixtures)")
+        if provider == "confluence":
+            if not str(config.get("baseUrl") or "").strip():
+                raise ValueError("confluence live mode requires config.baseUrl (or set useDemoData=true for fixtures)")
+        else:
+            raw_base = config.get("baseUrl")
+            if raw_base is not None and not str(raw_base).strip():
+                raise ValueError("sharepoint live mode requires a non-empty config.baseUrl")
+            if not str(config.get("siteId") or "").strip():
+                raise ValueError("sharepoint live mode requires config.siteId (or set useDemoData=true for fixtures)")
+        assert credential is not None
+        return credential
 
     def _auth_headers(self, credential: Dict[str, Any]) -> Dict[str, str]:
         ctype = str(credential.get("type") or "").lower()
@@ -544,10 +567,10 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
         credential: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         provider = self._provider(config)
-        if self._is_live_mode(config, credential):
-            assert credential is not None
+        if not self._is_demo_mode(config):
+            cred = self._require_live_config(provider, config, credential)
             page = self.fetch_manifest_page(
-                connector_id, config, credential, cursor="", page_size=5, since="", max_items=5
+                connector_id, config, cred, cursor="", page_size=5, since="", max_items=5
             )
             return {
                 "ok": True,
@@ -576,11 +599,14 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
         max_items: int,
     ) -> ManifestPage:
         provider = self._provider(config)
-        if self._is_live_mode(config, credential):
-            assert credential is not None
+        clamped_page_size = max(1, min(page_size, max_items))
+        if not self._is_demo_mode(config):
+            cred = self._require_live_config(provider, config, credential)
             if provider == "sharepoint":
-                return self._fetch_sharepoint_live_page(config, credential, cursor=cursor, page_size=page_size)
-            return self._fetch_confluence_live_page(config, credential, cursor=cursor, page_size=page_size, since=since)
+                return self._fetch_sharepoint_live_page(config, cred, cursor=cursor, page_size=clamped_page_size)
+            return self._fetch_confluence_live_page(
+                config, cred, cursor=cursor, page_size=clamped_page_size, since=since
+            )
 
         if provider == "sharepoint":
             items, deleted, delta_token = _demo_sharepoint_items()
@@ -596,7 +622,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
                 items,
                 deleted,
                 cursor=cursor,
-                page_size=page_size,
+                page_size=clamped_page_size,
                 since=since,
                 extra_cursor_fields=extra_fields,
                 sync_mode="incremental" if (is_delta or cursor_state.get("syncMode") == "incremental") else "",
@@ -615,7 +641,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             items,
             deleted,
             cursor=cursor,
-            page_size=page_size,
+            page_size=clamped_page_size,
             since=since,
             extra_cursor_fields={"provider": "confluence"},
         )
@@ -629,9 +655,9 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
     ) -> Tuple[bytes, str]:
         provider = self._provider(config)
         item_id = str(item.get("id") or "")
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            headers = self._auth_headers(credential)
+        if not self._is_demo_mode(config):
+            cred = self._require_live_config(provider, config, credential)
+            headers = self._auth_headers(cred)
             if provider == "confluence":
                 base_url = str(config["baseUrl"]).rstrip("/")
                 validate_upstream_url(base_url)
@@ -650,8 +676,12 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             base_url = str(config.get("baseUrl") or "https://graph.microsoft.com").rstrip("/")
             validate_upstream_url(base_url)
             download_url = str(item.get("url") or "").strip()
-            if not _is_allowed_sharepoint_download_url(download_url, base_url):
-                raise ValueError("sharepoint item download url host is not permitted")
+
+            def _validate_sp_download_hop(target_url: str) -> None:
+                if not _is_allowed_sharepoint_download_url(target_url, base_url):
+                    raise ValueError("sharepoint item download url host is not permitted")
+
+            _validate_sp_download_hop(download_url)
             # Only send Graph OAuth credentials to the configured baseUrl origin;
             # pre-authenticated SharePoint CDN download URLs must not receive it.
             dl_headers = headers if url_origin(download_url) == url_origin(base_url) else {}
@@ -663,6 +693,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
                 timeout=30.0,
                 max_bytes=max_file_bytes,
                 require_https=not is_loopback_host(urllib.parse.urlsplit(base_url).hostname or ""),
+                redirect_validator=_validate_sp_download_hop,
             )
 
         if provider == "sharepoint":

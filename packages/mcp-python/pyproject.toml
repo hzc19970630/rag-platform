@@ -7,6 +7,7 @@ name = "rag-platform-mcp"
 version = "0.17.0"
 description = "uvx launcher for the rag-mcp stdio Model Context Protocol binary"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = []
 

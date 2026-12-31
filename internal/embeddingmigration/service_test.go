@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -778,5 +779,188 @@ func TestBatchedDeleteGuardsActiveModelsAndRetryableRollbackFinalize(t *testing.
 	}
 	if got := countModel("target-embed"); got != 4 {
 		t.Fatalf("retry Finalize must preserve active target embeddings: got %d, want 4", got)
+	}
+}
+
+func TestEnsureIndexGuardedNonBlockingTryLockHeartbeatAndReconcileCAS(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 1)
+	indexer := &blockingIndexer{started: make(chan struct{}), release: make(chan struct{})}
+	publisher := &testPublisher{}
+	service, err := NewService(Options{
+		DB: db, Authz: allowAuthz{allowed: true},
+		Models:                 fixedCatalog{binding: embedding.Binding{Model: "target-embed", Dimension: 8}},
+		EmbedderFactory:        testFactory{embedder: testEmbedder{name: "target-embed", dimension: 8}},
+		Writer:                 &dbWriter{db: db},
+		Indexer:                indexer,
+		Publisher:              publisher,
+		BatchSize:              1,
+		BuildHeartbeatInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	ctx := context.Background()
+	job, err := service.Start(ctx, authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Start Step 1 which enters EnsureIndex and blocks.
+	step1Done := make(chan error, 1)
+	go func() {
+		step1Done <- service.Step(ctx, job.ID)
+	}()
+	<-indexer.started
+
+	// Backdate updated_at so we can observe the heartbeat bumping it while EnsureIndex runs.
+	past := time.Now().UTC().Add(-10 * time.Minute)
+	if err := db.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).Update("updated_at", past).Error; err != nil {
+		t.Fatalf("backdate building job: %v", err)
+	}
+
+	// Duplicate Step 2 must return immediately via TryLock without blocking on EnsureIndex!
+	dupStart := time.Now()
+	if err := service.Step(ctx, job.ID); err != nil {
+		t.Fatalf("concurrent duplicate Step returned error: %v", err)
+	}
+	if elapsed := time.Since(dupStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("duplicate Step blocked instead of returning immediately on TryLock (%v)", elapsed)
+	}
+
+	// Wait for build heartbeat to bump updated_at while EnsureIndex is still running.
+	deadline := time.After(2 * time.Second)
+	for {
+		var cur models.EmbeddingMigration
+		if err := db.First(&cur, "id = ?", job.ID).Error; err != nil {
+			t.Fatalf("load building job: %v", err)
+		}
+		if cur.UpdatedAt.After(past.Add(time.Minute)) {
+			break
+		}
+		select {
+		case <-deadline:
+			close(indexer.release)
+			t.Fatalf("build heartbeat did not bump updated_at while EnsureIndex ran: updated_at=%v", cur.UpdatedAt)
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+
+	close(indexer.release)
+	if err := <-step1Done; err != nil {
+		t.Fatalf("step 1 error: %v", err)
+	}
+	if calls := indexer.calls.Load(); calls != 1 {
+		t.Fatalf("EnsureIndex called %d times, want 1", calls)
+	}
+
+	// Optimistic CAS in ReconcileStalled: aging updated_at lets the first sweep
+	// claim and enqueue once, while an immediate second sweep observes the bumped
+	// updated_at and enqueues 0.
+	staleAt := time.Now().UTC().Add(-10 * time.Minute)
+	if err := db.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+		Updates(map[string]any{"status": StatusReembedding, "updated_at": staleAt}).Error; err != nil {
+		t.Fatalf("age migration: %v", err)
+	}
+	beforeAttempts := len(publisher.attempts)
+	n1, err := service.ReconcileStalled(ctx, 5*time.Minute)
+	if err != nil || n1 != 1 {
+		t.Fatalf("first ReconcileStalled = (%d, %v), want (1, nil)", n1, err)
+	}
+	if len(publisher.attempts) != beforeAttempts+1 {
+		t.Fatalf("expected 1 new enqueue, got %d -> %d", beforeAttempts, len(publisher.attempts))
+	}
+	n2, err := service.ReconcileStalled(ctx, 5*time.Minute)
+	if err != nil || n2 != 0 {
+		t.Fatalf("immediate repeat ReconcileStalled = (%d, %v), want (0, nil)", n2, err)
+	}
+}
+
+type tenantSpyVariantWriter struct {
+	*dbWriter
+	mu         sync.Mutex
+	seenTenant []string
+}
+
+func (w *tenantSpyVariantWriter) WriteVariants(ctx context.Context, model string, records []VariantRecord) error {
+	tid, _ := tenantdb.TenantFrom(ctx)
+	w.mu.Lock()
+	w.seenTenant = append(w.seenTenant, tid)
+	w.mu.Unlock()
+	return w.dbWriter.WriteVariants(ctx, model, records)
+}
+
+func TestEnsureIndexBusyDifferentKBReturnsRetryableErrorAndWriteVariantsSetsTenantContext(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 1)
+	now := time.Now().UTC()
+	// Seed a second knowledge base in tenant-1 migrating to the SAME target dimension (8).
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-2", TenantID: "tenant-1", OwnerID: "owner", Name: "KB 2",
+		EmbeddingModel: "source-embed", EmbeddingDimension: 4, ACLVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb-2: %v", err)
+	}
+
+	indexer := &blockingIndexer{started: make(chan struct{}), release: make(chan struct{})}
+	writer := &tenantSpyVariantWriter{dbWriter: &dbWriter{db: db}}
+	service, err := NewService(Options{
+		DB: db, Authz: allowAuthz{allowed: true},
+		Models:          fixedCatalog{binding: embedding.Binding{Model: "target-embed", Dimension: 8}},
+		EmbedderFactory: testFactory{embedder: testEmbedder{name: "target-embed", dimension: 8}},
+		Writer:          writer,
+		Indexer:         indexer,
+		Publisher:       &testPublisher{},
+		BatchSize:       1,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+	job1, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start kb-1: %v", err)
+	}
+	job2, err := service.Start(ctx, principal, "kb-2", "target-embed")
+	if err != nil {
+		t.Fatalf("start kb-2: %v", err)
+	}
+
+	// Start Step for kb-1, blocking inside EnsureIndex for dimension 8.
+	step1Done := make(chan error, 1)
+	go func() {
+		step1Done <- service.Step(ctx, job1.ID)
+	}()
+	<-indexer.started
+
+	// 1. Duplicate Step for the SAME migration (kb-1) returns nil (idempotent ack).
+	if err := service.Step(ctx, job1.ID); err != nil {
+		close(indexer.release)
+		t.Fatalf("duplicate Step for same migration = %v, want nil", err)
+	}
+
+	// 2. Concurrent Step for a DIFFERENT KB (kb-2) targeting the same dimension
+	//    must return retryable embedding_index_lock_busy (NOT nil!) so the queue retries.
+	if err := service.Step(ctx, job2.ID); err == nil || !strings.Contains(err.Error(), "embedding_index_lock_busy") {
+		close(indexer.release)
+		t.Fatalf("concurrent Step for different KB = %v, want embedding_index_lock_busy", err)
+	}
+
+	close(indexer.release)
+	if err := <-step1Done; err != nil {
+		t.Fatalf("job1 build Step: %v", err)
+	}
+
+	// 3. Reembedding Step passes tenantdb.WithTenant(ctx, job.TenantID) to WriteVariants.
+	if err := service.Step(ctx, job1.ID); err != nil {
+		t.Fatalf("job1 reembed Step: %v", err)
+	}
+	writer.mu.Lock()
+	tenants := append([]string(nil), writer.seenTenant...)
+	writer.mu.Unlock()
+	if len(tenants) == 0 || tenants[0] != "tenant-1" {
+		t.Fatalf("WriteVariants tenant context = %v, want [tenant-1]", tenants)
 	}
 }

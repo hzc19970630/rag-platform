@@ -188,7 +188,7 @@ func (s *Service) recordFallbackSuppressed(reason string) {
 	}
 }
 
-func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal, knowledgeBaseID, requestID, usedModel, primaryModel string, fallbackUsed bool, response model.ChatResponse) {
+func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal, knowledgeBaseID, requestID, usedModel, primaryModel string, fallbackUsed, keepReservation bool, response model.ChatResponse) {
 	if s.models == nil {
 		return
 	}
@@ -203,7 +203,7 @@ func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal
 	if modelName == "" {
 		modelName = s.chatName()
 	}
-	if err := gov.RecordUsage(ctx, modelregistry.UsageRecordInput{
+	if err := gov.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
 		TenantID:         principal.TenantID,
 		KnowledgeBaseID:  knowledgeBaseID,
 		Operation:        "chat",
@@ -214,6 +214,7 @@ func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal
 		PrimaryModel:     primaryModel,
 		RequestID:        requestID,
 		ActorID:          principal.SubjectID,
+		KeepReservation:  keepReservation,
 	}); err != nil {
 		slog.Warn("chat_usage_record_failed", "tenant_id", principal.TenantID, "model", modelName, "error", err)
 	}
@@ -229,6 +230,7 @@ type chatCallContext struct {
 	candidates             []string
 	guard                  *turnOutputGuard
 	allowNoToolsBackup     bool
+	keepReservation        bool
 	onDelta                func(string) error
 	extraSystemInstruction string
 	temperature            *float64
@@ -311,7 +313,7 @@ func (s *Service) completeWithFallbackStream(ctx context.Context, call chatCallC
 				response.Model = usedModel
 			}
 			fallbackUsed := call.preFlightFallback || idx > 0 || (call.primaryModel != "" && usedModel != call.primaryModel)
-			s.recordChatUsage(ctx, call.principal, call.knowledgeBaseID, call.requestID, usedModel, call.primaryModel, fallbackUsed, response)
+			s.recordChatUsage(ctx, call.principal, call.knowledgeBaseID, call.requestID, usedModel, call.primaryModel, fallbackUsed, call.keepReservation, response)
 			return response, usedModel, nil
 		}
 
@@ -346,7 +348,7 @@ func (s *Service) completeWithFallbackStream(ctx context.Context, call chatCallC
 			"from_model", candidate, "to_model", nextCandidate, "reason", reason)
 		s.recordFallbackAudit(ctx, call.principal, call.knowledgeBaseID, candidate, nextCandidate, reason, call.requestID)
 	}
-	if lastErr != nil {
+	if lastErr != nil && !call.keepReservation {
 		s.releaseModelBudget(context.WithoutCancel(ctx), call.principal.TenantID, call.knowledgeBaseID, call.requestID)
 	}
 	return model.ChatResponse{}, "", lastErr

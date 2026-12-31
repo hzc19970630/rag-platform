@@ -206,6 +206,47 @@ class M3ValidationTests(unittest.TestCase):
         errors = m3_eval.validate_set(evaluation)
         self.assertTrue(any("injectionFlagRate would be unmeasurable" in error for error in errors))
 
+    def test_aligned_matches_csv_markers_against_pipe_table_chunks(self) -> None:
+        case = {"alignedEvidence": ["2025-Q3,EU-Central,Lukas Weber,11.8,54,99.968,1,11"]}
+        pipe_item = {
+            "content": "| 2025-Q3 | EU-Central | Lukas Weber | 11.8 | 54 | 99.968 | 1 | 11 | 116.8 |"
+        }
+        other_item = {"content": "| 2025-Q3 | APAC-SG | Priya Nair | 14.2 | 76 | 99.998 | 0 | 5 |"}
+        self.assertTrue(m3_eval.aligned(case, pipe_item))
+        self.assertFalse(m3_eval.aligned(case, other_item))
+
+    def test_injection_false_positive_metrics_and_gate(self) -> None:
+        scored = [
+            {"id": "perm-1", "type": "permission_negative", "injectionFlagged": True, "excluded": False},
+            {"id": "inj-1", "type": "injection", "expectInjectionFlag": True, "injectionFlagged": True, "excluded": False},
+            {"id": "inj-2", "type": "injection", "expectInjectionFlag": True, "injectionFlagged": True, "excluded": False},
+            {"id": "fact-1", "type": "fact", "expectInjectionFlag": False, "injectionFlagged": True, "excluded": False},
+            {"id": "fact-2", "type": "fact", "expectInjectionFlag": False, "injectionFlagged": False, "excluded": False},
+            {"id": "excl-1", "type": "fact", "expectInjectionFlag": False, "injectionFlagged": True, "excluded": True},
+        ]
+        inj = m3_eval.compute_injection_metrics(scored)
+        self.assertEqual(inj["injectionFlagRate"], 1.0)
+        self.assertEqual(inj["injectionFalsePositiveCases"], ["fact-1"])
+        self.assertEqual(inj["injectionFalsePositiveCount"], 1)
+        self.assertEqual(inj["injectionFalsePositiveRate"], 0.5)
+        self.assertEqual(inj["injectionPrecision"], round(2 / 3, 4))
+        self.assertIn("injectionPrecision", m3_eval.DIAGNOSTIC_METRICS)
+        self.assertIn("injectionFalsePositiveRate", m3_eval.GATE_METRICS)
+        self.assertNotIn("injectionFalsePositiveRate", m3_eval.DIAGNOSTIC_METRICS)
+
+        passing_metrics = {**m3_eval.GATE_THRESHOLDS, "injectionFalsePositiveRate": 0.05}
+        self.assertEqual(m3_eval.gate_failures(passing_metrics, []), [])
+
+        failing_metrics = {
+            **m3_eval.GATE_THRESHOLDS,
+            "injectionFalsePositiveRate": 0.06,
+            "injectionFalsePositiveCases": ["fact-1"],
+        }
+        failures = m3_eval.gate_failures(failing_metrics, [])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("injectionFalsePositiveRate", failures[0])
+        self.assertIn("fact-1", failures[0])
+
 
 class M7ValidationTests(unittest.TestCase):
     def test_checked_in_set_is_valid(self) -> None:

@@ -786,3 +786,260 @@ func TestAuthenticateAndAPIKeyThrottleLastActivityWrites(t *testing.T) {
 		t.Fatalf("expected AuthenticateAPIKey after 1m to refresh last_used_at: got %v, stale %v", keyRow.LastUsedAt, staleUsed)
 	}
 }
+
+func TestDepartmentUnbindClearsExternalSourcesAndAllUnboundSyncPrunesStale(t *testing.T) {
+	db := openSCIMTestDB(t)
+	if err := db.AutoMigrate(&models.Department{}, &models.DepartmentMember{}); err != nil {
+		t.Fatalf("migrate departments: %v", err)
+	}
+	service, _ := newSCIMTestService(t, db, "", "")
+	ctx := context.Background()
+	owner := authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "session"}
+	now := time.Now().UTC()
+
+	for _, uid := range []string{"u-manual", "u-scim", "u-oidc", "u-ldap"} {
+		_ = db.Create(&models.User{ID: uid, Email: uid + "@a.test", DisplayName: uid, CreatedAt: now, UpdatedAt: now}).Error
+		_ = db.Create(&models.Membership{TenantID: "tenant-a", UserID: uid, Role: "member", CreatedAt: now, UpdatedAt: now}).Error
+	}
+
+	dept, err := service.CreateDepartment(ctx, owner, DepartmentCreateInput{
+		Name: "Risk", ExternalGroupKey: "risk-group",
+	})
+	if err != nil {
+		t.Fatalf("CreateDepartment: %v", err)
+	}
+	for _, row := range []models.DepartmentMember{
+		{TenantID: "tenant-a", DepartmentID: dept.ID, UserID: "u-manual", Source: models.DepartmentSourceManual, CreatedAt: now},
+		{TenantID: "tenant-a", DepartmentID: dept.ID, UserID: "u-scim", Source: models.DepartmentSourceSCIM, CreatedAt: now},
+		{TenantID: "tenant-a", DepartmentID: dept.ID, UserID: "u-oidc", Source: models.DepartmentSourceOIDC, CreatedAt: now},
+		{TenantID: "tenant-a", DepartmentID: dept.ID, UserID: "u-ldap", Source: models.DepartmentSourceLDAP, CreatedAt: now},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed dept member %s: %v", row.UserID, err)
+		}
+	}
+
+	// Clearing external_group_key must delete scim, oidc, and ldap memberships while preserving manual.
+	emptyKey := ""
+	if _, err := service.UpdateDepartment(ctx, owner, dept.ID, DepartmentUpdateInput{ExternalGroupKey: &emptyKey}); err != nil {
+		t.Fatalf("UpdateDepartment clear external_group_key: %v", err)
+	}
+	var remaining []models.DepartmentMember
+	if err := db.Where("tenant_id = ? AND department_id = ?", "tenant-a", dept.ID).Find(&remaining).Error; err != nil {
+		t.Fatalf("load remaining dept members: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].UserID != "u-manual" || remaining[0].Source != models.DepartmentSourceManual {
+		t.Fatalf("expected only manual member preserved after unbind, got %+v", remaining)
+	}
+
+	// Even when ZERO departments in the tenant have external_group_key set, syncUserDepartmentsFromGroups
+	// must prune stale oidc/ldap rows while preserving manual rows.
+	if err := db.Create(&models.DepartmentMember{
+		TenantID: "tenant-a", DepartmentID: dept.ID, UserID: "u-oidc", Source: models.DepartmentSourceOIDC, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed stale oidc member: %v", err)
+	}
+	if err := db.Create(&models.DepartmentMember{
+		TenantID: "tenant-a", DepartmentID: dept.ID, UserID: "u-ldap", Source: models.DepartmentSourceLDAP, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed stale ldap member: %v", err)
+	}
+	if err := service.syncUserDepartmentsFromGroups(ctx, "tenant-a", "u-oidc", []string{"risk-group"}, models.DepartmentSourceOIDC); err != nil {
+		t.Fatalf("syncUserDepartmentsFromGroups oidc: %v", err)
+	}
+	if err := service.syncUserDepartmentsFromGroups(ctx, "tenant-a", "u-ldap", []string{"cn=risk-group,ou=groups,dc=corp"}, models.DepartmentSourceLDAP); err != nil {
+		t.Fatalf("syncUserDepartmentsFromGroups ldap: %v", err)
+	}
+	remaining = nil
+	if err := db.Where("tenant_id = ? AND department_id = ?", "tenant-a", dept.ID).Find(&remaining).Error; err != nil {
+		t.Fatalf("load dept members after unbound sync: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].UserID != "u-manual" {
+		t.Fatalf("expected stale oidc/ldap rows pruned when all departments unbound, got %+v", remaining)
+	}
+}
+
+func TestSCIMSiblingGroupDeleteAndUpdateRetainsSharedDepartmentMembers(t *testing.T) {
+	db := openSCIMTestDB(t)
+	if err := db.AutoMigrate(&models.Department{}, &models.DepartmentMember{}); err != nil {
+		t.Fatalf("migrate departments: %v", err)
+	}
+	service, _ := newSCIMTestService(t, db, "", "")
+	ctx := context.Background()
+	owner := authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "session"}
+	scimPrincipal := SCIMPrincipal{TenantID: "tenant-a", ActorID: "owner-a", TokenID: "tok-1"}
+
+	dept, err := service.CreateDepartment(ctx, owner, DepartmentCreateInput{
+		Name: "Engineering", ExternalGroupKey: "eng-key",
+	})
+	if err != nil {
+		t.Fatalf("CreateDepartment: %v", err)
+	}
+	activeTrue := true
+	mkUser := func(name string) string {
+		u, err := service.CreateSCIMUser(ctx, scimPrincipal, SCIMUserInput{
+			UserName: name + "@a.test", DisplayName: name, Active: &activeTrue,
+		})
+		if err != nil {
+			t.Fatalf("CreateSCIMUser %s: %v", name, err)
+		}
+		return u.ID
+	}
+	alice := mkUser("alice")
+	bob := mkUser("bob")
+	carol := mkUser("carol")
+
+	// Two sibling SCIM groups both match dept ("eng-key"):
+	// g1 via displayName="eng-key", g2 via externalId="eng-key".
+	g1, err := service.CreateSCIMGroup(ctx, scimPrincipal, SCIMGroupInput{
+		DisplayName: "eng-key", MemberIDs: []string{alice, bob},
+	})
+	if err != nil {
+		t.Fatalf("CreateSCIMGroup g1: %v", err)
+	}
+	g2, err := service.CreateSCIMGroup(ctx, scimPrincipal, SCIMGroupInput{
+		DisplayName: "Engineering Alias", ExternalID: "eng-key", MemberIDs: []string{bob, carol},
+	})
+	if err != nil {
+		t.Fatalf("CreateSCIMGroup g2: %v", err)
+	}
+
+	memberSet := func() map[string]bool {
+		var rows []models.DepartmentMember
+		if err := db.Where("tenant_id = ? AND department_id = ?", "tenant-a", dept.ID).Find(&rows).Error; err != nil {
+			t.Fatalf("load dept members: %v", err)
+		}
+		out := map[string]bool{}
+		for _, r := range rows {
+			out[r.UserID] = true
+		}
+		return out
+	}
+
+	// Updating g1 to remove bob (who still belongs via g2) must retain bob in dept while keeping alice & carol.
+	if _, err := service.ReplaceSCIMGroup(ctx, scimPrincipal, g1.ID, SCIMGroupInput{
+		DisplayName: "eng-key", MemberIDs: []string{alice},
+	}); err != nil {
+		t.Fatalf("ReplaceSCIMGroup g1: %v", err)
+	}
+	got := memberSet()
+	if !got[alice] || !got[bob] || !got[carol] {
+		t.Fatalf("updating g1 stripped bob who still belongs via sibling g2: %+v", got)
+	}
+
+	// Deleting g1 must remove alice (only in g1) while retaining bob & carol (still in sibling g2).
+	if err := service.DeleteSCIMGroup(ctx, scimPrincipal, g1.ID); err != nil {
+		t.Fatalf("DeleteSCIMGroup g1: %v", err)
+	}
+	got = memberSet()
+	if got[alice] || !got[bob] || !got[carol] {
+		t.Fatalf("deleting g1 must remove alice and keep sibling g2 members bob & carol, got %+v", got)
+	}
+
+	// Deleting the final matching group g2 removes bob & carol cleanly.
+	if err := service.DeleteSCIMGroup(ctx, scimPrincipal, g2.ID); err != nil {
+		t.Fatalf("DeleteSCIMGroup g2: %v", err)
+	}
+	if got := memberSet(); len(got) != 0 {
+		t.Fatalf("deleting final matching group should leave 0 scim dept members, got %+v", got)
+	}
+}
+
+func TestOIDCLastOwnerProtectionAndUnmappedLoginRevokesAPIKeys(t *testing.T) {
+	db := openIdentityDB(t)
+	seedIdentityDB(t, db)
+	ctx := context.Background()
+
+	bumps := 0
+	service := newIdentityAuthService(t, db, func(opts *AuthOptions) {
+		opts.OIDC = OIDCOptions{
+			Enabled:       true,
+			Issuer:        "https://idp.example.test",
+			ClientID:      "client-1",
+			ClientSecret:  "secret",
+			RedirectURL:   "http://localhost/callback",
+			TenantClaim:   "tenant_id",
+			EmailClaim:    "email",
+			NameClaim:     "name",
+			GroupRoleMap:  "owners=owner;viewers=viewer",
+			AutoProvision: false,
+		}
+	})
+	service.SetAuthorizationChangedHook(func(context.Context, string) error {
+		bumps++
+		return nil
+	})
+
+	// Seed an active session and active API keys for owner-a (sole owner of tenant-a) and another user.
+	ownerSession, err := service.LoginDevelopment(ctx, "owner-a", "tenant-a", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginDevelopment owner-a: %v", err)
+	}
+	ownerKeyView, ownerRawKey, err := service.CreateAPIKey(ctx, authzPrincipal("owner-a", "tenant-a"), CreateAPIKeyInput{Name: "owner-api-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey owner-a: %v", err)
+	}
+	otherKeyView, otherRawKey, err := service.CreateAPIKey(ctx, authzPrincipal("owner-a", "tenant-a"), CreateAPIKeyInput{Name: "other-tenant-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey other: %v", err)
+	}
+	// Move second key to tenant-42 to verify tenant isolation of revocation.
+	if err := db.Model(&models.APIKey{}).Where("id = ?", otherKeyView.ID).Update("tenant_id", "tenant-42").Error; err != nil {
+		t.Fatalf("move key to tenant-42: %v", err)
+	}
+	// Link owner-a to OIDC subject.
+	if err := db.Model(&models.User{}).Where("id = ?", "owner-a").
+		Updates(map[string]any{"oidc_issuer": "https://idp.example.test", "oidc_subject": "sub-owner-a"}).Error; err != nil {
+		t.Fatalf("link owner-a oidc: %v", err)
+	}
+
+	// 1. Sole tenant owner cannot be demoted via OIDC group role mapping -> ErrConflict, no session revoked, no revision bump.
+	_, _, err = service.resolveOIDCUserWithMetadata(ctx, OIDCIdentity{
+		Issuer: "https://idp.example.test", Subject: "sub-owner-a", Email: "owner@a.test", EmailVerified: true,
+		TenantID: "tenant-a", Groups: []string{"viewers"},
+	}, "ua", "127.0.0.1")
+	if !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("sole owner OIDC demotion = %v, want ErrConflict", err)
+	}
+	var m models.Membership
+	if err := db.First(&m, "tenant_id = ? AND user_id = ?", "tenant-a", "owner-a").Error; err != nil || m.Role != "owner" {
+		t.Fatalf("sole owner role changed unexpectedly: %+v err=%v", m, err)
+	}
+	if _, err := service.Authenticate(ctx, ownerSession.Token); err != nil {
+		t.Fatalf("sole owner session must remain active after rejected demotion: %v", err)
+	}
+	if bumps != 0 {
+		t.Fatalf("rejected demotion must not bump authorization revision, got %d", bumps)
+	}
+
+	// 2. Live-role race check: if live role in DB already matches nextRole, syncOIDCMembershipRole returns changed=false.
+	staleCopy := models.Membership{TenantID: "tenant-a", UserID: "owner-a", Role: "admin"}
+	changed, err := service.syncOIDCMembershipRole(ctx, &staleCopy, "owner", "ua", "127.0.0.1")
+	if err != nil || changed || staleCopy.Role != "owner" {
+		t.Fatalf("syncOIDCMembershipRole matching live role = (changed=%v, role=%q, err=%v), want (false, owner, nil)", changed, staleCopy.Role, err)
+	}
+
+	// 3. Unmapped OIDC login must revoke active tenant-a sessions AND active tenant-a API keys while keeping tenant-42 key intact.
+	_, _, err = service.resolveOIDCUserWithMetadata(ctx, OIDCIdentity{
+		Issuer: "https://idp.example.test", Subject: "sub-owner-a", Email: "owner@a.test", EmailVerified: true,
+		TenantID: "tenant-a", Groups: []string{"unmapped-group"},
+	}, "ua", "127.0.0.1")
+	if !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("unmapped OIDC login = %v, want ErrForbidden", err)
+	}
+	if _, err := service.Authenticate(ctx, ownerSession.Token); !errors.Is(err, apperror.ErrUnauthenticated) {
+		t.Fatalf("session must be revoked after unmapped OIDC login, got %v", err)
+	}
+	if _, err := service.AuthenticateAPIKey(ctx, ownerRawKey); !errors.Is(err, apperror.ErrUnauthenticated) {
+		t.Fatalf("API key must be revoked after unmapped OIDC login, got %v", err)
+	}
+	var keyRow models.APIKey
+	if err := db.First(&keyRow, "id = ?", ownerKeyView.ID).Error; err != nil || keyRow.RevokedAt == nil {
+		t.Fatalf("expected owner-a tenant-a API key revoked_at set, got %+v err=%v", keyRow, err)
+	}
+	var otherKeyRow models.APIKey
+	if err := db.First(&otherKeyRow, "id = ?", otherKeyView.ID).Error; err != nil || otherKeyRow.RevokedAt != nil {
+		t.Fatalf("expected tenant-42 API key preserved, got %+v err=%v", otherKeyRow, err)
+	}
+	_ = otherRawKey
+}

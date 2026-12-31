@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -772,5 +773,140 @@ func TestOpenSearchDefaultConcurrencyLimitIs32(t *testing.T) {
 		if err := <-errs; err != nil {
 			t.Fatalf("concurrent search %d failed: %v", i, err)
 		}
+	}
+}
+
+func TestOpenSearchDeleteKnowledgeBaseAndUpdateFolderPathPrefix(t *testing.T) {
+	type capturedReq struct {
+		path  string
+		query string
+		body  string
+	}
+	var (
+		mu       sync.Mutex
+		requests []capturedReq
+		respBody = `{"deleted":3,"updated":4,"failures":[]}`
+		respCode = http.StatusOK
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		requests = append(requests, capturedReq{path: r.URL.Path, query: r.URL.RawQuery, body: string(raw)})
+		code := respCode
+		body := respBody
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints:   []string{srv.URL},
+		IndexPrefix: "kbops",
+		Guard:       resilience.New(resilience.Config{MaxAttempts: 1}),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Fail-closed on empty tenantID / knowledgeBaseID / prefixes.
+	if err := searcher.DeleteKnowledgeBase(ctx, "", "kb-1"); err == nil {
+		t.Fatal("DeleteKnowledgeBase empty tenant must fail")
+	}
+	if err := searcher.DeleteKnowledgeBase(ctx, "t-1", ""); err == nil {
+		t.Fatal("DeleteKnowledgeBase empty kb must fail")
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "", "kb-1", "/a/", "/b/"); err == nil {
+		t.Fatal("UpdateFolderPathPrefix empty tenant must fail")
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "", "/a/", "/b/"); err == nil {
+		t.Fatal("UpdateFolderPathPrefix empty kb must fail")
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "", "/b/"); err == nil {
+		t.Fatal("UpdateFolderPathPrefix empty oldPrefix must fail")
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/a/", ""); err == nil {
+		t.Fatal("UpdateFolderPathPrefix empty newPrefix must fail")
+	}
+	for _, bad := range [][2]string{
+		{"/fld-1", "/dst/fld-1/"},
+		{"fld-1/", "/dst/fld-1/"},
+		{"/", "/dst/"},
+		{"/fld-1/", "/dst/fld-1"},
+		{"/fld-1/", "dst/fld-1/"},
+	} {
+		if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", bad[0], bad[1]); err == nil {
+			t.Fatalf("UpdateFolderPathPrefix(%q -> %q) must fail closed on non-slash-bounded or root prefix", bad[0], bad[1])
+		}
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/a/", "/a/"); err != nil {
+		t.Fatalf("UpdateFolderPathPrefix identical prefixes = %v, want nil no-op", err)
+	}
+	if len(requests) != 0 {
+		t.Fatalf("validation/no-op calls must not send HTTP requests, got %d", len(requests))
+	}
+
+	// 2. DeleteKnowledgeBase hits BOTH chunks and knowledge indexes with conflicts=proceed.
+	if err := searcher.DeleteKnowledgeBase(ctx, "t-1", "kb-1"); err != nil {
+		t.Fatalf("DeleteKnowledgeBase: %v", err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("DeleteKnowledgeBase requests = %d, want 2", len(requests))
+	}
+	wantPaths := []string{"/kbops_chunks/_delete_by_query", "/kbops_knowledge/_delete_by_query"}
+	for i, want := range wantPaths {
+		if requests[i].path != want || requests[i].query != "conflicts=proceed" {
+			t.Fatalf("req[%d] = (%s?%s), want (%s?conflicts=proceed)", i, requests[i].path, requests[i].query, want)
+		}
+		if !strings.Contains(requests[i].body, `"tenant_id":"t-1"`) || !strings.Contains(requests[i].body, `"knowledge_base_id":"kb-1"`) {
+			t.Fatalf("req[%d] missing tenant/kb filter: %s", i, requests[i].body)
+		}
+	}
+
+	// 3. UpdateFolderPathPrefix sends parameterized Painless _update_by_query on chunks index.
+	requests = nil
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/old/sub/", "/new/sub/"); err != nil {
+		t.Fatalf("UpdateFolderPathPrefix: %v", err)
+	}
+	if len(requests) != 1 || requests[0].path != "/kbops_chunks/_update_by_query" || requests[0].query != "conflicts=proceed" {
+		t.Fatalf("unexpected UpdateFolderPathPrefix requests: %+v", requests)
+	}
+	for _, needle := range []string{
+		`"tenant_id":"t-1"`,
+		`"knowledge_base_id":"kb-1"`,
+		`"prefix":{"folder_path":"/old/sub/"}`,
+		`"lang":"painless"`,
+		`"old_prefix":"/old/sub/"`,
+		`"new_prefix":"/new/sub/"`,
+	} {
+		if !strings.Contains(requests[0].body, needle) {
+			t.Fatalf("UpdateFolderPathPrefix body missing %s:\n%s", needle, requests[0].body)
+		}
+	}
+
+	// 4. 404 (index not yet created) is treated as success for both operations.
+	mu.Lock()
+	respCode = http.StatusNotFound
+	respBody = `{"error":"index_not_found_exception"}`
+	mu.Unlock()
+	if err := searcher.DeleteKnowledgeBase(ctx, "t-1", "kb-1"); err != nil {
+		t.Fatalf("DeleteKnowledgeBase 404 = %v, want nil", err)
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/a/", "/b/"); err != nil {
+		t.Fatalf("UpdateFolderPathPrefix 404 = %v, want nil", err)
+	}
+
+	// 5. Partial failures reported in response body fail cleanly.
+	mu.Lock()
+	respCode = http.StatusOK
+	respBody = `{"deleted":0,"updated":0,"failures":[{"status":409,"reason":"conflict"}]}`
+	mu.Unlock()
+	if err := searcher.DeleteKnowledgeBase(ctx, "t-1", "kb-1"); err == nil || !strings.Contains(err.Error(), "failure") {
+		t.Fatalf("DeleteKnowledgeBase with failures = %v, want error", err)
+	}
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/a/", "/b/"); err == nil || !strings.Contains(err.Error(), "failure") {
+		t.Fatalf("UpdateFolderPathPrefix with failures = %v, want error", err)
 	}
 }

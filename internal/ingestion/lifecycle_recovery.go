@@ -224,6 +224,21 @@ func (s *Service) restartDeletionCancelledPipeline(ctx context.Context, principa
 
 func cancelOtherPipelines(tx *gorm.DB, tenantID, documentID, keepVersionID string) error {
 	now := time.Now()
+	// Maintain global lock order:
+	// documents -> document_versions -> pipeline_runs -> stage_runs.
+	var cancelledVersionIDs []string
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Pluck("id", &cancelledVersionIDs).Error; err != nil {
+		return err
+	}
+	// Cancel any in-flight non-ready shadow candidate DocumentVersion rows first
+	// (leaving any already-live EVIDENCE_READY version intact until StageIndex cutover).
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by another version", "updated_at": now}).Error; err != nil {
+		return err
+	}
 	var cancelledPipelines []models.PipelineRun
 	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.PipelineRun{}).
 		Select("id, document_version_id").
@@ -233,20 +248,6 @@ func cancelOtherPipelines(tx *gorm.DB, tenantID, documentID, keepVersionID strin
 	}
 	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.PipelineRun{}).
 		Where("document_id = ? AND document_version_id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
-		Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by another version", "updated_at": now}).Error; err != nil {
-		return err
-	}
-	var cancelledVersionIDs []string
-	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
-		Where("document_id = ? AND id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
-		Pluck("id", &cancelledVersionIDs).Error; err != nil {
-		return err
-	}
-	// Also cancel any in-flight non-ready shadow candidate DocumentVersion rows,
-	// their StageRuns, pending OutboxEvents, and intermediate Chunks (leaving any
-	// already-live EVIDENCE_READY version intact until StageIndex cutover).
-	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
-		Where("document_id = ? AND id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
 		Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by another version", "updated_at": now}).Error; err != nil {
 		return err
 	}

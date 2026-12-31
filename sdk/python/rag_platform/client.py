@@ -317,17 +317,28 @@ class RagClient:
                 return False
             seq = _coerce_sequence(event.get("sequence"))
             event_type = event.get("type")
-            if event_type != "error" and seq > 0 and seq <= last_sequence:
+            if event_type == "error":
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+                err_val = event.get("error")
+                err_code = ""
+                err_msg = ""
+                if isinstance(err_val, str) and err_val:
+                    err_code = err_val
+                elif isinstance(err_val, dict):
+                    err_code = str(err_val.get("code") or err_val.get("type") or "")
+                    err_msg = str(err_val.get("message") or "")
+                code = str(data.get("code") or event.get("code") or err_code or "error")
+                message = str(data.get("message") or event.get("message") or err_msg or "")
+                if code == "tail_timeout":
+                    if seq > last_sequence:
+                        last_sequence = seq
+                    tail_timeout = True
+                    return False
+                raise RagApiError(0, code, message)
+            if seq > 0 and seq <= last_sequence:
                 return False
             if seq > last_sequence:
                 last_sequence = seq
-            if event_type == "error":
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-                code = str(data.get("code") or "error")
-                if code == "tail_timeout":
-                    tail_timeout = True
-                    return False
-                raise RagApiError(0, code, str(data.get("message") or ""))
             if event_type == "complete":
                 complete = True
             return True
@@ -365,6 +376,7 @@ class RagClient:
                     "events",
                     params={"stream": "1", "after": str(before)},
                     extra_headers=extra_headers,
+                    max_retries=0,
                     request_id=request_id,
                 ):
                     if process(event):
@@ -552,7 +564,12 @@ class RagClient:
             body["max_tokens"] = max_tokens
         if rag_options is not None:
             body["rag_options"] = rag_options
-        for event in self._stream_iter("chat_completions", json=body):
+        for event in self._stream_iter(
+            "chat_completions",
+            json=body,
+            ignore_eof_partial=False,
+            require_done=True,
+        ):
             _raise_if_openai_stream_error(event)
             yield event
 
@@ -611,6 +628,9 @@ class RagClient:
         json: Any = None,
         params: dict[str, str] | None = None,
         extra_headers: dict[str, str] | None = None,
+        max_retries: int | None = None,
+        ignore_eof_partial: bool = True,
+        require_done: bool = False,
         **path_args: str,
     ) -> Iterator[dict[str, Any]]:
         method, path = OPERATIONS[operation]
@@ -620,8 +640,9 @@ class RagClient:
         headers = self._headers("text/event-stream", has_body=has_body)
         if extra_headers:
             headers.update(extra_headers)
+        effective_retries = self._max_retries if max_retries is None else max(0, int(max_retries))
         retryable = normalized_method in _RETRYABLE_METHODS
-        max_attempts = (self._max_retries + 1) if retryable else 1
+        max_attempts = (effective_retries + 1) if retryable else 1
 
         for attempt in range(max_attempts):
             retry_wait: float | None = None
@@ -654,7 +675,11 @@ class RagClient:
                                 f"expected an event stream, got {content_type!r}",
                             )
                         stream_started = True
-                        yield from _iter_sse(_iter_sse_lines_from_bytes(response.iter_bytes()))
+                        yield from _iter_sse(
+                            _iter_sse_lines_from_bytes(response.iter_bytes()),
+                            ignore_eof_partial=ignore_eof_partial,
+                            require_done=require_done,
+                        )
                         return
             except httpx.TransportError:
                 if stream_started or not retryable or attempt >= max_attempts - 1:
@@ -844,10 +869,16 @@ def _iter_sse_lines_from_bytes(chunks: Iterator[bytes]) -> Iterator[str]:
     yield from lines
 
 
-def _iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
+def _iter_sse(
+    lines: Iterator[str],
+    *,
+    ignore_eof_partial: bool = True,
+    require_done: bool = False,
+) -> Iterator[dict[str, Any]]:
     data: list[str] = []
     event_type: str | None = None
     event_id: str | None = None
+    saw_done = False
     for raw_line in lines:
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
         if line == "":
@@ -856,6 +887,7 @@ def _iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
                 data = []
                 trimmed = payload.strip()
                 if trimmed == "[DONE]":
+                    saw_done = True
                     return
                 if trimmed:
                     yield _decode_event(payload, event_type=event_type, event_id=event_id)
@@ -873,14 +905,22 @@ def _iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
     if data:
         payload = "\n".join(data)
         trimmed = payload.strip()
-        if trimmed and trimmed != "[DONE]":
+        if trimmed == "[DONE]":
+            saw_done = True
+        elif trimmed:
             try:
                 yield _decode_event(payload, event_type=event_type, event_id=event_id)
             except RagApiError as err:
                 # Ignore an incomplete JSON fragment truncated by TCP FIN at EOF
                 # so ask_stream resumes cleanly from last_sequence.
-                if err.code != "invalid_sse_event":
+                if not ignore_eof_partial or err.code != "invalid_sse_event":
                     raise
+    if require_done and not saw_done:
+        raise RagApiError(
+            0,
+            "stream_incomplete",
+            "OpenAI completion stream ended before [DONE]",
+        )
 
 
 def _decode_event(
@@ -895,7 +935,14 @@ def _decode_event(
         raise RagApiError(0, "invalid_sse_event", f"failed to parse SSE event JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise RagApiError(0, "invalid_sse_event", "SSE event JSON payload must be an object")
-    if event_type and not parsed.get("type"):
+    if event_type == "error":
+        raw_type = parsed.get("type")
+        parsed["type"] = "error"
+        if isinstance(raw_type, str) and raw_type and raw_type != "error":
+            nested = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+            if not parsed.get("code") and not nested.get("code") and parsed.get("error") is None:
+                parsed["code"] = raw_type
+    elif event_type and not parsed.get("type"):
         parsed["type"] = event_type
     if event_id and not parsed.get("event_id"):
         parsed["event_id"] = event_id

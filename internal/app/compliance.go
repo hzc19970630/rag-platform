@@ -223,6 +223,41 @@ func (a legalHoldKBAdapter) RecordBlockedKBDeletion(ctx context.Context, princip
 	}, "api")
 }
 
+// legalHoldConversationAdapter bridges *legalhold.Service to
+// conversation.LegalHoldGuard so the conversation domain never imports
+// internal/legalhold.
+type legalHoldConversationAdapter struct {
+	holds *legalhold.Service
+}
+
+func (a legalHoldConversationAdapter) BatchHeldDocumentIDs(ctx context.Context, tenantID string, docs []models.Document) (map[string]conversation.LegalHoldMatch, error) {
+	held, err := a.holds.BatchHeldDocumentIDs(ctx, tenantID, docs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]conversation.LegalHoldMatch, len(held))
+	for docID, match := range held {
+		out[docID] = conversation.LegalHoldMatch{
+			HoldID:     match.HoldID,
+			CaseNumber: match.CaseNumber,
+			ScopeType:  match.ScopeType,
+			CreatedBy:  match.CreatedBy,
+		}
+	}
+	return out, nil
+}
+
+func (a legalHoldConversationAdapter) RecordBlockedDeletion(ctx context.Context, tenantID, actorID, action, resourceType, resourceID, requestID, ipAddress, userAgent string, match conversation.LegalHoldMatch, source string) {
+	a.holds.RecordBlockedDeletion(ctx, tenantID, actorID, action, resourceType, resourceID, requestID, ipAddress, userAgent, legalhold.HoldMatch{
+		HoldID:     match.HoldID,
+		CaseNumber: match.CaseNumber,
+		ScopeType:  match.ScopeType,
+		CreatedBy:  match.CreatedBy,
+	}, source)
+}
+
+var _ conversation.LegalHoldGuard = legalHoldConversationAdapter{}
+
 // dlpIngestionAdapter bridges *dlp.Service to ingestion.DLPProcessor.
 type dlpIngestionAdapter struct {
 	service *dlp.Service

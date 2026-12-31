@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -238,4 +239,155 @@ func createChunk(t *testing.T, db *gorm.DB, id, versionID string) models.Chunk {
 		t.Fatalf("create chunk: %v", err)
 	}
 	return chunk
+}
+
+func TestWriteEmbeddingsTxFencesKBBindingAndActiveMigration(t *testing.T) {
+	db := openIndexDB(t)
+	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.EmbeddingMigration{}); err != nil {
+		t.Fatalf("migrate kb & migration: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-1", TenantID: "tenant-1", OwnerID: "user-1", Name: "KB 1",
+		EmbeddingModel: "model-v2", EmbeddingDimension: 4, ACLVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb: %v", err)
+	}
+	version := createVersion(t, db, "ver-fence", status.Chunked)
+	chunk := createChunk(t, db, "chunk-fence", version.ID)
+	writer := New(db)
+
+	// 1. Mismatched model -> retryable embedding_binding_changed error before writing.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v1", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
+		})
+	})
+	if err == nil || !strings.Contains(err.Error(), "embedding_binding_changed") {
+		t.Fatalf("model mismatch err = %v, want embedding_binding_changed", err)
+	}
+
+	// 2. Mismatched dimension -> retryable embedding_binding_changed error.
+	err = db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v2", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3}},
+		})
+	})
+	if err == nil || !strings.Contains(err.Error(), "embedding_binding_changed") {
+		t.Fatalf("dimension mismatch err = %v, want embedding_binding_changed", err)
+	}
+
+	// 3. Active embedding migration (cutover / reembedding) -> retryable embedding_migration_in_progress error.
+	if err := db.Create(&models.EmbeddingMigration{
+		ID: "emig-1", TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
+		Status: "cutover", SourceModel: "model-v1", SourceDimension: 3,
+		TargetModel: "model-v2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed migration: %v", err)
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v2", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
+		})
+	})
+	if err == nil || !strings.Contains(err.Error(), "embedding_migration_in_progress") {
+		t.Fatalf("active migration err = %v, want embedding_migration_in_progress", err)
+	}
+
+	// 4. Finalized migration + matching model/dimension passes the binding/migration fence
+	//    (reaching SQLite halfvec execution error rather than a fence error).
+	if err := db.Model(&models.EmbeddingMigration{}).Where("id = ?", "emig-1").Update("status", "finalized").Error; err != nil {
+		t.Fatalf("finalize migration: %v", err)
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v2", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
+		})
+	})
+	if err == nil || strings.Contains(err.Error(), "embedding_binding_changed") || strings.Contains(err.Error(), "embedding_migration_in_progress") || errors.Is(err, apperror.ErrVersionSuperseded) {
+		t.Fatalf("matching binding with finalized migration must pass fence, got %v", err)
+	}
+
+	// 5. UpdateFolderPathPrefix on Postgres-only *Writer is a zero-query no-op.
+	if err := writer.UpdateFolderPathPrefix(context.Background(), "tenant-1", "kb-1", "/a/", "/b/a/"); err != nil {
+		t.Fatalf("Writer.UpdateFolderPathPrefix = %v, want nil", err)
+	}
+}
+
+func TestWriterCachesTableExistenceAndWriteVariantsUsesTenantInTx(t *testing.T) {
+	db := openIndexDB(t)
+	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.EmbeddingMigration{}); err != nil {
+		t.Fatalf("migrate kb & migration: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-1", TenantID: "tenant-1", OwnerID: "user-1", Name: "KB 1",
+		EmbeddingModel: "model-v2", EmbeddingDimension: 4, ACLVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb: %v", err)
+	}
+	version := createVersion(t, db, "ver-cache", status.Chunked)
+	chunk := createChunk(t, db, "chunk-cache", version.ID)
+	writer := New(db)
+
+	// Warm table-existence caches on first call.
+	_ = db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v1", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
+		})
+	})
+	if !writer.hasKnowledgeBasesTable.Load() || !writer.hasEmbeddingMigrationsTab.Load() {
+		t.Fatalf("expected atomic table existence caches to be warm: kb=%v mig=%v",
+			writer.hasKnowledgeBasesTable.Load(), writer.hasEmbeddingMigrationsTab.Load())
+	}
+
+	catalogQueries := 0
+	const cbCatalog = "test:writer_catalog_queries"
+	if err := db.Callback().Raw().Before("gorm:raw").Register(cbCatalog, func(tx *gorm.DB) {
+		if tx.Statement != nil && strings.Contains(strings.ToLower(tx.Statement.SQL.String()), "sqlite_master") {
+			catalogQueries++
+		}
+	}); err != nil {
+		t.Fatalf("register raw callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Raw().Remove(cbCatalog) }()
+
+	_ = db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v1", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
+		})
+	})
+	if catalogQueries != 0 {
+		t.Fatalf("expected 0 HasTable catalog queries on warm Writer, got %d", catalogQueries)
+	}
+
+	// WriteVariants resolves tenant from records[0].TenantID when ctx omits tenant,
+	// entering tenantdb.InTx (verified under RLSModeEnforce with no ctx tenant).
+	prevMode := tenantdb.CurrentRLSMode()
+	if err := tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce)); err != nil {
+		t.Fatalf("ConfigureRLSMode: %v", err)
+	}
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	var sawInsert bool
+	const cbVariant = "test:variant_sql"
+	if err := db.Callback().Raw().Before("gorm:raw").Register(cbVariant, func(tx *gorm.DB) {
+		if tx.Statement != nil && strings.Contains(tx.Statement.SQL.String(), "INSERT INTO chunk_embeddings") {
+			sawInsert = true
+		}
+	}); err != nil {
+		t.Fatalf("register variant callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Raw().Remove(cbVariant) }()
+
+	// Under RLSModeEnforce, WriteVariants must NOT fail with missing-tenant error;
+	// it must enter tenantdb.InTx using records[0].TenantID and reach the SQLite halfvec INSERT.
+	err := writer.WriteVariants(context.Background(), "model-v2", []VariantRecord{
+		{ChunkID: chunk.ID, TenantID: "tenant-1", KnowledgeBaseID: "kb-1", Dimension: 2, Vector: []float32{1, 2}},
+	})
+	if !sawInsert {
+		t.Fatalf("expected WriteVariants to enter tenantdb.InTx and build INSERT, got err=%v", err)
+	}
 }

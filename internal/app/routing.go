@@ -207,20 +207,21 @@ func (c *routingChatter) SupportsToolCalls(ctx context.Context, name string) boo
 }
 
 // SupportsVisionModel resolves image capability for the named model. Unknown
-// tenant models keep the fallback capability so OCR records vision_unavailable
-// instead of guessing.
+// tenant models delegate to the fallback's per-model resolver so deployment
+// OCR_VISION_MODEL sharing CHAT_BASE_URL is recognized while text-only models
+// continue recording vision_unavailable.
 func (c *routingChatter) SupportsVisionModel(ctx context.Context, name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" || name == c.fallback.Name() {
-		return model.ChatterSupportsVision(c.fallback)
+		return model.ChatterSupportsVisionFor(ctx, c.fallback, name)
 	}
 	tenantID, ok := tenantdb.TenantFrom(ctx)
-	if !ok {
-		return model.ChatterSupportsVision(c.fallback)
+	if !ok || c.routes == nil {
+		return model.ChatterSupportsVisionFor(ctx, c.fallback, name)
 	}
 	route, err := c.routes.ProviderForModel(ctx, tenantID, name)
 	if err != nil {
-		return model.ChatterSupportsVision(c.fallback)
+		return model.ChatterSupportsVisionFor(ctx, c.fallback, name)
 	}
 	return route.SupportsVision
 }
@@ -308,11 +309,12 @@ type routingReranker struct {
 	cache    *adapterCache[*rerank.RemoteReranker]
 }
 
-// newRoutingReranker wraps only adapters that already accept a per-request
-// model. Offline rerankers keep their historical behavior, including not
-// spending the tenant model budget on a resolution they would ignore.
+// newRoutingReranker wraps the deployment reranker whenever tenant provider
+// routes are available — even when the deployment fallback is NoopReranker or
+// LexicalReranker — so knowledge bases bound to a tenant-configured remote
+// rerank provider still route to it.
 func newRoutingReranker(fallback retrieval.Reranker, routes providerRoutes, timeout time.Duration) retrieval.Reranker {
-	if _, ok := fallback.(retrieval.ModelReranker); !ok {
+	if routes == nil {
 		return fallback
 	}
 	if timeout <= 0 {
@@ -324,6 +326,10 @@ func newRoutingReranker(fallback retrieval.Reranker, routes providerRoutes, time
 		timeout:  timeout,
 		cache:    newAdapterCache[*rerank.RemoteReranker](adapterCacheMaxEntries),
 	}
+}
+
+type usageReportingReranker interface {
+	RerankWithUsage(ctx context.Context, model, query string, candidates []retrieval.Candidate) ([]retrieval.Candidate, int, error)
 }
 
 func (r *routingReranker) Name() string { return r.fallback.Name() }
@@ -344,29 +350,50 @@ func (r *routingReranker) Rerank(ctx context.Context, query string, candidates [
 }
 
 func (r *routingReranker) RerankWithModel(ctx context.Context, modelName, query string, candidates []retrieval.Candidate) ([]retrieval.Candidate, error) {
+	scored, _, err := r.RerankWithUsage(ctx, modelName, query, candidates)
+	return scored, err
+}
+
+func (r *routingReranker) RerankWithUsage(ctx context.Context, modelName, query string, candidates []retrieval.Candidate) ([]retrieval.Candidate, int, error) {
+	fallbackRerank := func(effectiveModel string) ([]retrieval.Candidate, int, error) {
+		if effectiveModel != "" {
+			if ur, ok := r.fallback.(usageReportingReranker); ok {
+				return ur.RerankWithUsage(ctx, effectiveModel, query, candidates)
+			}
+			if mr, ok := r.fallback.(retrieval.ModelReranker); ok {
+				scored, err := mr.RerankWithModel(ctx, effectiveModel, query, candidates)
+				return scored, 0, err
+			}
+		} else if ur, ok := r.fallback.(usageReportingReranker); ok {
+			return ur.RerankWithUsage(ctx, "", query, candidates)
+		}
+		scored, err := r.fallback.Rerank(ctx, query, candidates)
+		return scored, 0, err
+	}
+
 	name := strings.TrimSpace(modelName)
 	if name == "" || name == r.fallback.Name() {
-		return r.fallback.Rerank(ctx, query, candidates)
+		return fallbackRerank("")
 	}
 	tenantID, ok := tenantdb.TenantFrom(ctx)
 	if !ok {
-		return r.fallback.Rerank(ctx, query, candidates)
+		return fallbackRerank("")
 	}
 	route, err := r.routes.ProviderForModel(ctx, tenantID, name)
 	if err != nil {
 		if errors.Is(err, apperror.ErrNotFound) {
-			return r.fallback.(retrieval.ModelReranker).RerankWithModel(ctx, name, query, candidates)
+			return fallbackRerank(name)
 		}
-		return nil, fmt.Errorf("route rerank model %q: %w", name, err)
+		return nil, 0, fmt.Errorf("route rerank model %q: %w", name, err)
 	}
 	if route.Capability != model.CapabilityRerank {
-		return nil, fmt.Errorf("model %q is not a rerank model", name)
+		return nil, 0, fmt.Errorf("model %q is not a rerank model", name)
 	}
 	adapter, err := r.adapter(route)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return adapter.RerankWithModel(ctx, route.Model, query, candidates)
+	return adapter.RerankWithUsage(ctx, route.Model, query, candidates)
 }
 
 func (r *routingReranker) adapter(route modelregistry.ProviderRoute) (*rerank.RemoteReranker, error) {
@@ -423,6 +450,15 @@ func defaultProviderHealthURL(route modelregistry.ProviderRoute) string {
 	baseURL := strings.TrimRight(route.BaseURL, "/")
 	if route.Kind == modelregistry.ProviderKindOllama {
 		return strings.TrimSuffix(baseURL, "/v1") + "/api/tags"
+	}
+	if route.Capability == model.CapabilityRerank {
+		lower := strings.ToLower(baseURL)
+		if idx := strings.Index(lower, "/services/rerank/text-rerank"); idx >= 0 {
+			baseURL = strings.TrimRight(baseURL[:idx], "/")
+		} else if strings.HasSuffix(lower, "/rerank") {
+			baseURL = strings.TrimRight(baseURL[:len(baseURL)-len("/rerank")], "/")
+		}
+		return baseURL + "/health"
 	}
 	return baseURL + "/models"
 }

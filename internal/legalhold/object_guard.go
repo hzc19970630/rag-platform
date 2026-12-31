@@ -75,16 +75,109 @@ func isSafeEDiscoveryPath(raw, normalized string) bool {
 }
 
 var (
-	tablePrefixDocPattern            = regexp.MustCompile(`^(?:[^/]+/)*tenant=([^/]+)/kb=([^/]+)/doc=([^/]+)(?:/|$)`)
-	tablePrefixKBPattern             = regexp.MustCompile(`^(?:[^/]+/)*tenant=([^/]+)/kb=([^/]+)(?:/|$)`)
-	tablePrefixTenantPattern         = regexp.MustCompile(`^(?:[^/]+/)*tenant=([^/]+)(?:/|$)`)
+	tableKeyDocPattern               = regexp.MustCompile(`^(?:[^/]+/)*?tenant=([^/]+)/kb=([^/]+)/doc=([^/]+)(?:/ver=([^/]+))?(?:/|$)`)
+	tablePrefixDocPattern            = regexp.MustCompile(`^(?:[^/]+/)*?tenant=([^/]+)/kb=([^/]+)/doc=([^/]+)(?:/|$)`)
+	tablePrefixKBPattern             = regexp.MustCompile(`^(?:[^/]+/)*?tenant=([^/]+)/kb=([^/]+)(?:/|$)`)
+	tablePrefixTenantPattern         = regexp.MustCompile(`^(?:[^/]+/)*?tenant=([^/]+)(?:/|$)`)
 	canonicalObjectKeyPattern        = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)/documents/([^/]+)/versions/([^/]+)/`)
 	canonicalPrefixKBDocPattern      = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)/documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
-	canonicalPrefixGenericDocPattern = regexp.MustCompile(`^tenants/([^/]+)/(?:.+/)?documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
+	canonicalPrefixGenericDocPattern = regexp.MustCompile(`^tenants/([^/]+)/(?:.+?/)??documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
 	canonicalPrefixKBPattern         = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)(?:/|$)`)
 	canonicalPrefixTenantPattern     = regexp.MustCompile(`^tenants/([^/]+)(?:/knowledge-bases)?/?$`)
 	canonicalPrefixStagingPattern    = regexp.MustCompile(`^tenants/([^/]+)/(?:tmp|uploads)(?:/|$)`)
 )
+
+func escapeLikeLiteral(value string) string {
+	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(value)
+}
+
+// tableAssetStorageCandidates builds exact and scheme-relative storage_uri
+// candidates for a key and all of its parent directory prefixes so non-canonical
+// TableAsset URIs (exact file paths, directory prefixes, leading slashes, or
+// s3://<bucket>/... URIs) cannot bypass legal holds on single-object delete or
+// overwrite.
+func tableAssetStorageCandidates(rawKey, normalizedKey string) (exact []string, schemeLike []string) {
+	seenExact := map[string]struct{}{}
+	seenLike := map[string]struct{}{}
+	addExact := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, dup := seenExact[v]; dup {
+			return
+		}
+		seenExact[v] = struct{}{}
+		exact = append(exact, v)
+	}
+	addLike := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		pattern := "s3://%/" + escapeLikeLiteral(v)
+		if _, dup := seenLike[pattern]; dup {
+			return
+		}
+		seenLike[pattern] = struct{}{}
+		schemeLike = append(schemeLike, pattern)
+	}
+	addVariants := func(rel string) {
+		rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
+		if rel == "" {
+			return
+		}
+		addExact(rel)
+		addExact("/" + rel)
+		addExact("s3://" + rel)
+		addLike(rel)
+	}
+
+	addPathAndParents := func(p string) {
+		p = strings.TrimPrefix(strings.TrimSpace(p), "/")
+		if p == "" {
+			return
+		}
+		addVariants(p)
+		for i := 0; i < len(p); i++ {
+			if p[i] != '/' {
+				continue
+			}
+			addVariants(p[:i])
+			addVariants(p[:i+1])
+		}
+	}
+
+	trimmedRaw := strings.TrimSpace(rawKey)
+	addExact(trimmedRaw)
+	addPathAndParents(normalizedKey)
+	if strings.HasPrefix(trimmedRaw, "s3://") {
+		if withoutScheme := strings.TrimPrefix(trimmedRaw, "s3://"); withoutScheme != "" {
+			addPathAndParents(normalizeObjectPath(withoutScheme))
+			if _, rest, ok := strings.Cut(withoutScheme, "/"); ok && rest != "" {
+				addPathAndParents(normalizeObjectPath(rest))
+			}
+		}
+	}
+	return exact, schemeLike
+}
+
+func applyTableAssetStorageFilter(q *gorm.DB, exact []string, schemeLike []string) *gorm.DB {
+	if len(schemeLike) == 0 {
+		return q.Where("storage_uri IN ?", exact)
+	}
+	clauses := make([]string, 0, len(schemeLike)+1)
+	args := make([]any, 0, len(schemeLike)+1)
+	if len(exact) > 0 {
+		clauses = append(clauses, "storage_uri IN ?")
+		args = append(args, exact)
+	}
+	for _, pat := range schemeLike {
+		clauses = append(clauses, "storage_uri LIKE ? ESCAPE '!'")
+		args = append(args, pat)
+	}
+	return q.Where("("+strings.Join(clauses, " OR ")+")", args...)
+}
 
 // FullObjectStore mirrors the object store operations required by ingestion.
 type FullObjectStore interface {
@@ -158,7 +251,7 @@ func (s *Service) isInFlightDerivedObjectOverwriteAllowed(ctx context.Context, n
 	if suffix != "normalized.json" {
 		return false
 	}
-	if !s.hasTable(s.db, &s.hasDocVersionsTable, &models.DocumentVersion{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasDocVersionsTable, &models.DocumentVersion{}) {
 		return false
 	}
 	var status string
@@ -280,16 +373,16 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 	if isSafeEDiscoveryPath(key, normalizedKey) {
 		return nil
 	}
-	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return nil
 	}
 	if hasTraversalSegment(key) && (normalizedKey == "" || normalizedKey == "ediscovery" || strings.HasPrefix(normalizedKey, "ediscovery/")) {
 		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
-			if err := s.enforceTenantPrefixHold(ctx, tenantID); err != nil {
+			if err := s.enforceTenantHold(ctx, tenantID, action, verb); err != nil {
 				return err
 			}
 		}
-		if err := s.enforceAnyActiveHoldForPrefix(ctx); err != nil {
+		if err := s.enforceAnyActiveHold(ctx, action, verb); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: traversal %s key %q blocked by fail-closed legal hold guard", apperror.ErrLegalHoldActive, verb, key)
@@ -299,25 +392,67 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 	}
 	if parts := canonicalObjectKeyPattern.FindStringSubmatch(normalizedKey); len(parts) == 5 {
 		tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
-		match, err := s.CheckDocumentHold(ctx, tenantID, kbID, docID, []string{versionID})
+		return s.enforceDocumentHold(ctx, tenantID, kbID, docID, []string{versionID}, action, verb)
+	}
+	if parts := canonicalPrefixKBDocPattern.FindStringSubmatch(normalizedKey); len(parts) == 5 {
+		tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
+		var versionIDs []string
+		if versionID != "" {
+			versionIDs = []string{versionID}
+		}
+		return s.enforceDocumentHold(ctx, tenantID, kbID, docID, versionIDs, action, verb)
+	}
+	if parts := canonicalPrefixGenericDocPattern.FindStringSubmatch(normalizedKey); len(parts) == 4 {
+		tenantID, docID, versionID := parts[1], parts[2], parts[3]
+		kbID, err := s.lookupDocumentKnowledgeBaseID(ctx, tenantID, docID)
 		if err != nil {
 			return err
 		}
-		if match != nil {
-			s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), action, "document", docID, "", "", "", *match, "object_store")
-			return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
+		var versionIDs []string
+		if versionID != "" {
+			versionIDs = []string{versionID}
 		}
+		return s.enforceDocumentHold(ctx, tenantID, kbID, docID, versionIDs, action, verb)
+	}
+	if !hasTraversalSegment(key) && canonicalPrefixStagingPattern.MatchString(normalizedKey) {
 		return nil
 	}
+	if parts := canonicalPrefixKBPattern.FindStringSubmatch(normalizedKey); len(parts) == 3 {
+		tenantID, kbID := parts[1], parts[2]
+		return s.enforceKBHold(ctx, tenantID, kbID, action, verb)
+	}
+	if !strings.HasPrefix(normalizedKey, "tenants/") {
+		if parts := tableKeyDocPattern.FindStringSubmatch(normalizedKey); len(parts) == 5 {
+			tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
+			var versionIDs []string
+			if versionID != "" {
+				versionIDs = []string{versionID}
+			}
+			return s.enforceDocumentHold(ctx, tenantID, kbID, docID, versionIDs, action, verb)
+		}
+		if parts := tablePrefixKBPattern.FindStringSubmatch(normalizedKey); len(parts) == 3 {
+			tenantID, kbID := parts[1], parts[2]
+			return s.enforceKBHold(ctx, tenantID, kbID, action, verb)
+		}
+		if parts := tablePrefixTenantPattern.FindStringSubmatch(normalizedKey); len(parts) == 2 {
+			tenantID := parts[1]
+			return s.enforceTenantHold(ctx, tenantID, action, verb)
+		}
+	}
 
-	if !s.hasTable(s.db, &s.hasDocVersionsTable, &models.DocumentVersion{}) {
+	ctxDB := s.contextDB(ctx)
+	hasDocVersions := s.hasTable(ctxDB, &s.hasDocVersionsTable, &models.DocumentVersion{})
+	hasTableAssets := s.hasTable(ctxDB, &s.hasTableAssetsTable, &models.TableAsset{})
+	if !hasDocVersions && !hasTableAssets {
 		return nil
 	}
 	lookupKeys := []string{normalizedKey}
 	if trimmedKey := strings.TrimSpace(key); trimmedKey != "" && trimmedKey != normalizedKey {
 		lookupKeys = append(lookupKeys, trimmedKey)
 	}
+	tableExactURIs, tableSchemePatterns := tableAssetStorageCandidates(key, normalizedKey)
 	var versions []models.DocumentVersion
+	var tableAssets []models.TableAsset
 	applyKeyFilter := func(q *gorm.DB) *gorm.DB {
 		if len(lookupKeys) == 1 {
 			return q.Where("source_object_key = ? OR normalized_key = ?", normalizedKey, normalizedKey)
@@ -326,9 +461,23 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 	}
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
 		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-			return applyKeyFilter(tenantdb.MustScoped(tx, tenantID).
-				Select("id, tenant_id, knowledge_base_id, document_id")).
-				Find(&versions).Error
+			if hasDocVersions {
+				if err := applyKeyFilter(tenantdb.MustScoped(tx, tenantID).
+					Select("id, tenant_id, knowledge_base_id, document_id")).
+					Find(&versions).Error; err != nil {
+					return err
+				}
+			}
+			if hasTableAssets {
+				if err := applyTableAssetStorageFilter(
+					tenantdb.MustScoped(tx, tenantID).
+						Select("tenant_id, knowledge_base_id, document_id, document_version_id"),
+					tableExactURIs, tableSchemePatterns,
+				).Find(&tableAssets).Error; err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			return fmt.Errorf("lookup object key for legal hold check: %w", err)
 		}
@@ -339,28 +488,49 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 		if tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce {
 			return fmt.Errorf("%w: non-canonical %s key %q requires tenant context under RLS enforce mode", apperror.ErrLegalHoldActive, verb, key)
 		}
-		if err := applyKeyFilter(tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
-			Select("id, tenant_id, knowledge_base_id, document_id")).
-			Find(&versions).Error; err != nil {
-			return fmt.Errorf("lookup object key for legal hold check: %w", err)
+		if hasDocVersions {
+			if err := applyKeyFilter(tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
+				Select("id, tenant_id, knowledge_base_id, document_id")).
+				Find(&versions).Error; err != nil {
+				return fmt.Errorf("lookup object key for legal hold check: %w", err)
+			}
+		}
+		if hasTableAssets {
+			if err := applyTableAssetStorageFilter(
+				tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard table asset deletion by non-canonical storage uri").
+					Model(&models.TableAsset{}).
+					Select("tenant_id, knowledge_base_id, document_id, document_version_id"),
+				tableExactURIs, tableSchemePatterns,
+			).Find(&tableAssets).Error; err != nil {
+				return fmt.Errorf("lookup table asset key for legal hold check: %w", err)
+			}
 		}
 	}
-	if len(versions) == 0 {
+	if len(versions) == 0 && len(tableAssets) == 0 {
 		return nil
 	}
 	docsByTenant := map[string][]models.Document{}
 	seenDoc := map[string]struct{}{}
-	for _, ver := range versions {
-		pair := ver.TenantID + "\x00" + ver.DocumentID
+	addDoc := func(tenantID, kbID, docID string) {
+		if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(docID) == "" {
+			return
+		}
+		pair := tenantID + "\x00" + docID
 		if _, dup := seenDoc[pair]; dup {
-			continue
+			return
 		}
 		seenDoc[pair] = struct{}{}
-		docsByTenant[ver.TenantID] = append(docsByTenant[ver.TenantID], models.Document{
-			ID:              ver.DocumentID,
-			TenantID:        ver.TenantID,
-			KnowledgeBaseID: ver.KnowledgeBaseID,
+		docsByTenant[tenantID] = append(docsByTenant[tenantID], models.Document{
+			ID:              docID,
+			TenantID:        tenantID,
+			KnowledgeBaseID: kbID,
 		})
+	}
+	for _, ver := range versions {
+		addDoc(ver.TenantID, ver.KnowledgeBaseID, ver.DocumentID)
+	}
+	for _, asset := range tableAssets {
+		addDoc(asset.TenantID, asset.KnowledgeBaseID, asset.DocumentID)
 	}
 	for tenantID, docs := range docsByTenant {
 		held, err := s.BatchHeldDocumentIDs(ctx, tenantID, docs)
@@ -382,7 +552,7 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 // canonical tenants/<t>/.../documents/<d>/ prefixes) is removed from object
 // storage. Unrecognized non-ediscovery prefixes fail closed.
 func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) error {
-	if s == nil || s.db == nil || strings.TrimSpace(prefix) == "" {
+	if s == nil || s.db == nil {
 		return nil
 	}
 	normalizedPrefix := normalizeObjectPath(prefix)
@@ -390,15 +560,15 @@ func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) 
 	// before exempting ediscovery or matching scoped prefixes: S3 ListObjects
 	// performs raw string-prefix matching, so a slashless prefix such as
 	// "tenants/t1/knowledge-bases/kb1/documents/doc" would sweep sibling held
-	// documents like "doc-a1/...".
+	// documents like "doc-a1/...". Empty/whitespace prefixes also fail closed.
 	if hasTrailingSlash(prefix) && isSafeEDiscoveryPath(prefix, normalizedPrefix) {
 		return nil
 	}
-	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return nil
 	}
 
-	if hasTrailingSlash(prefix) {
+	if hasTrailingSlash(prefix) && !hasTraversalSegment(prefix) {
 		if parts := canonicalPrefixKBDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 5 {
 			tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
 			var versionIDs []string
@@ -463,18 +633,26 @@ func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) 
 }
 
 func (s *Service) enforceKBPrefixHold(ctx context.Context, tenantID, kbID string) error {
+	return s.enforceKBHold(ctx, tenantID, kbID, "delete_object", "prefix deletion")
+}
+
+func (s *Service) enforceKBHold(ctx context.Context, tenantID, kbID, action, verb string) error {
 	match, err := s.CheckKnowledgeBaseHold(ctx, tenantID, kbID)
 	if err != nil {
 		return err
 	}
 	if match != nil {
-		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "knowledge_base", kbID, "", "", "", *match, "object_store")
-		return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), action, "knowledge_base", kbID, "", "", "", *match, "object_store")
+		return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
 	}
 	return nil
 }
 
 func (s *Service) enforceTenantPrefixHold(ctx context.Context, tenantID string) error {
+	return s.enforceTenantHold(ctx, tenantID, "delete_object", "prefix deletion")
+}
+
+func (s *Service) enforceTenantHold(ctx context.Context, tenantID, action, verb string) error {
 	var holds []models.LegalHold
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		return activeHoldsOn(tx, tenantID, s.currentTime()).Limit(1).Find(&holds).Error
@@ -483,13 +661,17 @@ func (s *Service) enforceTenantPrefixHold(ctx context.Context, tenantID string) 
 	}
 	if len(holds) > 0 {
 		match := matchFromHold(holds[0])
-		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "tenant", tenantID, "", "", "", *match, "object_store")
-		return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), action, "tenant", tenantID, "", "", "", *match, "object_store")
+		return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
 	}
 	return nil
 }
 
 func (s *Service) enforceAnyActiveHoldForPrefix(ctx context.Context) error {
+	return s.enforceAnyActiveHold(ctx, "delete_object", "unrecognized prefix deletion")
+}
+
+func (s *Service) enforceAnyActiveHold(ctx context.Context, action, verb string) error {
 	now := s.currentTime()
 	var holds []models.LegalHold
 	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "legal_hold: check active holds before unrecognized prefix deletion").
@@ -503,30 +685,34 @@ func (s *Service) enforceAnyActiveHoldForPrefix(ctx context.Context) error {
 		match := matchFromHold(holds[0])
 		callerTenant, hasCallerTenant := tenantdb.TenantFrom(ctx)
 		if !hasCallerTenant || strings.TrimSpace(callerTenant) == "" || callerTenant == holds[0].TenantID {
-			s.RecordBlockedDeletion(ctx, holds[0].TenantID, objectGuardActor(ctx), "delete_object", "tenant", holds[0].TenantID, "", "", "", *match, "object_store")
-			return fmt.Errorf("%w: unrecognized prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+			s.RecordBlockedDeletion(ctx, holds[0].TenantID, objectGuardActor(ctx), action, "tenant", holds[0].TenantID, "", "", "", *match, "object_store")
+			return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
 		}
 		// Never disclose another tenant's HoldID/CaseNumber or attribute a
 		// cross-tenant caller into another tenant's audit log.
-		return fmt.Errorf("%w: unrecognized prefix deletion blocked by active legal hold", apperror.ErrLegalHoldActive)
+		return fmt.Errorf("%w: %s blocked by active legal hold", apperror.ErrLegalHoldActive, verb)
 	}
 	return nil
 }
 
 func (s *Service) enforceDocumentPrefixHold(ctx context.Context, tenantID, kbID, docID string, versionIDs []string) error {
+	return s.enforceDocumentHold(ctx, tenantID, kbID, docID, versionIDs, "delete_object", "prefix deletion")
+}
+
+func (s *Service) enforceDocumentHold(ctx context.Context, tenantID, kbID, docID string, versionIDs []string, action, verb string) error {
 	match, err := s.CheckDocumentHold(ctx, tenantID, kbID, docID, versionIDs)
 	if err != nil {
 		return err
 	}
 	if match != nil {
-		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "document", docID, "", "", "", *match, "object_store")
-		return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), action, "document", docID, "", "", "", *match, "object_store")
+		return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
 	}
 	return nil
 }
 
 func (s *Service) lookupDocumentKnowledgeBaseID(ctx context.Context, tenantID, docID string) (string, error) {
-	if !s.hasTable(s.db, &s.hasDocumentsTable, &models.Document{}) {
+	if !s.hasTable(s.contextDB(ctx), &s.hasDocumentsTable, &models.Document{}) {
 		return "", nil
 	}
 	var docs []models.Document

@@ -2,6 +2,7 @@ package ingestion
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -483,7 +485,7 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 	if err := w.enforceEmbeddingBudget(version.ID, rows); err != nil {
 		return err
 	}
-	return w.replaceAndIndexVersionChunks(ctx, version, rows, assets, indexMode, coverage)
+	return w.replaceAndIndexVersionChunksFenced(ctx, task.IdempotencyKey, version, rows, assets, indexMode, coverage)
 }
 
 func (w *PipelineWorker) enforceEmbeddingBudget(versionID string, rows []chunkRow) error {
@@ -507,7 +509,28 @@ func (w *PipelineWorker) enforceEmbeddingBudget(versionID string, rows []chunkRo
 }
 
 func (w *PipelineWorker) replaceAndIndexVersionChunks(ctx context.Context, version models.DocumentVersion, rows []chunkRow, assets []models.TableAsset, indexMode string, coverage chunkCoverage) error {
+	return w.replaceAndIndexVersionChunksFenced(ctx, "", version, rows, assets, indexMode, coverage)
+}
+
+func (w *PipelineWorker) replaceAndIndexVersionChunksFenced(ctx context.Context, leaseKey string, version models.DocumentVersion, rows []chunkRow, assets []models.TableAsset, indexMode string, coverage chunkCoverage) error {
 	if err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := w.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
+		// Maintain global lock order (task_inbox -> documents -> document_versions)
+		// before updating documents.index_mode or rewriting version chunks so
+		// StageChunk cannot AB-BA deadlock with StageIndex, Upload, Reparse,
+		// ActivateVersion, or EditChunk.
+		doc, err := lockDocumentForUpdate(tx, version.TenantID, version.DocumentID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrVersionSuperseded
+			}
+			return err
+		}
+		if doc.DeletedAt != nil || doc.Status == StatusCancelled {
+			return apperror.ErrVersionSuperseded
+		}
 		if _, writable, err := lockVersionForWrite(tx, version.TenantID, version.ID); err != nil {
 			return err
 		} else if !writable {
@@ -550,8 +573,13 @@ func (w *PipelineWorker) replaceAndIndexVersionChunks(ctx context.Context, versi
 	}
 	// Run external index delete + re-index strictly AFTER PostgreSQL commits so
 	// a rolled-back or superseded transaction never deletes live entries from
-	// the derived index. A failed external write is retried idempotently.
-	if err := w.indexWriter.DeleteVersion(ctx, version.ID); err != nil {
+	// the derived index. Verify lease ownership before each external call so a
+	// split-brain worker never mutates OpenSearch after losing its lease.
+	if err := w.runtime().CheckLease(ctx, leaseKey); err != nil {
+		return err
+	}
+	indexCtx := tenantdb.WithTenant(ctx, version.TenantID)
+	if err := w.indexWriter.DeleteVersion(indexCtx, version.ID); err != nil {
 		slog.Warn("external_index_delete_failed",
 			"tenant_id", version.TenantID,
 			"document_id", version.DocumentID,
@@ -563,7 +591,10 @@ func (w *PipelineWorker) replaceAndIndexVersionChunks(ctx context.Context, versi
 		}
 		return fmt.Errorf("delete previous index: %w", err)
 	}
-	if err := w.indexWriter.IndexChunks(ctx, version.ID, chunkDocuments(rows)); err != nil {
+	if err := w.runtime().CheckLease(ctx, leaseKey); err != nil {
+		return err
+	}
+	if err := w.indexWriter.IndexChunks(indexCtx, version.ID, chunkDocuments(rows)); err != nil {
 		slog.Warn("external_index_chunks_failed",
 			"tenant_id", version.TenantID,
 			"document_id", version.DocumentID,

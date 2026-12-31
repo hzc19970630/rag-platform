@@ -61,9 +61,16 @@ func (s *Service) AddTenantMember(ctx context.Context, principal Principal, user
 		}
 	}
 	membership := models.Membership{TenantID: principal.TenantID, UserID: userID, Role: role}
-	if saver, ok := s.membershipStore.(atomicMembershipSaver); ok {
+	if mutator, ok := s.membershipStore.(atomicMembershipMutator); ok {
+		if err := mutator.SaveMemberAsActor(ctx, principal.SubjectID, membership); err != nil {
+			if errors.Is(err, apperror.ErrForbidden) || errors.Is(err, errLastOwnerDemote) {
+				return TenantMemberView{}, err
+			}
+			return TenantMemberView{}, fmt.Errorf("add tenant member: %w", err)
+		}
+	} else if saver, ok := s.membershipStore.(atomicMembershipSaver); ok {
 		if err := saver.SaveMember(ctx, membership, actorIsOwner); err != nil {
-			if err == apperror.ErrForbidden || err == errLastOwnerDemote {
+			if errors.Is(err, apperror.ErrForbidden) || errors.Is(err, errLastOwnerDemote) {
 				return TenantMemberView{}, err
 			}
 			return TenantMemberView{}, fmt.Errorf("add tenant member: %w", err)
@@ -108,7 +115,11 @@ func (s *Service) UpdateTenantMember(ctx context.Context, principal Principal, u
 		}
 	}
 	roleChanged := membership.Role != role
-	if err := s.membershipStore.UpdateRole(ctx, principal.TenantID, userID, role, roleChanged); err != nil {
+	if mutator, ok := s.membershipStore.(atomicMembershipMutator); ok {
+		if err := mutator.UpdateRoleAsActor(ctx, principal.SubjectID, principal.TenantID, userID, role, roleChanged); err != nil {
+			return err
+		}
+	} else if err := s.membershipStore.UpdateRole(ctx, principal.TenantID, userID, role, roleChanged); err != nil {
 		return err
 	}
 	if err := s.BumpRevision(ctx, principal.TenantID); err != nil {
@@ -141,7 +152,11 @@ func (s *Service) RemoveTenantMember(ctx context.Context, principal Principal, u
 			return fmt.Errorf("the last tenant owner cannot be removed")
 		}
 	}
-	if err := s.membershipStore.Remove(ctx, principal.TenantID, userID); err != nil {
+	if mutator, ok := s.membershipStore.(atomicMembershipMutator); ok {
+		if err := mutator.RemoveAsActor(ctx, principal.SubjectID, principal.TenantID, userID); err != nil {
+			return err
+		}
+	} else if err := s.membershipStore.Remove(ctx, principal.TenantID, userID); err != nil {
 		return err
 	}
 	if err := s.BumpRevision(ctx, principal.TenantID); err != nil {

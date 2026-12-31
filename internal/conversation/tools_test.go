@@ -61,7 +61,7 @@ func toolRegistry(t *testing.T) *agenttools.Registry {
 			return agenttools.Result{
 				Content: "sum=300",
 				Evidence: []agenttools.Evidence{{
-					Text: "金额合计 300", TableAssetID: "asset-1", Sheet: "表格 1", RowStart: 2, RowEnd: 3,
+					Text: "金额合计 300", DocumentID: "doc-table-1", TableAssetID: "asset-1", Sheet: "表格 1", RowStart: 2, RowEnd: 3,
 				}},
 			}, nil
 		},

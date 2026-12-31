@@ -916,3 +916,217 @@ func TestTenantPolicyCacheBoundedWithOldestAccessEviction(t *testing.T) {
 		t.Fatalf("cached tenants grew to %d, want <= 4", finalSize)
 	}
 }
+
+type membershipLockOrderRecorder struct {
+	mu      sync.Mutex
+	events  []string
+	lockKey string
+}
+
+type membershipOrderConnector struct{ rec *membershipLockOrderRecorder }
+
+func (c *membershipOrderConnector) Connect(context.Context) (driver.Conn, error) {
+	return &membershipOrderConn{rec: c.rec}, nil
+}
+func (c *membershipOrderConnector) Driver() driver.Driver { return &membershipOrderDriver{rec: c.rec} }
+
+type membershipOrderDriver struct{ rec *membershipLockOrderRecorder }
+
+func (d *membershipOrderDriver) Open(string) (driver.Conn, error) {
+	return &membershipOrderConn{rec: d.rec}, nil
+}
+
+type membershipOrderConn struct{ rec *membershipLockOrderRecorder }
+
+func (*membershipOrderConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (*membershipOrderConn) Close() error                        { return nil }
+func (c *membershipOrderConn) Begin() (driver.Tx, error)         { return &membershipOrderTx{}, nil }
+func (c *membershipOrderConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &membershipOrderTx{}, nil
+}
+func (c *membershipOrderConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	if strings.Contains(query, "pg_advisory_xact_lock") {
+		c.rec.events = append(c.rec.events, "lock")
+		if len(args) > 0 {
+			if s, ok := args[0].Value.(string); ok {
+				c.rec.lockKey = s
+			}
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+func (c *membershipOrderConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.rec.mu.Lock()
+	if strings.Contains(query, "memberships") {
+		c.rec.events = append(c.rec.events, "query_memberships")
+	}
+	c.rec.mu.Unlock()
+	return &membershipEmptyRows{}, nil
+}
+
+type membershipOrderTx struct{}
+
+func (*membershipOrderTx) Commit() error   { return nil }
+func (*membershipOrderTx) Rollback() error { return nil }
+
+type membershipEmptyRows struct{}
+
+func (*membershipEmptyRows) Columns() []string         { return []string{"id"} }
+func (*membershipEmptyRows) Close() error              { return nil }
+func (*membershipEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+func TestAtomicMembershipMutatorVerifiesActorAndTargetUnderLock(t *testing.T) {
+	service, db := newAuthzFixture(t)
+	ctx := context.Background()
+	store := NewPostgresMembershipStore(db)
+	owner := Principal{TenantID: "tenant-a", SubjectID: "owner-a", CredentialType: "session"}
+
+	// Promote new-a to second owner so owner count == 2.
+	if _, err := service.AddTenantMember(ctx, owner, "new-a", "owner"); err != nil {
+		t.Fatalf("promote new-a: %v", err)
+	}
+
+	// 1. Direct atomic mutator calls enforce live actor role under lock:
+	//    admin-a cannot promote to owner, demote owner, or remove owner.
+	if err := store.SaveMemberAsActor(ctx, "admin-a", models.Membership{TenantID: "tenant-a", UserID: "viewer-a", Role: "owner"}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("SaveMemberAsActor admin->owner = %v, want ErrForbidden", err)
+	}
+	if err := store.SaveMemberAsActor(ctx, "admin-a", models.Membership{TenantID: "tenant-a", UserID: "new-a", Role: "member"}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("SaveMemberAsActor admin demoting owner = %v, want ErrForbidden", err)
+	}
+	if err := store.UpdateRoleAsActor(ctx, "admin-a", "tenant-a", "new-a", "member", true); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("UpdateRoleAsActor admin demoting owner = %v, want ErrForbidden", err)
+	}
+	if err := store.UpdateRoleAsActor(ctx, "admin-a", "tenant-a", "viewer-a", "owner", true); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("UpdateRoleAsActor admin promoting owner = %v, want ErrForbidden", err)
+	}
+	if err := store.RemoveAsActor(ctx, "admin-a", "tenant-a", "new-a"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("RemoveAsActor admin removing owner = %v, want ErrForbidden", err)
+	}
+
+	// 2. Non-admin (demoted/removed actor) cannot perform any mutation under lock.
+	for name, err := range map[string]error{
+		"save_viewer":    store.SaveMemberAsActor(ctx, "viewer-a", models.Membership{TenantID: "tenant-a", UserID: "viewer-a", Role: "admin"}),
+		"update_viewer":  store.UpdateRoleAsActor(ctx, "viewer-a", "tenant-a", "viewer-a", "admin", true),
+		"remove_viewer":  store.RemoveAsActor(ctx, "viewer-a", "tenant-a", "viewer-a"),
+		"remove_missing": store.RemoveAsActor(ctx, "ghost-user", "tenant-a", "viewer-a"),
+	} {
+		if !errors.Is(err, apperror.ErrForbidden) {
+			t.Fatalf("%s = %v, want ErrForbidden", name, err)
+		}
+	}
+
+	// 3. Owner CAN remove second owner, then last-owner guard blocks demoting/removing the sole remaining owner.
+	if err := store.RemoveAsActor(ctx, "owner-a", "tenant-a", "new-a"); err != nil {
+		t.Fatalf("owner RemoveAsActor second owner: %v", err)
+	}
+	if err := store.SaveMemberAsActor(ctx, "owner-a", models.Membership{TenantID: "tenant-a", UserID: "owner-a", Role: "admin"}); !errors.Is(err, errLastOwnerDemote) {
+		t.Fatalf("SaveMemberAsActor last owner demote = %v, want errLastOwnerDemote", err)
+	}
+	if err := store.UpdateRoleAsActor(ctx, "owner-a", "tenant-a", "owner-a", "admin", true); !errors.Is(err, errLastOwnerDemote) {
+		t.Fatalf("UpdateRoleAsActor last owner demote = %v, want errLastOwnerDemote", err)
+	}
+	if err := store.RemoveAsActor(ctx, "owner-a", "tenant-a", "owner-a"); !errors.Is(err, errLastOwnerRemove) {
+		t.Fatalf("RemoveAsActor last owner remove = %v, want errLastOwnerRemove", err)
+	}
+
+	// 4. Verify on PG dialect that LockResourceXact("membership:<tenantID>") runs BEFORE querying memberships.
+	rec := &membershipLockOrderRecorder{}
+	sqlDB := sql.OpenDB(&membershipOrderConnector{rec: rec})
+	defer sqlDB.Close()
+	pgDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+	pgStore := NewPostgresMembershipStore(pgDB)
+	for _, fn := range []func() error{
+		func() error {
+			return pgStore.SaveMemberAsActor(ctx, "owner-a", models.Membership{TenantID: "tenant-pg", UserID: "u-1", Role: "member"})
+		},
+		func() error {
+			return pgStore.UpdateRoleAsActor(ctx, "owner-a", "tenant-pg", "u-1", "admin", true)
+		},
+		func() error {
+			return pgStore.RemoveAsActor(ctx, "owner-a", "tenant-pg", "u-1")
+		},
+	} {
+		rec.events = nil
+		rec.lockKey = ""
+		_ = fn() // empty rows returns ErrForbidden for actor lookup; ordering is what we verify.
+		if rec.lockKey != "membership:tenant-pg" {
+			t.Fatalf("expected lock key membership:tenant-pg, got %q", rec.lockKey)
+		}
+		if len(rec.events) < 2 || rec.events[0] != "lock" || rec.events[1] != "query_memberships" {
+			t.Fatalf("expected advisory lock before membership lookup, got events=%v", rec.events)
+		}
+	}
+}
+
+func TestFilterReadableRejectsCrossKBForgedDocumentAndChunkRefs(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
+		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
+		&models.DocumentSourceACL{}, &models.AuthorizationRevision{}, &models.AuditLog{},
+	); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	now := time.Now().UTC()
+	for _, doc := range []models.Document{
+		{ID: "doc-a", TenantID: "t1", KnowledgeBaseID: "kb-a", OwnerID: "u1", Filename: "a.md", LatestVersionID: "v-a", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+		{ID: "doc-b", TenantID: "t1", KnowledgeBaseID: "kb-b", OwnerID: "u1", Filename: "b.md", LatestVersionID: "v-b", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&doc).Error; err != nil {
+			t.Fatalf("seed doc: %v", err)
+		}
+	}
+	for _, ver := range []models.DocumentVersion{
+		{ID: "v-a", DocumentID: "doc-a", TenantID: "t1", KnowledgeBaseID: "kb-a", Version: 1, Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+		{ID: "v-b", DocumentID: "doc-b", TenantID: "t1", KnowledgeBaseID: "kb-b", Version: 1, Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&ver).Error; err != nil {
+			t.Fatalf("seed ver: %v", err)
+		}
+	}
+	for _, ch := range []models.Chunk{
+		{ID: "chunk-a", TenantID: "t1", KnowledgeBaseID: "kb-a", DocumentVersionID: "v-a", Ordinal: 0, Content: "a", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+		{ID: "chunk-b", TenantID: "t1", KnowledgeBaseID: "kb-b", DocumentVersionID: "v-b", Ordinal: 0, Content: "b", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&ch).Error; err != nil {
+			t.Fatalf("seed chunk: %v", err)
+		}
+	}
+
+	svc, err := NewService(NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	scope := AuthorizationScope{
+		TenantID:         "t1",
+		SubjectID:        "u1",
+		KnowledgeBaseIDs: []string{"kb-a"},
+	}
+	got, err := svc.FilterReadable(context.Background(), scope, []ResourceRef{
+		{TenantID: "t1", KnowledgeBaseID: "kb-a", ResourceType: "document", ResourceID: "doc-a"},
+		{TenantID: "t1", KnowledgeBaseID: "kb-a", ResourceType: "document", ResourceID: "doc-b"}, // forged cross-KB document!
+		{TenantID: "t1", KnowledgeBaseID: "kb-a", ResourceType: "chunk", ResourceID: "chunk-a"},
+		{TenantID: "t1", KnowledgeBaseID: "kb-a", ResourceType: "chunk", ResourceID: "chunk-b"}, // forged cross-KB chunk!
+	})
+	if err != nil {
+		t.Fatalf("FilterReadable: %v", err)
+	}
+	if len(got) != 2 || got[0].ResourceID != "doc-a" || got[1].ResourceID != "chunk-a" {
+		t.Fatalf("FilterReadable must reject cross-KB forged refs: got %+v, want [doc-a, chunk-a]", got)
+	}
+}

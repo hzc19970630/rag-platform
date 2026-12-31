@@ -719,6 +719,7 @@ def _query(body):
         connection.execute("SET autoload_known_extensions=false")
         connection.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
         connection.execute("SET enable_external_access=false")
+        connection.execute("SET lock_configuration=true")
     except Exception:
         connection.close()
         raise
@@ -810,11 +811,17 @@ def _get_parser_connection():
     global _PARSER_CONN
     if _PARSER_CONN is None:
         conn = duckdb.connect()
-        conn.execute("SET memory_limit='64MB'")
-        conn.execute("SET threads=1")
-        conn.execute("SET autoinstall_known_extensions=false")
-        conn.execute("SET autoload_known_extensions=false")
-        conn.execute("SET enable_external_access=false")
+        try:
+            conn.execute("SET memory_limit='64MB'")
+            conn.execute("SET threads=1")
+            conn.execute("SET autoinstall_known_extensions=false")
+            conn.execute("SET autoload_known_extensions=false")
+            conn.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
+            conn.execute("SET enable_external_access=false")
+            conn.execute("SET lock_configuration=true")
+        except Exception:
+            conn.close()
+            raise
         _PARSER_CONN = conn
     return _PARSER_CONN
 
@@ -855,9 +862,22 @@ def _is_allowed_function(name):
     return name in SQL_ALLOWED_FUNCS
 
 
+_INJECTIVE_JOIN_KEY_FUNCS = frozenset({
+    "lower",
+    "lcase",
+    "upper",
+    "ucase",
+    "trim",
+    "btrim",
+    "ltrim",
+    "rtrim",
+})
+
+
 def _extract_column_ref(expr):
     """Extract normalized column_names tuple if expr is a column reference
-    (optionally wrapped in a cast or single-argument case-folding function)."""
+    (optionally wrapped in a non-TRY, non-BOOLEAN cast or injective 1-arg
+    case-folding/trim function)."""
     if not isinstance(expr, dict):
         return None
     expr_type = expr.get("type")
@@ -867,11 +887,17 @@ def _extract_column_ref(expr):
             return tuple(str(part).strip().lower() for part in names)
         return None
     if expr_type == "OPERATOR_CAST":
+        if expr.get("try_cast"):
+            return None
+        cast_type = expr.get("cast_type")
+        type_id = str(cast_type.get("id") or "").strip().upper() if isinstance(cast_type, dict) else ""
+        if type_id in ("BOOLEAN", "BOOL"):
+            return None
         return _extract_column_ref(expr.get("child"))
     if expr_type == "FUNCTION" and expr.get("class") == "FUNCTION":
         fn_name = str(expr.get("function_name") or "").strip().lower()
         children = expr.get("children")
-        if fn_name in ("lower", "lcase", "upper", "ucase", "trim", "btrim") and isinstance(children, list) and len(children) == 1:
+        if fn_name in _INJECTIVE_JOIN_KEY_FUNCS and isinstance(children, list) and len(children) == 1:
             return _extract_column_ref(children[0])
     return None
 
@@ -903,8 +929,51 @@ def _collect_table_names(node, out):
             _collect_table_names(value, out)
 
 
+_UNALIASED_SENTINEL = "__unaliased__"
 _STRING_AMP_FUNCS = frozenset({"replace", "regexp_replace", "concat", "concat_ws", "||"})
 _BACKREF_RE = re.compile(r"\\[0-9]")
+_REGEX_META_CHARS = frozenset(r".^$*+?{}[]\|()")
+_ZERO_WIDTH_ASSERTION_RE = re.compile(r"\\b|\\B|\\A|\\Z|\\z|\(\?=|\(\?!|\(\?<=|\(\?<!")
+_NUMERIC_CAST_TYPES = frozenset({
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "BIGINT",
+    "HUGEINT",
+    "UTINYINT",
+    "USMALLINT",
+    "UINTEGER",
+    "UBIGINT",
+    "UHUGEINT",
+    "FLOAT",
+    "DOUBLE",
+    "DECIMAL",
+    "REAL",
+    "NUMERIC",
+})
+
+
+def _has_zero_width_assertion(pattern):
+    if _ZERO_WIDTH_ASSERTION_RE.search(pattern):
+        return True
+    in_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+            continue
+        if not in_class and ch in ("^", "$"):
+            return True
+    return False
 
 
 def _extract_const_string(expr):
@@ -979,71 +1048,149 @@ def _collect_column_refs(node, out):
         _collect_column_refs(val, out)
 
 
-def _expr_references_col_set(expr, alias_map, cte_col_map):
+def _src_col_is_tainted(src, col, taint_map, known_clean_cols=None):
+    taint_set = taint_map.get(src, ())
+    if col in taint_set:
+        return True
+    if _UNALIASED_SENTINEL in taint_set:
+        clean = (known_clean_cols or {}).get(src)
+        if clean is None or col not in clean:
+            return True
+    return False
+
+
+def _expr_references_col_set(expr, alias_map, cte_col_map, known_clean_cols=None):
     refs = []
     _collect_column_refs(expr, refs)
     for parts in refs:
         if len(parts) >= 2:
             src = alias_map.get(parts[0], parts[0])
-            if parts[-1] in cte_col_map.get(src, ()):
+            if _src_col_is_tainted(src, parts[-1], cte_col_map, known_clean_cols):
                 return True
         elif len(parts) == 1:
             col = parts[0]
             for src in set(alias_map.values()):
-                if col in cte_col_map.get(src, ()):
+                if _src_col_is_tainted(src, col, cte_col_map, known_clean_cols):
                     return True
     return False
 
 
-def _expr_has_real_column(expr, alias_map, const_cte_cols):
-    if isinstance(expr, dict):
-        etype = expr.get("type")
-        if etype == "CASE":
-            checks = expr.get("case_checks") or []
-            else_expr = expr.get("else_expr")
-            branches = [c.get("then_expr") for c in checks if isinstance(c, dict)]
-            if else_expr is not None:
-                branches.append(else_expr)
-            if branches and all(not _expr_has_real_column(b, alias_map, const_cte_cols) for b in branches):
-                return False
-        if etype == "FUNCTION" and expr.get("class") == "FUNCTION":
-            fn = str(expr.get("function_name") or "").strip().lower()
-            children = expr.get("children") or []
-            if fn in ("left", "right") and len(children) >= 2:
-                val = _extract_const_number(children[1])
-                if val is not None and val <= 0:
-                    return False
-            if fn in ("substr", "substring") and len(children) >= 3:
-                val = _extract_const_number(children[2])
-                if val is not None and val <= 0:
-                    return False
-    refs = []
-    _collect_column_refs(expr, refs)
-    if not refs:
+def _is_literal_null(expr):
+    if not isinstance(expr, dict):
         return False
-    for parts in refs:
+    etype = expr.get("type")
+    if etype == "VALUE_NULL":
+        return True
+    if etype == "VALUE_CONSTANT":
+        val_obj = expr.get("value")
+        return isinstance(val_obj, dict) and bool(val_obj.get("is_null"))
+    if etype == "OPERATOR_CAST":
+        return _is_literal_null(expr.get("child"))
+    return False
+
+
+def _expr_has_real_column(expr, alias_map, const_cte_cols, known_cols_map=None):
+    """Strict allowlist of value-preserving column derivations eligible for JOIN
+    keys. Any computed expression outside this allowlist (CASE, if, nullif,
+    arithmetic, TRY_CAST, regexp_replace, split_part, instr, least, substr,
+    aggregates, partitioned windows, etc.) is conservatively marked non-joinable
+    to prevent forged constant/low-cardinality N*N join bombs."""
+    if not isinstance(expr, dict):
+        return False
+    etype = expr.get("type")
+    eclass = expr.get("class")
+
+    if etype == "COLUMN_REF":
+        names = expr.get("column_names")
+        if not isinstance(names, list) or not names:
+            return False
+        parts = tuple(str(p).strip().lower() for p in names)
         if len(parts) >= 2:
             src = alias_map.get(parts[0], parts[0])
-            if parts[-1] not in const_cte_cols.get(src, ()):
-                return True
-        elif len(parts) == 1:
-            col = parts[0]
-            # Real if at least one referenced source table doesn't mark this col constant.
-            sources = set(alias_map.values()) or {"t"}
-            if any(col not in const_cte_cols.get(src, ()) for src in sources):
-                return True
+            return not _src_col_is_tainted(src, parts[-1], const_cte_cols, known_cols_map)
+        col = parts[0]
+        sources = set(alias_map.values()) or {"t"}
+        candidates = []
+        for src in sources:
+            taint_set = const_cte_cols.get(src, ())
+            known = (known_cols_map or {}).get(src)
+            if known is not None and _UNALIASED_SENTINEL not in taint_set and col not in known:
+                continue
+            candidates.append(src)
+        if not candidates:
+            candidates = list(sources)
+        return any(not _src_col_is_tainted(src, col, const_cte_cols, known_cols_map) for src in candidates)
+
+    if etype == "OPERATOR_CAST" or eclass == "CAST":
+        if expr.get("try_cast"):
+            return False
+        cast_type = expr.get("cast_type")
+        type_id = str(cast_type.get("id") or "").strip().upper() if isinstance(cast_type, dict) else ""
+        if type_id in ("BOOLEAN", "BOOL"):
+            return False
+        return _expr_has_real_column(expr.get("child"), alias_map, const_cte_cols, known_cols_map)
+
+    if etype == "OPERATOR_COALESCE":
+        for child in expr.get("children") or []:
+            if _is_literal_null(child):
+                continue
+            return _expr_has_real_column(child, alias_map, const_cte_cols, known_cols_map)
+        return False
+
+    if etype == "FUNCTION" and eclass == "FUNCTION":
+        fn = str(expr.get("function_name") or "").strip().lower()
+        children = expr.get("children") or []
+        if fn in ("coalesce", "ifnull"):
+            for child in children:
+                if _is_literal_null(child):
+                    continue
+                return _expr_has_real_column(child, alias_map, const_cte_cols, known_cols_map)
+            return False
+        if fn in _INJECTIVE_JOIN_KEY_FUNCS and len(children) == 1:
+            return _expr_has_real_column(children[0], alias_map, const_cte_cols, known_cols_map)
+        return False
+
+    if etype == "WINDOW_ROW_NUMBER":
+        return not (expr.get("partitions") or [])
+
     return False
 
 
 def _extract_const_number(expr):
     if not isinstance(expr, dict):
         return None
-    if expr.get("type") == "VALUE_CONSTANT":
+    etype = expr.get("type")
+    if etype == "VALUE_CONSTANT":
         val = expr.get("value")
         if isinstance(val, dict) and not val.get("is_null"):
             inner = val.get("value")
             if isinstance(inner, (int, float)) and not isinstance(inner, bool):
                 return inner
+        return None
+    if etype == "OPERATOR_CAST":
+        inner_num = _extract_const_number(expr.get("child"))
+        if inner_num is not None:
+            return inner_num
+        cast_type = expr.get("cast_type")
+        type_id = str(cast_type.get("id") or "").strip().upper() if isinstance(cast_type, dict) else ""
+        if type_id in _NUMERIC_CAST_TYPES:
+            inner_str = _extract_const_string(expr.get("child"))
+            if inner_str is not None:
+                try:
+                    parsed = float(inner_str.strip())
+                    if math.isfinite(parsed):
+                        return int(parsed) if parsed.is_integer() else parsed
+                except ValueError:
+                    return None
+        return None
+    if etype == "FUNCTION" and expr.get("class") == "FUNCTION":
+        fn = str(expr.get("function_name") or "").strip().lower()
+        children = expr.get("children") or []
+        if fn == "-" and len(children) == 1:
+            inner_num = _extract_const_number(children[0])
+            return -inner_num if inner_num is not None else None
+        if fn == "+" and len(children) == 1:
+            return _extract_const_number(children[0])
     return None
 
 
@@ -1058,89 +1205,189 @@ def _expr_uses_string_amp(expr):
     return any(_expr_uses_string_amp(v) for k, v in expr.items() if k != "cte_map")
 
 
-def _analyze_query_projections(query_node, explicit_aliases, const_cte_cols, amp_cte_cols):
+def _analyze_query_projections(
+    query_node,
+    explicit_aliases,
+    const_cte_cols,
+    amp_cte_cols,
+    known_cols_map=None,
+    known_clean_cols=None,
+):
     """Identify constant-projected columns (which can forge N*N equi-joins),
     string-amplified columns (which can be chained across CTEs/derived tables),
-    and the known projected column set (or None if STAR expands unknown cols)."""
+    the complete projected column set (or None if STAR/unaliased expands unknown cols),
+    and the explicitly named column set (for unaliased sentinel taint checks)."""
     const_cols = set()
     amp_cols = set()
     known_cols = set()
+    named_cols = set()
     has_unknown_star = False
+    known_cols_map = known_cols_map or {}
+    if known_clean_cols is None:
+        known_clean_cols = {k: v for k, v in known_cols_map.items() if v is not None}
     explicit_aliases = [str(a).strip().lower() for a in (explicit_aliases or []) if str(a).strip()]
 
-    def _inspect_select(sel_node):
+    def _inspect_select(sel_node, pos_aliases, force_positional=False):
         nonlocal has_unknown_star
         if not isinstance(sel_node, dict):
-            return
+            return [], False
         stype = sel_node.get("type")
         if stype == "SET_OPERATION_NODE":
-            _inspect_select(sel_node.get("left"))
-            _inspect_select(sel_node.get("right"))
-            return
+            setop_type = str(sel_node.get("setop_type") or "").strip().upper()
+            left_names, left_had_star = _inspect_select(sel_node.get("left"), pos_aliases, force_positional)
+            if setop_type == "UNION_BY_NAME":
+                _inspect_select(sel_node.get("right"), (), False)
+            elif left_had_star:
+                before_const = set(const_cols)
+                before_amp = set(amp_cols)
+                _inspect_select(sel_node.get("right"), (), False)
+                if const_cols - before_const:
+                    const_cols.update(known_cols)
+                    const_cols.update(named_cols)
+                    const_cols.add(_UNALIASED_SENTINEL)
+                if amp_cols - before_amp:
+                    amp_cols.update(known_cols)
+                    amp_cols.update(named_cols)
+                    amp_cols.add(_UNALIASED_SENTINEL)
+            else:
+                right_aliases = [
+                    pos_aliases[i] if i < len(pos_aliases) and pos_aliases[i] else n
+                    for i, n in enumerate(left_names)
+                ]
+                before_const = set(const_cols)
+                before_amp = set(amp_cols)
+                _, right_had_star = _inspect_select(sel_node.get("right"), right_aliases, True)
+                if right_had_star:
+                    if const_cols - before_const:
+                        const_cols.update(n for n in left_names if n)
+                        const_cols.add(_UNALIASED_SENTINEL)
+                    if amp_cols - before_amp:
+                        amp_cols.update(n for n in left_names if n)
+                        amp_cols.add(_UNALIASED_SENTINEL)
+            return left_names, left_had_star
         if stype != "SELECT_NODE":
-            return
+            return [], False
         alias_map = {}
         _collect_table_aliases(sel_node.get("from_table"), alias_map)
         select_list = sel_node.get("select_list") or []
         saw_star = False
+        positional_names = []
         for idx, item in enumerate(select_list):
             if not isinstance(item, dict):
                 continue
             if item.get("type") == "STAR":
+                if item.get("columns") or item.get("expr") is not None or item.get("rename_list"):
+                    raise RequestError(400, "dynamic COLUMNS() or RENAME star expressions are not allowed")
                 saw_star = True
-                has_unknown_star = True
+                exclude_list = {
+                    str(e).strip().lower() for e in (item.get("exclude_list") or []) if str(e).strip()
+                }
                 rel = str(item.get("relation_name") or "").strip().lower()
                 if rel:
                     sources = [alias_map.get(rel, rel)]
                 else:
                     sources = list(set(alias_map.values()))
+                if sources and all(known_cols_map.get(src) is not None for src in sources):
+                    for src in sources:
+                        expanded = set(known_cols_map[src]) - exclude_list
+                        known_cols.update(expanded)
+                        named_cols.update(expanded)
+                else:
+                    has_unknown_star = True
+                    for src in sources:
+                        clean_src = known_clean_cols.get(src)
+                        if clean_src:
+                            named_cols.update(set(clean_src) - exclude_list)
                 for src in sources:
-                    const_cols.update(const_cte_cols.get(src, ()))
-                    amp_cols.update(amp_cte_cols.get(src, ()))
+                    const_cols.update(c for c in const_cte_cols.get(src, ()) if c not in exclude_list)
+                    amp_cols.update(c for c in amp_cte_cols.get(src, ()) if c not in exclude_list)
+                for rep in item.get("replace_list") or []:
+                    if not isinstance(rep, dict):
+                        continue
+                    rcol = str(rep.get("key") or "").strip().lower()
+                    rexpr = rep.get("value")
+                    if not rcol:
+                        continue
+                    if not _expr_has_real_column(rexpr, alias_map, const_cte_cols, known_clean_cols):
+                        const_cols.add(rcol)
+                    if _expr_uses_string_amp(rexpr) or _expr_references_col_set(
+                        rexpr, alias_map, amp_cte_cols, known_clean_cols
+                    ):
+                        amp_cols.add(rcol)
                 continue
-            col_name = str(item.get("alias") or "").strip().lower()
-            if not col_name and not saw_star and idx < len(explicit_aliases):
-                col_name = explicit_aliases[idx]
-            if not col_name and item.get("type") == "COLUMN_REF":
-                names = item.get("column_names") or []
-                if names:
-                    col_name = str(names[-1]).strip().lower()
+            col_name = ""
+            if not saw_star and idx < len(pos_aliases) and pos_aliases[idx]:
+                col_name = pos_aliases[idx]
+            elif not force_positional:
+                col_name = str(item.get("alias") or "").strip().lower()
+                if not col_name and item.get("type") == "COLUMN_REF":
+                    names = item.get("column_names") or []
+                    if names:
+                        col_name = str(names[-1]).strip().lower()
+            positional_names.append(col_name)
+            is_const = not _expr_has_real_column(item, alias_map, const_cte_cols, known_clean_cols)
+            is_amp = _expr_uses_string_amp(item) or _expr_references_col_set(
+                item, alias_map, amp_cte_cols, known_clean_cols
+            )
             if not col_name:
+                has_unknown_star = True
+                if is_const:
+                    const_cols.add(_UNALIASED_SENTINEL)
+                if is_amp:
+                    amp_cols.add(_UNALIASED_SENTINEL)
                 continue
             known_cols.add(col_name)
-            if not _expr_has_real_column(item, alias_map, const_cte_cols):
+            named_cols.add(col_name)
+            if is_const:
                 const_cols.add(col_name)
-            if _expr_uses_string_amp(item) or _expr_references_col_set(item, alias_map, amp_cte_cols):
+            if is_amp:
                 amp_cols.add(col_name)
+        return positional_names, saw_star
 
-    _inspect_select(query_node)
-    return const_cols, amp_cols, (None if has_unknown_star else known_cols)
+    _inspect_select(query_node, explicit_aliases, False)
+    return const_cols, amp_cols, (None if has_unknown_star else known_cols), named_cols
 
 
-def _analyze_cte_projections(cte_value, const_cte_cols, amp_cte_cols):
+def _analyze_cte_projections(cte_value, const_cte_cols, amp_cte_cols, known_cols_map=None, known_clean_cols=None):
     if not isinstance(cte_value, dict):
-        return set(), set(), None
+        return set(), set(), None, set()
     query_node = (cte_value.get("query") or {}).get("node")
-    return _analyze_query_projections(query_node, cte_value.get("aliases"), const_cte_cols, amp_cte_cols)
+    return _analyze_query_projections(
+        query_node,
+        cte_value.get("aliases"),
+        const_cte_cols,
+        amp_cte_cols,
+        known_cols_map=known_cols_map,
+        known_clean_cols=known_clean_cols,
+    )
 
 
-def _col_is_const_projected(col_tuple, join_alias_map, const_cte_cols):
+def _col_is_const_projected(col_tuple, join_alias_map, const_cte_cols, known_clean_cols=None):
     if not col_tuple or not const_cte_cols:
         return False
     if len(col_tuple) >= 2:
         src = join_alias_map.get(col_tuple[0], col_tuple[0])
-        return col_tuple[-1] in const_cte_cols.get(src, ())
+        return _src_col_is_tainted(src, col_tuple[-1], const_cte_cols, known_clean_cols)
     col = col_tuple[0]
-    return any(col in const_cte_cols.get(src, ()) for src in set(join_alias_map.values()))
+    return any(_src_col_is_tainted(src, col, const_cte_cols, known_clean_cols) for src in set(join_alias_map.values()))
 
 
-def _validate_join_predicate(condition, join_alias_map=None, const_cte_cols=None):
-    """Enforce strict conjunctive column-equality join predicates to block
-    tautological/cartesian joins (ON 1=1, ON TRUE, ON a.x=a.x, OR 1=1,
-    or constant-key CTE/derived-table joins)."""
+def _validate_join_predicate(
+    condition,
+    left_aliases=None,
+    right_aliases=None,
+    const_cte_cols=None,
+    known_clean_cols=None,
+):
+    """Enforce strict conjunctive cross-side table-qualified column-equality join
+    predicates to block tautological/cartesian joins (ON 1=1, ON TRUE, ON a.x=a.x,
+    same-side multi-join predicates, unqualified joins, OR 1=1, or constant-key
+    CTE/derived-table joins)."""
     if not isinstance(condition, dict):
         raise RequestError(400, "JOIN requires an explicit column-equality ON condition")
-    join_alias_map = join_alias_map or {}
+    left_aliases = left_aliases or {}
+    right_aliases = right_aliases or {}
+    join_alias_map = {**left_aliases, **right_aliases}
     const_cte_cols = const_cte_cols or {}
 
     branches = []
@@ -1166,7 +1413,9 @@ def _validate_join_predicate(condition, join_alias_map=None, const_cte_cols=None
         if _is_constant_expr(branch):
             raise RequestError(400, "tautological JOIN condition is not allowed")
         btype = branch.get("type")
-        if btype in ("COMPARE_EQUAL", "COMPARE_NOT_DISTINCT_FROM"):
+        if btype == "COMPARE_NOT_DISTINCT_FROM":
+            raise RequestError(400, "IS NOT DISTINCT FROM is not allowed in JOIN ON conditions")
+        if btype == "COMPARE_EQUAL":
             left = branch.get("left")
             right = branch.get("right")
             if _is_constant_expr(left) and _is_constant_expr(right):
@@ -1176,11 +1425,19 @@ def _validate_join_predicate(condition, join_alias_map=None, const_cte_cols=None
             if left_col is not None and right_col is not None:
                 if left_col == right_col:
                     raise RequestError(400, "self-equal JOIN condition is not allowed")
-                if len(left_col) >= 2 and len(right_col) >= 2 and left_col[0] == right_col[0]:
+                if len(left_col) < 2 or len(right_col) < 2:
+                    raise RequestError(400, "JOIN condition must use table-qualified columns from both sides")
+                lhs_alias, rhs_alias = left_col[0], right_col[0]
+                if lhs_alias == rhs_alias:
                     raise RequestError(400, "JOIN condition must equate columns from both sides")
-                if _col_is_const_projected(left_col, join_alias_map, const_cte_cols) or _col_is_const_projected(
-                    right_col, join_alias_map, const_cte_cols
-                ):
+                cross_side = (lhs_alias in left_aliases and rhs_alias in right_aliases) or (
+                    lhs_alias in right_aliases and rhs_alias in left_aliases
+                )
+                if not cross_side:
+                    raise RequestError(400, "JOIN condition must equate columns from both sides")
+                if _col_is_const_projected(
+                    left_col, join_alias_map, const_cte_cols, known_clean_cols
+                ) or _col_is_const_projected(right_col, join_alias_map, const_cte_cols, known_clean_cols):
                     raise RequestError(400, "JOIN on constant-projected CTE column is not allowed")
                 has_equi_join = True
     if not has_equi_join:
@@ -1217,31 +1474,62 @@ def _expr_fingerprint(expr):
     return json.dumps(_strip_ast_locations(expr), sort_keys=True, separators=(",", ":"))
 
 
-def _validate_string_amp_function(fn_name, node, children, scope_alias_map, state, amp_depth, amp_cte_cols):
+def _validate_string_amp_function(
+    fn_name, node, children, scope_alias_map, state, amp_depth, amp_cte_cols, known_clean_cols=None
+):
     state["str_amp_ops"] += 1
     if state["str_amp_ops"] > SQL_MAX_STRING_AMP_OPS:
         raise RequestError(400, f"at most {SQL_MAX_STRING_AMP_OPS} string composition/replacement calls are allowed")
-    if amp_depth > 2:
+    max_depth = 2 if fn_name == "regexp_replace" else 1
+    if amp_depth > max_depth:
         raise RequestError(400, "nested string amplification is too deep")
     for child in children:
-        if _expr_references_col_set(child, scope_alias_map, amp_cte_cols):
+        if _expr_references_col_set(child, scope_alias_map, amp_cte_cols, known_clean_cols):
             raise RequestError(400, "chained string amplification across CTEs is not allowed")
     if fn_name in ("concat", "concat_ws", "||"):
         args = _flatten_pipe_concat(node) if fn_name == "||" else children
-        if len(args) > SQL_MAX_CONCAT_ARGS:
+        if fn_name == "concat_ws":
+            if not args:
+                raise RequestError(400, "concat_ws requires a separator argument")
+            sep = args[0]
+            arg_list = args[1:]
+            sep_str = _extract_const_string(sep)
+            if sep_str is not None:
+                if len(sep_str) > SQL_MAX_REPLACE_REPLACEMENT_LEN:
+                    raise RequestError(
+                        400,
+                        f"concat_ws separator exceeds {SQL_MAX_REPLACE_REPLACEMENT_LEN} characters",
+                    )
+            else:
+                if (
+                    _expr_uses_string_amp(sep)
+                    or _expr_references_col_set(sep, scope_alias_map, amp_cte_cols, known_clean_cols)
+                    or len(arg_list) > SQL_MAX_CONCAT_REPEATS + 1
+                ):
+                    raise RequestError(400, "amplified non-constant concat_ws separator is not allowed")
+        else:
+            arg_list = args
+        if len(arg_list) > SQL_MAX_CONCAT_ARGS:
             raise RequestError(400, f"at most {SQL_MAX_CONCAT_ARGS} arguments are allowed in {fn_name}")
         # Allow legitimate wide concat_ws(' ', c1, c2, ..., cN) over distinct
         # columns (Go TableQA keyword search) while blocking exponential
-        # self-concatenation bombs like concat(x, x, x, x, x, x).
-        arg_list = args[1:] if fn_name == "concat_ws" else args
+        # self-concatenation bombs like concat(x, x, x, x) or wrapper bypasses
+        # like concat(x, lower(x), upper(x), trim(x)).
         seen_counts = {}
+        col_counts = {}
         for arg in arg_list:
             fp = _expr_fingerprint(arg)
-            if fp is None:
-                continue
-            seen_counts[fp] = seen_counts.get(fp, 0) + 1
-            if seen_counts[fp] > SQL_MAX_CONCAT_REPEATS:
-                raise RequestError(400, f"repeated arguments in {fn_name} are not allowed")
+            if fp is not None:
+                seen_counts[fp] = seen_counts.get(fp, 0) + 1
+                if seen_counts[fp] > SQL_MAX_CONCAT_REPEATS:
+                    raise RequestError(400, f"repeated arguments in {fn_name} are not allowed")
+            arg_refs = []
+            _collect_column_refs(arg, arg_refs)
+            for ref in arg_refs:
+                col_key = ref[-1]
+                col_counts[col_key] = col_counts.get(col_key, 0) + 1
+                if col_counts[col_key] > SQL_MAX_CONCAT_REPEATS:
+                    raise RequestError(400, f"repeated column references in {fn_name} are not allowed")
     elif fn_name in ("replace", "regexp_replace"):
         if len(children) < 3:
             raise RequestError(400, f"{fn_name} requires pattern and replacement literals")
@@ -1257,43 +1545,123 @@ def _validate_string_amp_function(fn_name, node, children, scope_alias_map, stat
             raise RequestError(400, f"expanding {fn_name}() with empty pattern is not allowed")
         if len(replacement) > max(len(pattern), 1):
             raise RequestError(400, f"expanding {fn_name}() is not allowed")
-        if fn_name == "regexp_replace" and len(_BACKREF_RE.findall(replacement)) > 1:
-            raise RequestError(400, "amplifying regexp_replace backreferences are not allowed")
+        if fn_name == "regexp_replace":
+            if len(children) > 4:
+                raise RequestError(400, "regexp_replace accepts at most 4 arguments")
+            flags = None
+            if len(children) >= 4:
+                flags = _extract_const_string(children[3])
+                if flags is None:
+                    raise RequestError(400, "regexp_replace flags must be a constant string")
+            if r"\g<" in replacement:
+                raise RequestError(400, "amplifying regexp_replace backreferences are not allowed")
+            backref_count = len(_BACKREF_RE.findall(replacement))
+            if backref_count > 1:
+                raise RequestError(400, "amplifying regexp_replace backreferences are not allowed")
+            is_global = bool(flags and "g" in flags)
+            if is_global and replacement != "":
+                if backref_count > 0:
+                    raise RequestError(400, "global regexp_replace with backreferences is not allowed")
+                if _has_zero_width_assertion(pattern):
+                    raise RequestError(400, "global regexp_replace with zero-width assertion is not allowed")
+                try:
+                    compiled = re.compile(pattern)
+                except re.error as err:
+                    raise RequestError(400, f"invalid regexp_replace pattern: {str(err)[:120]}") from err
+                if compiled.search("") is not None:
+                    raise RequestError(400, "global regexp_replace with zero-width pattern is not allowed")
+                has_meta = any(ch in _REGEX_META_CHARS for ch in pattern)
+                min_match_len = 1 if has_meta else len(pattern)
+                if len(replacement) > min_match_len:
+                    raise RequestError(400, "expanding global regexp_replace() is not allowed")
 
 
 def _validate_subquery_correlation(sub_node, outer_scope_aliases, known_cols_map):
     """Reject correlated subqueries (O(N^2) nested-loop DoS) per SELECT branch
-    so uncorrelated UNION subqueries pass while aliased-shadowing and
-    unqualified outer CTE references are blocked."""
+    and recursively inside any nested CTEs or derived tables, failing closed on
+    unqualified column refs when subquery source schemas are incomplete."""
     if not isinstance(sub_node, dict):
         return
+    local_known = dict(known_cols_map)
+    cte_map = sub_node.get("cte_map")
+    if isinstance(cte_map, dict) and isinstance(cte_map.get("map"), list):
+        for entry in cte_map["map"]:
+            if not isinstance(entry, dict):
+                continue
+            cte_val = entry.get("value")
+            cte_qnode = (cte_val.get("query") or {}).get("node") if isinstance(cte_val, dict) else None
+            _validate_subquery_correlation(cte_qnode, outer_scope_aliases, local_known)
+            cname = str(entry.get("key") or "").strip().lower()
+            if cname:
+                _, _, k_cols, _ = _analyze_cte_projections(cte_val, {}, {}, known_cols_map=local_known)
+                local_known[cname] = k_cols
     stype = sub_node.get("type")
     if stype == "SET_OPERATION_NODE":
-        _validate_subquery_correlation(sub_node.get("left"), outer_scope_aliases, known_cols_map)
-        _validate_subquery_correlation(sub_node.get("right"), outer_scope_aliases, known_cols_map)
+        _validate_subquery_correlation(sub_node.get("left"), outer_scope_aliases, local_known)
+        _validate_subquery_correlation(sub_node.get("right"), outer_scope_aliases, local_known)
         return
     if stype != "SELECT_NODE":
         return
+
+    def _populate_derived_known(ref):
+        if isinstance(ref, list):
+            for it in ref:
+                _populate_derived_known(it)
+            return
+        if not isinstance(ref, dict):
+            return
+        rtype = ref.get("type")
+        if rtype == "JOIN":
+            _populate_derived_known(ref.get("left"))
+            _populate_derived_known(ref.get("right"))
+            return
+        if rtype == "SUBQUERY" and ref.get("class") != "SUBQUERY":
+            inner_node = (ref.get("subquery") or {}).get("node") if isinstance(ref.get("subquery"), dict) else None
+            _validate_subquery_correlation(inner_node, outer_scope_aliases, local_known)
+            dkey = _derived_source_key(ref)
+            if dkey not in local_known:
+                if isinstance(inner_node, dict):
+                    _populate_derived_known(inner_node.get("from_table"))
+                _, _, k_cols, _ = _analyze_query_projections(
+                    inner_node, ref.get("column_name_alias"), {}, {}, known_cols_map=local_known
+                )
+                local_known[dkey] = k_cols
+
+    _populate_derived_known(sub_node.get("from_table"))
     sub_aliases = {}
     _collect_table_aliases(sub_node.get("from_table"), sub_aliases)
-    sub_refs = []
-    _collect_column_refs(sub_node, sub_refs)
     outer_only = set(outer_scope_aliases.keys()) - set(sub_aliases.keys())
     sources = list(set(sub_aliases.values()))
-    all_sources_have_known_schema = bool(sources) and all(known_cols_map.get(src) is not None for src in sources)
+    all_sources_have_known_schema = bool(sources) and all(local_known.get(src) is not None for src in sources)
     union_known_cols = set()
     if all_sources_have_known_schema:
         for src in sources:
-            union_known_cols.update(known_cols_map[src])
-    for parts in sub_refs:
-        if len(parts) >= 2:
-            if parts[0] in outer_only or not sub_aliases or parts[0] not in sub_aliases:
-                raise RequestError(400, "correlated subqueries are not allowed")
-        elif len(parts) == 1:
-            if outer_scope_aliases and not sub_aliases:
-                raise RequestError(400, "correlated subqueries are not allowed")
-            if outer_scope_aliases and all_sources_have_known_schema and parts[0] not in union_known_cols:
-                raise RequestError(400, "correlated subqueries are not allowed")
+            union_known_cols.update(local_known[src])
+    select_aliases = {
+        str(item.get("alias") or "").strip().lower()
+        for item in (sub_node.get("select_list") or [])
+        if isinstance(item, dict) and str(item.get("alias") or "").strip()
+    }
+    post_select_keys = {"group_expressions", "group_sets", "having", "qualify", "modifiers"}
+    for key, val in sub_node.items():
+        if key in ("cte_map", "subquery"):
+            continue
+        refs = []
+        _collect_column_refs(val, refs)
+        allowed_unqualified = (union_known_cols | select_aliases) if key in post_select_keys else union_known_cols
+        for parts in refs:
+            if len(parts) >= 2:
+                if parts[0] in outer_only or not sub_aliases or parts[0] not in sub_aliases:
+                    raise RequestError(400, "correlated subqueries are not allowed")
+            elif len(parts) == 1:
+                if outer_scope_aliases:
+                    if not sub_aliases:
+                        raise RequestError(400, "correlated subqueries are not allowed")
+                    if not all_sources_have_known_schema:
+                        if key not in post_select_keys or parts[0] not in select_aliases:
+                            raise RequestError(400, "correlated subqueries are not allowed")
+                    elif parts[0] not in allowed_unqualified:
+                        raise RequestError(400, "correlated subqueries are not allowed")
 
 
 def _collect_join_sources(node, out):
@@ -1331,6 +1699,8 @@ def _validate_ast_node(
     amp_cte_cols=None,
     known_cols_map=None,
     joined_ctes=None,
+    known_clean_cols=None,
+    allow_cte_map=True,
 ):
     if state is None:
         state = {
@@ -1352,6 +1722,8 @@ def _validate_ast_node(
         known_cols_map = {}
     if joined_ctes is None:
         joined_ctes = set()
+    if known_clean_cols is None:
+        known_clean_cols = {k: set(v) for k, v in known_cols_map.items() if v is not None}
     if depth > 128:
         raise RequestError(400, "sql nesting is too deep")
     if isinstance(node, list):
@@ -1369,6 +1741,8 @@ def _validate_ast_node(
                 amp_cte_cols,
                 known_cols_map,
                 joined_ctes,
+                known_clean_cols,
+                False,
             )
         return
     if not isinstance(node, dict):
@@ -1379,14 +1753,18 @@ def _validate_ast_node(
     next_amp_cols = amp_cte_cols
     next_known_cols = known_cols_map
     next_joined = joined_ctes
+    next_clean_cols = known_clean_cols
 
     cte_map = node.get("cte_map")
-    if isinstance(cte_map, dict) and isinstance(cte_map.get("map"), list):
+    if isinstance(cte_map, dict) and isinstance(cte_map.get("map"), list) and cte_map["map"]:
+        if not allow_cte_map:
+            raise RequestError(400, "nested WITH clauses are not allowed")
         local_ctes = set(active_ctes)
         next_const_cols = dict(const_cte_cols)
         next_amp_cols = dict(amp_cte_cols)
         next_known_cols = dict(known_cols_map)
         next_joined = set(joined_ctes)
+        next_clean_cols = dict(known_clean_cols)
         for entry in cte_map["map"]:
             if not isinstance(entry, dict):
                 continue
@@ -1411,18 +1789,27 @@ def _validate_ast_node(
                 next_amp_cols,
                 next_known_cols,
                 next_joined,
+                next_clean_cols,
+                False,
             )
             if cte_name:
                 referenced = set()
                 _collect_table_names(cte_value, referenced)
                 if state["joins"] > joins_before or (referenced & next_joined):
                     next_joined.add(cte_name)
-                c_cols, a_cols, k_cols = _analyze_cte_projections(cte_value, next_const_cols, next_amp_cols)
+                c_cols, a_cols, k_cols, n_cols = _analyze_cte_projections(
+                    cte_value,
+                    next_const_cols,
+                    next_amp_cols,
+                    known_cols_map=next_known_cols,
+                    known_clean_cols=next_clean_cols,
+                )
                 if c_cols:
                     next_const_cols[cte_name] = c_cols
                 if a_cols:
                     next_amp_cols[cte_name] = a_cols
                 next_known_cols[cte_name] = k_cols
+                next_clean_cols[cte_name] = n_cols
                 local_ctes.add(cte_name)
         next_ctes = frozenset(local_ctes)
 
@@ -1442,6 +1829,7 @@ def _validate_ast_node(
         next_amp_cols = dict(next_amp_cols)
         next_known_cols = dict(next_known_cols)
         next_joined = set(next_joined)
+        next_clean_cols = dict(next_clean_cols)
 
         def _register_derived_tables(ref):
             if isinstance(ref, list):
@@ -1476,6 +1864,8 @@ def _validate_ast_node(
                     next_amp_cols,
                     next_known_cols,
                     next_joined,
+                    next_clean_cols,
+                    False,
                 )
                 dkey = _derived_source_key(ref)
                 sub_node = (sub_query or {}).get("node") if isinstance(sub_query, dict) else None
@@ -1483,14 +1873,20 @@ def _validate_ast_node(
                 _collect_table_names(sub_query, referenced)
                 if state["joins"] > joins_before or (referenced & next_joined):
                     next_joined.add(dkey)
-                c_cols, a_cols, k_cols = _analyze_query_projections(
-                    sub_node, ref.get("column_name_alias"), next_const_cols, next_amp_cols
+                c_cols, a_cols, k_cols, n_cols = _analyze_query_projections(
+                    sub_node,
+                    ref.get("column_name_alias"),
+                    next_const_cols,
+                    next_amp_cols,
+                    known_cols_map=next_known_cols,
+                    known_clean_cols=next_clean_cols,
                 )
                 if c_cols:
                     next_const_cols[dkey] = c_cols
                 if a_cols:
                     next_amp_cols[dkey] = a_cols
                 next_known_cols[dkey] = k_cols
+                next_clean_cols[dkey] = n_cols
 
         _register_derived_tables(node.get("from_table"))
         local_aliases = {}
@@ -1512,6 +1908,13 @@ def _validate_ast_node(
         raise RequestError(400, "recursive CTEs are not allowed")
     elif node_type == "CROSS_PRODUCT":
         raise RequestError(400, "CROSS JOIN is not allowed")
+    elif node_type == "PIVOT":
+        raise RequestError(400, "PIVOT/UNPIVOT is not allowed")
+    elif node_type == "EXPRESSION_LIST":
+        raise RequestError(400, "VALUES table expressions are not allowed")
+    elif node_type == "STAR":
+        if node.get("columns") or node.get("expr") is not None or node.get("rename_list"):
+            raise RequestError(400, "dynamic COLUMNS() or RENAME star expressions are not allowed")
     elif node_type == "JOIN":
         ref_type = str(node.get("ref_type") or "").strip().upper()
         join_type = str(node.get("join_type") or "").strip().upper()
@@ -1527,24 +1930,37 @@ def _validate_ast_node(
         _collect_join_sources(node.get("right"), join_sources)
         if join_sources & next_joined:
             raise RequestError(400, "chained JOIN over a joined CTE is not allowed")
-        join_alias_map = {}
-        _collect_table_aliases(node.get("left"), join_alias_map)
-        _collect_table_aliases(node.get("right"), join_alias_map)
+        left_aliases = {}
+        right_aliases = {}
+        _collect_table_aliases(node.get("left"), left_aliases)
+        _collect_table_aliases(node.get("right"), right_aliases)
+        join_alias_map = {**left_aliases, **right_aliases}
         using_cols = node.get("using_columns")
         if isinstance(using_cols, list) and using_cols:
             if not all(isinstance(col, str) and col.strip() for col in using_cols):
                 raise RequestError(400, "invalid USING join columns")
             for col in using_cols:
                 cname = col.strip().lower()
-                if any(cname in next_const_cols.get(src, ()) for src in set(join_alias_map.values())):
+                if any(
+                    _src_col_is_tainted(src, cname, next_const_cols, next_clean_cols)
+                    for src in set(join_alias_map.values())
+                ):
                     raise RequestError(400, "JOIN USING constant-projected CTE column is not allowed")
         else:
-            _validate_join_predicate(node.get("condition"), join_alias_map, next_const_cols)
+            _validate_join_predicate(
+                node.get("condition"),
+                left_aliases,
+                right_aliases,
+                next_const_cols,
+                next_clean_cols,
+            )
     elif node_type == "SET_OPERATION_NODE":
         state["set_ops"] += 1
         if state["set_ops"] > SQL_MAX_SET_OPS:
             raise RequestError(400, f"at most {SQL_MAX_SET_OPS} set operations are allowed")
     elif node_type == "BASE_TABLE":
+        if node.get("column_name_alias"):
+            raise RequestError(400, "table column alias lists are not allowed")
         catalog = str(node.get("catalog_name") or "").strip().lower()
         schema = str(node.get("schema_name") or "").strip().lower()
         table = str(node.get("table_name") or "").strip().lower()
@@ -1585,6 +2001,7 @@ def _validate_ast_node(
                     state,
                     next_amp_depth,
                     next_amp_cols,
+                    next_clean_cols,
                 )
             next_parent_fn = fn_name
 
@@ -1594,6 +2011,7 @@ def _validate_ast_node(
         child_in_select = (node_type == "SELECT_NODE" and key == "select_list") or (
             in_select_list and node_type != "SELECT_NODE"
         )
+        child_allow_cte = allow_cte_map and node_type is None and key == "node"
         _validate_ast_node(
             value,
             next_ctes,
@@ -1607,10 +2025,12 @@ def _validate_ast_node(
             next_amp_cols,
             next_known_cols,
             next_joined,
+            next_clean_cols,
+            child_allow_cte,
         )
 
 
-def _validate_sql(raw):
+def _validate_sql(raw, base_columns=None):
     sql = (raw or "").strip()
     if not sql:
         raise RequestError(400, "sql is required")
@@ -1634,7 +2054,10 @@ def _validate_sql(raw):
     ast_statements = ast.get("statements") or []
     if len(ast_statements) != 1:
         raise RequestError(400, "exactly one statement is allowed")
-    _validate_ast_node(ast_statements[0], frozenset())
+    initial_known_cols = None
+    if base_columns is not None:
+        initial_known_cols = {"t": {str(c).strip().lower() for c in base_columns if str(c).strip()}}
+    _validate_ast_node(ast_statements[0], frozenset(), known_cols_map=initial_known_cols)
     return cleaned
 
 
@@ -1666,6 +2089,7 @@ def _sql_connection(manifest, dataset):
         connection.execute("SET autoload_known_extensions=false")
         connection.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
         connection.execute("SET enable_external_access=false")
+        connection.execute("SET lock_configuration=true")
     except Exception:
         connection.close()
         raise
@@ -1678,7 +2102,8 @@ def _run_sql(body):
     manifest = _read_manifest(prefix, sheet)
     if manifest is None or ("parts" in manifest and not manifest["parts"]):
         raise RequestError(404, "table parquet not materialized")
-    sql = _validate_sql(body.get("sql"))
+    base_cols = frozenset(n.lower() for n in _sql_columns(manifest.get("header") or [])) | {ROW_NUMBER_FIELD.lower()}
+    sql = _validate_sql(body.get("sql"), base_columns=base_cols)
     params = _sql_params(body)
     preview = bool(body.get("preview"))
     try:

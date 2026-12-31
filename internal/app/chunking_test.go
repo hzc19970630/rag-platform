@@ -54,19 +54,30 @@ func TestTenantChunkingResolverSelectsStrategy(t *testing.T) {
 	resolver := TenantChunkingResolver(svc)
 	ctx := context.Background()
 
-	// Default and explicit marker_aware_window stay on RuneChunker.
-	for _, kbID := range []string{"kb-default", "kb-marker"} {
-		chunker, err := resolver.ChunkerFor(ctx, "tenant-1", kbID)
-		if err != nil {
-			t.Fatalf("ChunkerFor(%s): %v", kbID, err)
-		}
-		runeChunker, ok := chunker.(ingestion.RuneChunker)
-		if !ok {
-			t.Fatalf("ChunkerFor(%s) type = %T, want ingestion.RuneChunker", kbID, chunker)
-		}
-		if runeChunker.Strategy() != ingestion.StrategyMarkerAwareWindow {
-			t.Fatalf("ChunkerFor(%s) strategy = %q, want %q", kbID, runeChunker.Strategy(), ingestion.StrategyMarkerAwareWindow)
-		}
+	// Default KB (no explicit strategy) resolves to TokenAwareChunker (token_aware).
+	defaultChunker, err := resolver.ChunkerFor(ctx, "tenant-1", "kb-default")
+	if err != nil {
+		t.Fatalf("ChunkerFor(kb-default): %v", err)
+	}
+	typedDefault, ok := defaultChunker.(ingestion.TokenAwareChunker)
+	if !ok {
+		t.Fatalf("ChunkerFor(kb-default) type = %T, want ingestion.TokenAwareChunker", defaultChunker)
+	}
+	if typedDefault.Strategy() != ingestion.StrategyTokenAware {
+		t.Fatalf("ChunkerFor(kb-default) strategy = %q, want %q", typedDefault.Strategy(), ingestion.StrategyTokenAware)
+	}
+
+	// Explicit marker_aware_window selects RuneChunker.
+	markerChunker, err := resolver.ChunkerFor(ctx, "tenant-1", "kb-marker")
+	if err != nil {
+		t.Fatalf("ChunkerFor(kb-marker): %v", err)
+	}
+	runeChunker, ok := markerChunker.(ingestion.RuneChunker)
+	if !ok {
+		t.Fatalf("ChunkerFor(kb-marker) type = %T, want ingestion.RuneChunker", markerChunker)
+	}
+	if runeChunker.Strategy() != ingestion.StrategyMarkerAwareWindow {
+		t.Fatalf("ChunkerFor(kb-marker) strategy = %q, want %q", runeChunker.Strategy(), ingestion.StrategyMarkerAwareWindow)
 	}
 
 	// token_aware selects TokenAwareChunker with strategy=token_aware.
@@ -98,5 +109,37 @@ func TestTenantChunkingResolverSelectsStrategy(t *testing.T) {
 	// Invalid strategy propagates validation error.
 	if _, err := resolver.ChunkerFor(ctx, "tenant-1", "kb-invalid"); err == nil {
 		t.Fatal("expected error for invalid strategy")
+	}
+}
+
+func TestChunkerForPolicyMapping(t *testing.T) {
+	base := tenantconfig.ChunkPolicy{Size: 900, Overlap: 120, MinSize: 50, Markers: []string{"\n\n", "\n"}}
+	cases := []struct {
+		strategy     string
+		wantRune     bool
+		wantStrategy string
+	}{
+		{strategy: "", wantRune: false, wantStrategy: ingestion.StrategyTokenAware},
+		{strategy: ingestion.StrategyTokenAware, wantRune: false, wantStrategy: ingestion.StrategyTokenAware},
+		{strategy: ingestion.StrategyHierarchical, wantRune: false, wantStrategy: ingestion.StrategyHierarchical},
+		{strategy: ingestion.StrategyMarkerAwareWindow, wantRune: true, wantStrategy: ingestion.StrategyMarkerAwareWindow},
+		{strategy: "rune", wantRune: true, wantStrategy: ingestion.StrategyMarkerAwareWindow},
+	}
+	for _, tc := range cases {
+		policy := base
+		policy.Strategy = tc.strategy
+		ch, strat := ChunkerForPolicy(policy)
+		if strat != tc.wantStrategy {
+			t.Fatalf("ChunkerForPolicy(%q) strategy = %q, want %q", tc.strategy, strat, tc.wantStrategy)
+		}
+		if tc.wantRune {
+			if _, ok := ch.(ingestion.RuneChunker); !ok {
+				t.Fatalf("ChunkerForPolicy(%q) type = %T, want RuneChunker", tc.strategy, ch)
+			}
+		} else {
+			if _, ok := ch.(ingestion.TokenAwareChunker); !ok {
+				t.Fatalf("ChunkerForPolicy(%q) type = %T, want TokenAwareChunker", tc.strategy, ch)
+			}
+		}
 	}
 }

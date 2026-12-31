@@ -356,11 +356,16 @@ func (s *Service) UpdateDepartment(ctx context.Context, principal authz.Principa
 			}
 		}
 		if extKeyChanged {
-			// Clear stale SCIM-synced rows bound to the old key (manual members preserved).
+			// Clear stale external-synced rows (SCIM/OIDC/LDAP) bound to the old key
+			// while preserving manually assigned members.
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("department_id = ? AND source = ?", current.ID, models.DepartmentSourceSCIM).
+				Where("department_id = ? AND source IN ?", current.ID, []string{
+					models.DepartmentSourceSCIM,
+					models.DepartmentSourceOIDC,
+					models.DepartmentSourceLDAP,
+				}).
 				Delete(&models.DepartmentMember{}).Error; err != nil {
-				return fmt.Errorf("clear stale scim department members: %w", err)
+				return fmt.Errorf("clear stale external department members: %w", err)
 			}
 			if nextExtKey != "" {
 				if _, err := backfillDepartmentFromSCIMTx(tx, principal.TenantID, current, now); err != nil {

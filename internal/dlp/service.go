@@ -205,22 +205,25 @@ func (s *Service) UpsertPolicy(ctx context.Context, principal authz.Principal, i
 			existing.ApplyOnQuery = spec.ApplyOnQuery
 			existing.ApplyOnOutput = spec.ApplyOnOutput
 			existing.BuiltinRules = string(builtinsJSON)
-			existing.CustomRules = string(customsJSON)
 			existing.UpdatedBy = principal.SubjectID
 			existing.UpdatedAt = now
+			updates := map[string]any{
+				"enabled":         existing.Enabled,
+				"mode":            existing.Mode,
+				"apply_on_ingest": existing.ApplyOnIngest,
+				"apply_on_query":  existing.ApplyOnQuery,
+				"apply_on_output": existing.ApplyOnOutput,
+				"builtin_rules":   existing.BuiltinRules,
+				"updated_by":      existing.UpdatedBy,
+				"updated_at":      existing.UpdatedAt,
+			}
+			if input.CustomRules != nil {
+				existing.CustomRules = string(customsJSON)
+				updates["custom_rules"] = existing.CustomRules
+			}
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
 				Model(&models.DLPPolicy{}).Where("id = ?", existing.ID).
-				Updates(map[string]any{
-					"enabled":         existing.Enabled,
-					"mode":            existing.Mode,
-					"apply_on_ingest": existing.ApplyOnIngest,
-					"apply_on_query":  existing.ApplyOnQuery,
-					"apply_on_output": existing.ApplyOnOutput,
-					"builtin_rules":   existing.BuiltinRules,
-					"custom_rules":    existing.CustomRules,
-					"updated_by":      existing.UpdatedBy,
-					"updated_at":      existing.UpdatedAt,
-				}).Error; err != nil {
+				Updates(updates).Error; err != nil {
 				return fmt.Errorf("update dlp policy: %w", err)
 			}
 			saved = existing

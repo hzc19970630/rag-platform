@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"gorm.io/gorm"
 )
 
 func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
@@ -199,6 +200,9 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		return fmt.Errorf("marshal normalized document: %w", err)
 	}
 	key := normalizedKeyFor(version)
+	if err := w.runtime().CheckLease(ctx, task.IdempotencyKey); err != nil {
+		return err
+	}
 	if err := w.objects.Put(ctx, key, data, "application/json"); err != nil {
 		return fmt.Errorf("store normalized document: %w", err)
 	}
@@ -210,16 +214,21 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		}
 		coverageJSON = string(encoded)
 	}
-	updated := w.db.WithContext(ctx).Model(&models.DocumentVersion{}).
-		Where("id = ? AND status <> ?", version.ID, StatusCancelled).
-		Updates(statusFields(StatusParsed, map[string]any{"normalized_key": key, "page_coverage": coverageJSON, "updated_at": time.Now()}))
-	if updated.Error != nil {
-		return updated.Error
-	}
-	if updated.RowsAffected == 0 {
-		return apperror.ErrVersionSuperseded
-	}
-	return nil
+	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := w.runtime().VerifyLeaseTx(tx, ctx, task.IdempotencyKey); err != nil {
+			return err
+		}
+		updated := tx.Model(&models.DocumentVersion{}).
+			Where("id = ? AND status <> ?", version.ID, StatusCancelled).
+			Updates(statusFields(StatusParsed, map[string]any{"normalized_key": key, "page_coverage": coverageJSON, "updated_at": time.Now()}))
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected == 0 {
+			return apperror.ErrVersionSuperseded
+		}
+		return nil
+	})
 }
 
 // rowForwarder sends parser row batches to the columnar store. A rejected
@@ -319,19 +328,27 @@ func (w *PipelineWorker) normalize(ctx context.Context, task Task) error {
 	if err != nil {
 		return fmt.Errorf("marshal cleaned document: %w", err)
 	}
+	if err := w.runtime().CheckLease(ctx, task.IdempotencyKey); err != nil {
+		return err
+	}
 	if err := w.objects.Put(ctx, version.NormalizedKey, data, "application/json"); err != nil {
 		return fmt.Errorf("store cleaned document: %w", err)
 	}
-	result := w.db.WithContext(ctx).Model(&models.DocumentVersion{}).
-		Where("id = ? AND status <> ?", version.ID, StatusCancelled).
-		Updates(statusFields(StatusNormalized, map[string]any{"updated_at": time.Now()}))
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return apperror.ErrVersionSuperseded
-	}
-	return nil
+	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := w.runtime().VerifyLeaseTx(tx, ctx, task.IdempotencyKey); err != nil {
+			return err
+		}
+		result := tx.Model(&models.DocumentVersion{}).
+			Where("id = ? AND status <> ?", version.ID, StatusCancelled).
+			Updates(statusFields(StatusNormalized, map[string]any{"updated_at": time.Now()}))
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return apperror.ErrVersionSuperseded
+		}
+		return nil
+	})
 }
 
 func normalizedKeyFor(version models.DocumentVersion) string {

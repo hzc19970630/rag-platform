@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -83,7 +84,7 @@ func (s *PostgresAnswerJobStore) CreateOrLoad(ctx context.Context, job models.An
 type fencedAnswerJobStore interface {
 	UpdateIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string, values map[string]any) (bool, error)
 	UpdateNonTerminal(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error)
-	RequeueIfFailed(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error)
+	RequeueIfFailed(ctx context.Context, jobID, tenantID string, values map[string]any) (int, bool, error)
 	NextSequenceIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string) (int, bool, error)
 	VerifyLease(ctx context.Context, jobID, tenantID, leaseOwner string) (bool, error)
 }
@@ -99,6 +100,23 @@ type leaseRenewingAnswerJobStore interface {
 // terminal message, citation, and event persistence cannot race a lease loss.
 type leaseFencedTxStore interface {
 	WithOwnedLeaseTx(ctx context.Context, jobID, tenantID, leaseOwner string, fn func(txCtx context.Context) error) (bool, error)
+}
+
+// atomicTerminalAnswerJobStore is an optional extension on AnswerJobStore that
+// marks jobs FAILED and appends both terminal stream_events (EventError +
+// EventComplete) inside a single database transaction so RequeueIfFailed can
+// never race between marking FAILED and writing terminal events.
+type atomicTerminalAnswerJobStore interface {
+	SweepStaleWithTerminalEvents(ctx context.Context, now time.Time, limit int, code, message string) ([]StaleJob, error)
+	FailIfOwnedWithTerminalEvents(ctx context.Context, jobID, tenantID, leaseOwner, code, message string, now time.Time) (bool, error)
+	FailNonTerminalWithTerminalEvents(ctx context.Context, jobID, tenantID, code, message string, now time.Time) (bool, error)
+}
+
+// failedSequenceAnswerJobStore is an optional fallback extension for stores
+// that allocate sequences for already-FAILED jobs when atomic terminal writes
+// are unavailable.
+type failedSequenceAnswerJobStore interface {
+	NextSequenceIfFailed(ctx context.Context, jobID, tenantID string) (int, bool, error)
 }
 
 // cancellableAnswerJobStore is an optional extension on AnswerJobStore that
@@ -257,14 +275,39 @@ func (s *PostgresAnswerJobStore) CancelNonTerminal(ctx context.Context, jobID, t
 	return res.RowsAffected > 0, nil
 }
 
-func (s *PostgresAnswerJobStore) RequeueIfFailed(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error) {
-	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
-		Where("id = ? AND status = ?", jobID, AnswerJobFailed).
-		Updates(values)
-	if res.Error != nil {
-		return false, fmt.Errorf("requeue failed answer job %s: %w", jobID, res.Error)
+func (s *PostgresAnswerJobStore) RequeueIfFailed(ctx context.Context, jobID, tenantID string, values map[string]any) (int, bool, error) {
+	var (
+		nextSeq int
+		updated bool
+	)
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		q := tenantdb.MustScoped(tx, tenantID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var current models.AnswerJob
+		if err := q.Where("id = ? AND status = ?", jobID, AnswerJobFailed).First(&current).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return fmt.Errorf("load failed answer job %s for requeue: %w", jobID, err)
+		}
+		res := tenantdb.MustScoped(tx, tenantID).Model(&models.AnswerJob{}).
+			Where("id = ? AND status = ?", jobID, AnswerJobFailed).
+			Updates(values)
+		if res.Error != nil {
+			return fmt.Errorf("requeue failed answer job %s: %w", jobID, res.Error)
+		}
+		if res.RowsAffected > 0 {
+			updated = true
+			nextSeq = current.NextSequence
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
 	}
-	return res.RowsAffected > 0, nil
+	return nextSeq, updated, nil
 }
 
 func (s *PostgresAnswerJobStore) NextSequenceIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string) (int, bool, error) {
@@ -381,6 +424,207 @@ func (s *PostgresAnswerJobStore) SweepStale(ctx context.Context, now time.Time, 
 		return nil, fmt.Errorf("sweep stale answer jobs: %w", err)
 	}
 	return rows, nil
+}
+
+type sweptTerminalRow struct {
+	ID           string
+	TenantID     string
+	UserID       string
+	RequestID    string
+	NextSequence int
+}
+
+func buildTerminalFailStreamEvents(row sweptTerminalRow, code, message string, now time.Time) ([]models.StreamEvent, error) {
+	errPayload, err := json.Marshal(map[string]any{"code": code, "message": message})
+	if err != nil {
+		return nil, fmt.Errorf("marshal terminal error event: %w", err)
+	}
+	completePayload, err := json.Marshal(map[string]any{"status": AnswerFailed, "code": code})
+	if err != nil {
+		return nil, fmt.Errorf("marshal terminal complete event: %w", err)
+	}
+	// next_sequence stores the last allocated 1-based sequence number.
+	// Adding 2 atomically reserves (next_sequence - 1) for EventError and
+	// next_sequence for EventComplete.
+	return []models.StreamEvent{
+		{
+			RequestID: row.RequestID,
+			TenantID:  row.TenantID,
+			UserID:    row.UserID,
+			Sequence:  row.NextSequence - 1,
+			EventType: EventError,
+			Payload:   string(errPayload),
+			CreatedAt: now,
+		},
+		{
+			RequestID: row.RequestID,
+			TenantID:  row.TenantID,
+			UserID:    row.UserID,
+			Sequence:  row.NextSequence,
+			EventType: EventComplete,
+			Payload:   string(completePayload),
+			CreatedAt: now,
+		},
+	}, nil
+}
+
+// SweepStaleWithTerminalEvents atomically locks expired RUNNING answer jobs,
+// marks them FAILED, reserves 2 sequence numbers, and inserts both terminal
+// stream_events (EventError + EventComplete) in ONE single transaction before
+// commit so RequeueIfFailed can never interleave.
+func (s *PostgresAnswerJobStore) SweepStaleWithTerminalEvents(ctx context.Context, now time.Time, limit int, code, message string) ([]StaleJob, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	db := s.maintDB()
+	var stale []StaleJob
+	err := tenantdb.Unscoped(db.WithContext(ctx), "maintenance: sweep stale answer jobs with terminal events across tenants").Transaction(func(tx *gorm.DB) error {
+		lockClause := ""
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			lockClause = "FOR UPDATE SKIP LOCKED"
+		}
+		var rows []sweptTerminalRow
+		if err := tenantdb.Unscoped(tx, "maintenance: fail expired answer jobs and reserve terminal sequences").Raw(`
+			UPDATE answer_jobs
+			SET status = ?, error_code = ?, lease_owner = '', lease_until = NULL,
+			    next_sequence = next_sequence + 2, updated_at = ?
+			WHERE status = ? AND lease_until IS NOT NULL AND lease_until < ?
+			  AND id IN (
+				SELECT id FROM answer_jobs
+				WHERE status = ? AND lease_until IS NOT NULL AND lease_until < ?
+				ORDER BY lease_until LIMIT ?
+				`+lockClause+`
+			)
+			RETURNING id, tenant_id, user_id, request_id, next_sequence`,
+			AnswerJobFailed, code, now,
+			AnswerJobRunning, now,
+			AnswerJobRunning, now, limit,
+		).Scan(&rows).Error; err != nil {
+			return fmt.Errorf("sweep stale answer jobs: %w", err)
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		stale = make([]StaleJob, 0, len(rows))
+		events := make([]models.StreamEvent, 0, len(rows)*2)
+		for _, row := range rows {
+			stale = append(stale, StaleJob{
+				ID:        row.ID,
+				TenantID:  row.TenantID,
+				UserID:    row.UserID,
+				RequestID: row.RequestID,
+			})
+			pair, err := buildTerminalFailStreamEvents(row, code, message, now)
+			if err != nil {
+				return err
+			}
+			events = append(events, pair...)
+		}
+		if err := tenantdb.Unscoped(tx, "maintenance: insert terminal stream events for swept answer jobs").Create(&events).Error; err != nil {
+			return fmt.Errorf("insert swept answer terminal events: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return stale, nil
+}
+
+// FailIfOwnedWithTerminalEvents atomically fails a claimed worker job fenced by
+// leaseOwner and inserts both terminal stream_events in one tenant transaction.
+func (s *PostgresAnswerJobStore) FailIfOwnedWithTerminalEvents(ctx context.Context, jobID, tenantID, leaseOwner, code, message string, now time.Time) (bool, error) {
+	if leaseOwner == "" {
+		return false, nil
+	}
+	updated := false
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var row sweptTerminalRow
+		if err := tx.Raw(`
+			UPDATE answer_jobs
+			SET status = ?, error_code = ?, lease_owner = '', lease_until = NULL,
+			    next_sequence = next_sequence + 2, updated_at = ?
+			WHERE id = ? AND tenant_id = ? AND status = ? AND lease_owner = ?
+			RETURNING id, tenant_id, user_id, request_id, next_sequence`,
+			AnswerJobFailed, code, now,
+			jobID, tenantID, AnswerJobRunning, leaseOwner,
+		).Scan(&row).Error; err != nil {
+			return fmt.Errorf("fail owned answer job %s: %w", jobID, err)
+		}
+		if row.ID == "" {
+			return nil
+		}
+		events, err := buildTerminalFailStreamEvents(row, code, message, now)
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(&events).Error; err != nil {
+			return fmt.Errorf("insert failed answer terminal events %s: %w", jobID, err)
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return updated, nil
+}
+
+// FailNonTerminalWithTerminalEvents atomically fails a non-terminal unclaimed
+// (or expired-lease) job and inserts both terminal stream_events in one tenant
+// transaction.
+func (s *PostgresAnswerJobStore) FailNonTerminalWithTerminalEvents(ctx context.Context, jobID, tenantID, code, message string, now time.Time) (bool, error) {
+	updated := false
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var row sweptTerminalRow
+		if err := tx.Raw(`
+			UPDATE answer_jobs
+			SET status = ?, error_code = ?, lease_owner = '', lease_until = NULL,
+			    next_sequence = next_sequence + 2, updated_at = ?
+			WHERE id = ? AND tenant_id = ?
+			  AND status NOT IN (?, ?, ?, ?)
+			  AND NOT (status = ? AND lease_owner <> '' AND lease_until IS NOT NULL AND lease_until > ?)
+			RETURNING id, tenant_id, user_id, request_id, next_sequence`,
+			AnswerJobFailed, code, now,
+			jobID, tenantID,
+			AnswerJobCompleted, AnswerJobFailed, AnswerJobCancelled, AnswerTimedOut,
+			AnswerJobRunning, now,
+		).Scan(&row).Error; err != nil {
+			return fmt.Errorf("fail non-terminal answer job %s: %w", jobID, err)
+		}
+		if row.ID == "" {
+			return nil
+		}
+		events, err := buildTerminalFailStreamEvents(row, code, message, now)
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(&events).Error; err != nil {
+			return fmt.Errorf("insert failed answer terminal events %s: %w", jobID, err)
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return updated, nil
+}
+
+func (s *PostgresAnswerJobStore) NextSequenceIfFailed(ctx context.Context, jobID, tenantID string) (int, bool, error) {
+	var sequence int
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(
+			`UPDATE answer_jobs SET next_sequence = next_sequence + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = ? RETURNING next_sequence`,
+			time.Now(), jobID, tenantID, AnswerJobFailed,
+		).Scan(&sequence).Error
+	}); err != nil {
+		return 0, false, fmt.Errorf("allocate failed answer event sequence: %w", err)
+	}
+	if sequence <= 0 {
+		return 0, false, nil
+	}
+	return sequence, true, nil
 }
 
 func (s *PostgresAnswerJobStore) NextSequence(ctx context.Context, jobID, tenantID string) (int, error) {

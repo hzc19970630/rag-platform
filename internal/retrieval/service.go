@@ -2,6 +2,8 @@ package retrieval
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/circuitbreaker"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -264,8 +267,27 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	}
 	retrievalQuery := query
 	if len(input.History) > 0 {
-		rewritten, err := s.rewriter.Rewrite(ctx, query, input.History)
+		var (
+			rewritten string
+			err       error
+		)
+		if scoped, ok := s.rewriter.(scopedRewriter); ok {
+			rewritten, err = scoped.RewriteScoped(ctx, scope.TenantID, singleKBID, input.RequestID, scope.SubjectID, query, input.History)
+		} else {
+			rewritten, err = s.rewriter.Rewrite(ctx, query, input.History)
+		}
 		switch {
+		case errors.Is(err, apperror.ErrQuotaExceeded):
+			slog.Warn("query_rewrite_degraded_budget_exceeded",
+				"tenant_id", scope.TenantID,
+				"knowledge_base_id", singleKBID,
+				"request_id", input.RequestID,
+				"error", err,
+			)
+			span.SetAttributes(
+				attribute.Bool("query.rewrite_budget_exceeded", true),
+				attribute.String("query.rewrite_error", err.Error()),
+			)
 		case err != nil:
 			span.SetAttributes(attribute.String("query.rewrite_error", err.Error()))
 		case strings.TrimSpace(rewritten) != "":
@@ -327,46 +349,98 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	deduped := dedupe(candidates)
 
 	rerankApplied := false
-	if plan.RerankEnabled && s.reranker != nil && s.reranker.Name() != "none" {
+	_, perRequestModel := s.reranker.(ModelReranker)
+	canResolveTenantRerank := perRequestModel && s.rerankModels != nil && singleKBID != ""
+	if plan.RerankEnabled && len(deduped) > 0 && s.reranker != nil && (s.reranker.Name() != "none" || canResolveTenantRerank) {
 		// The binding only applies to a single knowledge base; a cross-KB query
 		// has no one binding and keeps the adapter's configured model. Offline
-		// rerankers ignore the model, so resolving would spend the tenant model
-		// budget on a provider call that never happens.
-		_, perRequestModel := s.reranker.(ModelReranker)
+		// rerankers ignore the model unless wrapped in a routing reranker with
+		// a tenant KB binding.
 		rerankModel := ""
 		degradeReason := ""
-		if perRequestModel && s.rerankModels != nil && singleKBID != "" {
+		if canResolveTenantRerank {
 			resolved, err := s.rerankModels.RerankModel(ctx, scope.TenantID, singleKBID)
 			if err != nil {
 				degradeReason = "resolve"
 				s.metrics.Inc("model_errors_total", metrics.Labels("model", "rerank", "stage", "resolve"))
 				slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID, "error", err)
 			} else {
-				rerankModel = resolved
+				rerankModel = strings.TrimSpace(resolved)
 			}
 		}
-		// Rerank never fails the query: recall and fusion already produced a
-		// usable evidence set, so an outage only loses the reordering.
-		if degradeReason == "" && s.rerankBreaker != nil && !s.rerankBreaker.Allow() {
-			degradeReason = "breaker_open"
-			slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID)
+		effectiveModel := rerankModel
+		if effectiveModel == "" {
+			effectiveModel = strings.TrimSpace(s.reranker.Name())
 		}
-		if degradeReason == "" {
-			reranked, err := s.rerank(ctx, rerankModel, retrievalQuery, deduped)
+		skipRerank := degradeReason == "" && (effectiveModel == "" || effectiveModel == "none")
+
+		// Rerank never fails the query: recall and fusion already produced a
+		// usable evidence set, so an outage or budget cap only loses the reordering.
+		breakerAcquired := false
+		if !skipRerank && degradeReason == "" && s.rerankBreaker != nil {
+			if !s.rerankBreaker.Allow() {
+				degradeReason = "breaker_open"
+				slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID)
+			} else {
+				breakerAcquired = true
+			}
+		}
+		var (
+			rerankGov      rerankBudgetGovernance
+			rerankReqID    string
+			budgetReserved bool
+		)
+		if !skipRerank && degradeReason == "" && effectiveModel != "lexical-overlap" && s.rerankModels != nil {
+			if gov, ok := s.rerankModels.(rerankBudgetGovernance); ok {
+				rerankGov = gov
+				if base := strings.TrimSpace(input.RequestID); base != "" {
+					rerankReqID = base + ":rerank"
+				} else {
+					rerankReqID = newRerankBudgetRequestID()
+				}
+				checkRes, budgetErr := gov.CheckBudget(ctx, scope.TenantID, singleKBID, "rerank", rerankReqID, scope.SubjectID)
+				if budgetErr != nil {
+					if breakerAcquired {
+						s.rerankBreaker.Release()
+						breakerAcquired = false
+					}
+					if errors.Is(budgetErr, apperror.ErrQuotaExceeded) {
+						degradeReason = "budget_exceeded"
+					} else {
+						degradeReason = "error"
+					}
+					slog.Warn("rerank_degraded", "reason", degradeReason, "model", effectiveModel, "knowledge_base_id", singleKBID, "error", budgetErr)
+				} else {
+					if strings.TrimSpace(checkRes.ReservationID) != "" {
+						rerankReqID = checkRes.ReservationID
+					}
+					budgetReserved = true
+				}
+			}
+		}
+		if !skipRerank && degradeReason == "" {
+			rerankCtx := ctx
+			if _, hasTenant := tenantdb.TenantFrom(rerankCtx); !hasTenant && scope.TenantID != "" {
+				rerankCtx = tenantdb.WithTenant(rerankCtx, scope.TenantID)
+			}
+			reranked, usedTokens, err := s.rerankWithUsage(rerankCtx, rerankModel, retrievalQuery, deduped)
 			if err != nil {
-				modelLabel := rerankModel
+				if budgetReserved && rerankGov != nil {
+					rerankGov.ReleaseBudgetReservation(context.WithoutCancel(ctx), scope.TenantID, singleKBID, rerankReqID)
+				}
+				modelLabel := effectiveModel
 				if modelLabel == "" {
 					modelLabel = s.reranker.Name()
 				}
 				if errors.Is(err, resilience.ErrCircuitOpen) {
 					degradeReason = "breaker_open"
-					if s.rerankBreaker != nil {
+					if breakerAcquired {
 						s.rerankBreaker.Release()
 					}
 				} else {
 					degradeReason = "error"
 					s.metrics.Inc("model_errors_total", metrics.Labels("model", modelLabel, "stage", "rerank"))
-					if s.rerankBreaker != nil {
+					if breakerAcquired {
 						if ctx.Err() != nil {
 							s.rerankBreaker.Release()
 						} else {
@@ -376,8 +450,25 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 				}
 				slog.Warn("rerank_degraded", "reason", degradeReason, "model", modelLabel, "knowledge_base_id", singleKBID, "error", err)
 			} else {
-				if s.rerankBreaker != nil {
+				if breakerAcquired {
 					s.rerankBreaker.Success()
+				}
+				if budgetReserved && rerankGov != nil {
+					if usedTokens <= 0 && len(deduped) > 0 {
+						usedTokens = estimateRerankTokens(retrievalQuery, deduped)
+					}
+					if recordErr := rerankGov.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
+						TenantID:        scope.TenantID,
+						KnowledgeBaseID: singleKBID,
+						Operation:       "rerank",
+						Model:           effectiveModel,
+						PromptTokens:    usedTokens,
+						RequestID:       rerankReqID,
+						ActorID:         scope.SubjectID,
+					}); recordErr != nil {
+						rerankGov.ReleaseBudgetReservation(context.WithoutCancel(ctx), scope.TenantID, singleKBID, rerankReqID)
+						slog.Warn("rerank_usage_record_failed", "tenant_id", scope.TenantID, "knowledge_base_id", singleKBID, "model", effectiveModel, "error", recordErr)
+					}
 				}
 				// rerank_threshold and rerank_top_k bound the reranked candidate set that
 				// goes on to context expansion. They only apply while rerank is actually
@@ -554,6 +645,20 @@ func (s *Service) coverageNotices(ctx context.Context, scope authz.Authorization
 	return notices
 }
 
+type scopedRewriter interface {
+	RewriteScoped(ctx context.Context, tenantID, kbID, requestID, actorID, query string, history []HistoryTurn) (string, error)
+}
+
+type rerankBudgetGovernance interface {
+	CheckBudget(ctx context.Context, tenantID, kbID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
+	ReleaseBudgetReservation(ctx context.Context, tenantID, kbID, requestID string)
+}
+
+type usageReportingReranker interface {
+	RerankWithUsage(ctx context.Context, model, query string, candidates []Candidate) ([]Candidate, int, error)
+}
+
 // rerank applies the resolved model when the adapter supports per-request model
 // selection; otherwise it keeps the adapter's configured behavior.
 func (s *Service) rerank(ctx context.Context, model, query string, candidates []Candidate) ([]Candidate, error) {
@@ -563,6 +668,38 @@ func (s *Service) rerank(ctx context.Context, model, query string, candidates []
 		}
 	}
 	return s.reranker.Rerank(ctx, query, candidates)
+}
+
+func (s *Service) rerankWithUsage(ctx context.Context, model, query string, candidates []Candidate) ([]Candidate, int, error) {
+	if usageReranker, ok := s.reranker.(usageReportingReranker); ok {
+		return usageReranker.RerankWithUsage(ctx, model, query, candidates)
+	}
+	reranked, err := s.rerank(ctx, model, query, candidates)
+	return reranked, 0, err
+}
+
+func estimateRerankTokens(query string, candidates []Candidate) int {
+	total := token.Estimate(query)
+	for _, candidate := range candidates {
+		if candidate.HeadingPath != "" {
+			total += token.Estimate(candidate.HeadingPath)
+		}
+		if candidate.Content != "" {
+			total += token.Estimate(candidate.Content)
+		}
+	}
+	if total <= 0 && (strings.TrimSpace(query) != "" || len(candidates) > 0) {
+		return 1
+	}
+	return total
+}
+
+func newRerankBudgetRequestID() string {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return "rerank:" + hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("rerank:%d", time.Now().UTC().UnixNano())
 }
 
 // fuseFRL keeps the two-channel call shape for callers that do not build a

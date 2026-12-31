@@ -3,6 +3,8 @@ package modelregistry
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -278,7 +280,7 @@ func TestSharedBudgetStoreCoordinatesMultiReplicaReservationsAndRPM(t *testing.T
 	}
 }
 
-func TestReserveBudgetSkipsEmptyRequestIDToPreventUnreleasableLeak(t *testing.T) {
+func TestCheckBudgetEmptyRequestIDSynthesizesBoundedReservationAndClosesBypass(t *testing.T) {
 	db := openB41TestDB(t)
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 	reg, err := New(db, Options{
@@ -292,6 +294,7 @@ func TestReserveBudgetSkipsEmptyRequestIDToPreventUnreleasableLeak(t *testing.T)
 
 	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
 	enabled := true
+	// Limit = 400 -> per-request reservation = 400/4 = 100 tokens.
 	if _, err := reg.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin-a"}, BudgetPolicyInput{
 		KnowledgeBaseID: "kb-a1",
 		DailyTokenLimit: 400,
@@ -300,33 +303,65 @@ func TestReserveBudgetSkipsEmptyRequestIDToPreventUnreleasableLeak(t *testing.T)
 		t.Fatalf("upsert policy: %v", err)
 	}
 
-	// Calling CheckBudget repeatedly with empty or whitespace requestID must
-	// never append unreleasable entries to r.budgetReservations.
-	for _, emptyID := range []string{"", "   ", "\t\n"} {
-		for i := 0; i < 6; i++ {
-			if _, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", emptyID, "user-a"); err != nil {
-				t.Fatalf("CheckBudget(%q) iteration %d unexpectedly failed: %v", emptyID, i, err)
-			}
+	// Empty/whitespace requestIDs must synthesize unique anon:<rand> reservations
+	// under hard caps (closing the concurrent bypass) and return ReservationID.
+	seenIDs := make(map[string]bool)
+	var reservationIDs []string
+	for i, emptyID := range []string{"", "   ", "\t\n", ""} {
+		res, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", emptyID, "user-a")
+		if err != nil {
+			t.Fatalf("CheckBudget(%q) call %d unexpectedly failed: %v", emptyID, i, err)
 		}
+		if !strings.HasPrefix(res.ReservationID, "anon:") {
+			t.Fatalf("expected anon:<rand> ReservationID, got %q", res.ReservationID)
+		}
+		if seenIDs[res.ReservationID] {
+			t.Fatalf("duplicate synthesized ReservationID %q", res.ReservationID)
+		}
+		seenIDs[res.ReservationID] = true
+		reservationIDs = append(reservationIDs, res.ReservationID)
 	}
+	// 5th concurrent empty-requestID call MUST be blocked (4 * 100 = 400 >= 400)!
+	if _, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "", "user-a"); !errors.Is(err, apperror.ErrQuotaExceeded) {
+		t.Fatalf("expected 5th empty-requestID call blocked with ErrQuotaExceeded, got %v", err)
+	}
+	if pending, _ := reg.pendingBudgetUsage(ctx, "tenant-a", "kb-a1", now); pending != 400 {
+		t.Fatalf("expected 400 pending tokens for 4 synthesized reservations, got %d", pending)
+	}
+
+	// Releasing one synthesized reservation via ReservationID frees 100 tokens cleanly.
+	reg.ReleaseBudgetReservation(ctx, "tenant-a", "kb-a1", reservationIDs[0])
+	if pending, _ := reg.pendingBudgetUsage(ctx, "tenant-a", "kb-a1", now); pending != 300 {
+		t.Fatalf("expected 300 pending tokens after releasing first anon reservation, got %d", pending)
+	}
+
+	// Remaining synthesized reservations carry bounded <=30s TTL so they never leak indefinitely.
+	now = now.Add(31 * time.Second)
 	if pending, cost := reg.pendingBudgetUsage(ctx, "tenant-a", "kb-a1", now); pending != 0 || cost != 0 {
-		t.Fatalf("empty requestID leaked in-memory reservation: pending=%d cost=%v", pending, cost)
+		t.Fatalf("synthesized anon reservations must expire within 30s, got pending=%d cost=%v", pending, cost)
 	}
-	reg.mu.Lock()
-	resCount := len(reg.budgetReservations)
-	reg.mu.Unlock()
-	if resCount != 0 {
-		t.Fatalf("expected 0 entries in budgetReservations for empty requestIDs, got %d", resCount)
-	}
+}
+
+type memCommittedWatermark struct {
+	eventID     int64
+	tokens      int64
+	costUSD     float64
+	createdAtMS int64
+	expiresAt   time.Time
 }
 
 type memAtomicSharedBudgetStore struct {
 	*memSharedBudgetStore
+	committed   map[string]map[string]memCommittedWatermark
+	commitCalls []AtomicCommitRequest
 }
 
 func (m *memAtomicSharedBudgetStore) TryReserve(_ context.Context, req AtomicReserveRequest) (AtomicReserveResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if strings.TrimSpace(req.RequestID) == "" && (req.ReserveTokens > 0 || req.ReserveCostUSD > 0) {
+		return AtomicReserveResult{}, fmt.Errorf("request id is required for non-zero reservation")
+	}
 	key := req.TenantID + "|" + req.KnowledgeBaseID
 	var activeTok int64
 	var activeCost float64
@@ -340,6 +375,18 @@ func (m *memAtomicSharedBudgetStore) TryReserve(_ context.Context, req AtomicRes
 		}
 		activeTok += item.tokens
 		activeCost += item.costUSD
+	}
+	if m.committed != nil {
+		for field, cw := range m.committed[key] {
+			if !cw.expiresAt.After(req.Now) {
+				delete(m.committed[key], field)
+				continue
+			}
+			if cw.eventID > req.DBMaxEventID && (req.WindowStartMS <= 0 || cw.createdAtMS <= 0 || cw.createdAtMS >= req.WindowStartMS) {
+				activeTok += cw.tokens
+				activeCost += cw.costUSD
+			}
+		}
 	}
 	activeCost = roundUSD(activeCost)
 	if (req.MaxPendingTokens >= 0 && activeTok >= req.MaxPendingTokens) ||
@@ -364,6 +411,56 @@ func (m *memAtomicSharedBudgetStore) TryReserve(_ context.Context, req AtomicRes
 		}, nil
 	}
 	return AtomicReserveResult{Admitted: true, PendingTokens: activeTok, PendingCost: activeCost}, nil
+}
+
+func (m *memAtomicSharedBudgetStore) CommitUsage(_ context.Context, req AtomicCommitRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.commitCalls = append(m.commitCalls, req)
+	key := req.TenantID + "|" + req.KnowledgeBaseID
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if !req.KeepReservation && req.RequestID != "" {
+		delete(m.reservations[key], req.RequestID)
+	}
+	for reqID, item := range m.reservations[key] {
+		if !item.expiresAt.After(now) {
+			delete(m.reservations[key], reqID)
+		}
+	}
+	if m.committed != nil {
+		for field, cw := range m.committed[key] {
+			if !cw.expiresAt.After(now) {
+				delete(m.committed[key], field)
+			}
+		}
+	}
+	if req.EventID > 0 && (req.Tokens > 0 || req.CostUSD > 0) {
+		ttl := req.CommitTTL
+		if ttl <= 0 {
+			ttl = defaultBudgetCommitWatermarkTTL
+		}
+		createdAt := req.CreatedAt
+		if createdAt.IsZero() {
+			createdAt = now
+		}
+		if m.committed == nil {
+			m.committed = make(map[string]map[string]memCommittedWatermark)
+		}
+		if m.committed[key] == nil {
+			m.committed[key] = make(map[string]memCommittedWatermark)
+		}
+		m.committed[key][fmt.Sprintf("committed:%d", req.EventID)] = memCommittedWatermark{
+			eventID:     req.EventID,
+			tokens:      req.Tokens,
+			costUSD:     roundUSD(req.CostUSD),
+			createdAtMS: createdAt.UTC().UnixMilli(),
+			expiresAt:   now.Add(ttl),
+		}
+	}
+	return nil
 }
 
 func TestAtomicBudgetStoreBlocksOvershootAndRollsBackTenantOnKBDenial(t *testing.T) {

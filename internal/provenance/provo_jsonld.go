@@ -296,11 +296,13 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 			"type":                []string{"prov:Entity", "rag:TableRowSpan"},
 			"generatedAtTime":     formatDateTime(ts.CreatedAt),
 			"rag:tableAssetId":    ts.TableAssetID,
-			"rag:sheet":           ts.Sheet,
 			"rag:rowStart":        ts.RowStart,
 			"rag:rowEnd":          ts.RowEnd,
 			"rag:available":       ts.Available,
 			"rag:lifecycleStatus": ts.LifecycleStatus,
+		}
+		if ts.Sheet != "" {
+			tsNode["rag:sheet"] = ts.Sheet
 		}
 		if ts.DocumentVersionID != "" {
 			tsNode["wasDerivedFrom"] = urn("document-version", ts.DocumentVersionID)
@@ -316,12 +318,18 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 			"id":                  urn("document-version", ver.DocumentVersionID),
 			"type":                []string{"prov:Entity", "rag:DocumentVersion"},
 			"generatedAtTime":     formatDateTime(ver.CreatedAt),
-			"rag:version":         ver.Version,
-			"rag:sizeBytes":       ver.SizeBytes,
-			"rag:aclVersion":      ver.ACLVersion,
 			"rag:status":          ver.Status,
 			"rag:available":       ver.Available,
 			"rag:lifecycleStatus": ver.LifecycleStatus,
+		}
+		if ver.Version > 0 {
+			verNode["rag:version"] = ver.Version
+		}
+		if ver.SizeBytes > 0 {
+			verNode["rag:sizeBytes"] = ver.SizeBytes
+		}
+		if ver.ACLVersion > 0 {
+			verNode["rag:aclVersion"] = ver.ACLVersion
 		}
 		if ver.ContentHash != "" {
 			verNode["rag:contentHash"] = ver.ContentHash
@@ -371,9 +379,13 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 			"type":            []string{"prov:Entity", "rag:EvidencePackage"},
 			"generatedAtTime": formatDateTime(pkg.CreatedAt),
 			"wasDerivedFrom":  urn("document-version", pkg.DocumentVersionID),
-			"rag:contentHash": pkg.ContentHash,
-			"rag:aclVersion":  pkg.ACLVersion,
 			"rag:status":      pkg.Status,
+		}
+		if pkg.ContentHash != "" {
+			pkgNode["rag:contentHash"] = pkg.ContentHash
+		}
+		if pkg.ACLVersion > 0 {
+			pkgNode["rag:aclVersion"] = pkg.ACLVersion
 		}
 		if runURI, ok := runByVersion[pkg.DocumentVersionID]; ok {
 			pkgNode["wasGeneratedBy"] = runURI
@@ -526,13 +538,19 @@ func buildSnapshotGraphNodes(s PointInTimeSnapshot) []map[string]any {
 
 		if doc.ActiveVersionID != "" {
 			vNode := map[string]any{
-				"id":              urn("document-version", doc.ActiveVersionID),
-				"type":            []string{"prov:Entity", "rag:DocumentVersion"},
-				"wasDerivedFrom":  urn("document", doc.DocumentID),
-				"rag:version":     doc.ActiveVersionNumber,
-				"rag:contentHash": doc.ActiveContentHash,
-				"rag:sizeBytes":   doc.ActiveSizeBytes,
-				"rag:aclVersion":  doc.ActiveACLVersion,
+				"id":             urn("document-version", doc.ActiveVersionID),
+				"type":           []string{"prov:Entity", "rag:DocumentVersion"},
+				"wasDerivedFrom": urn("document", doc.DocumentID),
+				"rag:version":    doc.ActiveVersionNumber,
+			}
+			if doc.ActiveContentHash != "" {
+				vNode["rag:contentHash"] = doc.ActiveContentHash
+			}
+			if doc.ActiveSizeBytes > 0 {
+				vNode["rag:sizeBytes"] = doc.ActiveSizeBytes
+			}
+			if doc.ActiveACLVersion > 0 {
+				vNode["rag:aclVersion"] = doc.ActiveACLVersion
 			}
 			if doc.ActiveVersionCreatedAt != nil {
 				vNode["generatedAtTime"] = formatDateTime(*doc.ActiveVersionCreatedAt)

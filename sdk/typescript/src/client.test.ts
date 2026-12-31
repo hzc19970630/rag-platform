@@ -775,3 +775,251 @@ test("P0-7: ask resets deltas on thinking.revoked, sends Last-Event-ID across >3
     assert.equal(list.items?.[0]?.id, "kb1");
   }
 });
+
+test("P1-19: Node 20.0-20.2 fallback (AbortSignal.any=undefined) preserves caller abort and timeout through body and stream consumption", async () => {
+  const originalAny = AbortSignal.any;
+  Object.defineProperty(AbortSignal, "any", {
+    value: undefined,
+    writable: true,
+    configurable: true,
+  });
+  try {
+    // 1. Mid-stream caller abort still aborts effectiveSignal after fetch resolves response.ok.
+    let streamEffectiveSignal: AbortSignal | undefined;
+    const caller1 = new AbortController();
+    let activeListeners = 0;
+    const origAdd = caller1.signal.addEventListener.bind(caller1.signal);
+    const origRemove = caller1.signal.removeEventListener.bind(caller1.signal);
+    caller1.signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+      activeListeners += 1;
+      return origAdd(...args);
+    }) as AbortSignal["addEventListener"];
+    caller1.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+      activeListeners = Math.max(0, activeListeners - 1);
+      return origRemove(...args);
+    }) as AbortSignal["removeEventListener"];
+
+    const abortableStreamFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      streamEffectiveSignal = init?.signal ?? undefined;
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(
+            new TextEncoder().encode(
+              'event: delta\ndata: {"request_id":"req-p119","sequence":1,"type":"delta","data":{"delta":"first"}}\n\n',
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            ctrl.error(init.signal?.reason ?? new Error("stream_aborted"));
+          });
+        },
+      });
+      return Promise.resolve(
+        new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      );
+    }) as unknown as typeof fetch;
+
+    const api1 = new RagClient({
+      baseUrl: "http://test/api/v1",
+      apiKey: "test-key",
+      timeoutMs: 30_000,
+      fetch: abortableStreamFetch,
+    });
+    const received: string[] = [];
+    await assert.rejects(async () => {
+      for await (const ev of api1.askStream({
+        sessionId: "s1",
+        question: "q",
+        requestId: "req-p119",
+        signal: caller1.signal,
+      })) {
+        received.push(ev.type ?? "");
+        // Listener MUST still be attached while consuming the stream.
+        assert.ok(activeListeners > 0);
+        caller1.abort(new Error("mid_stream_cancel"));
+      }
+    }, /mid_stream_cancel/);
+    assert.deepEqual(received, ["delta"]);
+    assert.equal(streamEffectiveSignal?.aborted, true);
+    assert.equal(activeListeners, 0);
+
+    // 2. Mid-body timeout still fires on JSON response (uploadDocument & request) after headers resolve.
+    const caller2 = new AbortController();
+    const slowBodyFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          init?.signal?.addEventListener("abort", () => {
+            ctrl.error(init.signal?.reason ?? new Error("body_timeout"));
+          });
+        },
+      });
+      return Promise.resolve(
+        new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
+      );
+    }) as unknown as typeof fetch;
+
+    const api2 = new RagClient({
+      baseUrl: "http://test/api/v1",
+      apiKey: "test-key",
+      timeoutMs: 30,
+      maxRetries: 0,
+      fetch: slowBodyFetch,
+    });
+    await assert.rejects(() => api2.listKnowledgeBases(caller2.signal));
+    await assert.rejects(() =>
+      api2.uploadDocument(
+        { knowledgeBaseId: "kb1", file: "hello", filename: "a.txt" },
+        caller2.signal,
+      ),
+    );
+
+    // 3. Normal JSON completion cleans up listener after response.json() resolves.
+    const caller3 = new AbortController();
+    let listeners3 = 0;
+    const origAdd3 = caller3.signal.addEventListener.bind(caller3.signal);
+    const origRemove3 = caller3.signal.removeEventListener.bind(caller3.signal);
+    caller3.signal.addEventListener = ((...args: Parameters<AbortSignal["addEventListener"]>) => {
+      listeners3 += 1;
+      return origAdd3(...args);
+    }) as AbortSignal["addEventListener"];
+    caller3.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+      listeners3 = Math.max(0, listeners3 - 1);
+      return origRemove3(...args);
+    }) as AbortSignal["removeEventListener"];
+
+    const api3 = new RagClient({
+      baseUrl: "http://test/api/v1",
+      apiKey: "test-key",
+      timeoutMs: 30_000,
+      fetch: fakeFetch as typeof fetch,
+    });
+    const list = await api3.listKnowledgeBases(caller3.signal);
+    assert.equal(list.items?.[0]?.id, "kb1");
+    assert.equal(listeners3, 0);
+  } finally {
+    Object.defineProperty(AbortSignal, "any", {
+      value: originalAny,
+      writable: true,
+      configurable: true,
+    });
+  }
+});
+
+test("P1-20: OpenAI EOF truncation, event: error priority, replay maxRetries=0 cap, and non-reachable fast-fail", async () => {
+  // 1. OpenAI chatCompletionsStream throws stream_incomplete on EOF before [DONE].
+  const truncatedOpenAIFetch = (() =>
+    Promise.resolve(
+      chunkedSseResponse([
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n',
+      ]),
+    )) as unknown as typeof fetch;
+
+  const yieldedChunks = [];
+  await assert.rejects(async () => {
+    for await (const chunk of client(truncatedOpenAIFetch).chatCompletionsStream({
+      model: "kb:kb1",
+      messages: [{ role: "user", content: "hi" }],
+    })) {
+      yieldedChunks.push(chunk);
+    }
+  }, (err: unknown) => err instanceof RagApiError && err.code === "stream_incomplete");
+  assert.equal(yieldedChunks.length, 1);
+
+  // 2. event: error overrides JSON type and preserves non-'error' type as code fallback in both SSE parsers.
+  const eventErrorOverrideFetch = (() =>
+    Promise.resolve(
+      chunkedSseResponse([
+        'event: error\ndata: {"type":"rate_limit_error","message":"too many requests"}\n\n',
+      ]),
+    )) as unknown as typeof fetch;
+
+  await assert.rejects(async () => {
+    for await (const _ of client(eventErrorOverrideFetch).askStream({
+      sessionId: "s1",
+      question: "q",
+      requestId: "req-err-override",
+    })) {
+      // drain
+    }
+  }, (err: unknown) =>
+    err instanceof RagApiError &&
+    err.code === "rate_limit_error" &&
+    err.message.includes("too many requests"),
+  );
+
+  await assert.rejects(async () => {
+    for await (const _ of client(eventErrorOverrideFetch).chatCompletionsStream({
+      model: "kb:kb1",
+      messages: [{ role: "user", content: "hi" }],
+    })) {
+      // drain
+    }
+  }, (err: unknown) =>
+    err instanceof RagApiError &&
+    err.code === "rate_limit_error" &&
+    err.message.includes("too many requests"),
+  );
+
+  // 3. askStream reconnect loop passes maxRetries=0 so 503s do NOT amplify retries.
+  let postCalls = 0;
+  let replayCalls = 0;
+  const flakyReplayFetch = ((input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/sessions/s1/messages")) {
+      postCalls += 1;
+      return Promise.resolve(
+        chunkedSseResponse([
+          'event: delta\ndata: {"request_id":"req-amp","sequence":1,"type":"delta","data":{"delta":"ok"}}\n\n',
+        ]),
+      );
+    }
+    replayCalls += 1;
+    return Promise.resolve(Response.json({ error: "unavailable" }, { status: 503 }));
+  }) as unknown as typeof fetch;
+
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, _ms?: number, ...args: unknown[]) =>
+    originalSetTimeout(cb, 0, ...args)) as typeof setTimeout;
+  try {
+    await assert.rejects(async () => {
+      for await (const _ of client(flakyReplayFetch, { maxRetries: 3 }).askStream({
+        sessionId: "s1",
+        question: "q",
+        requestId: "req-amp",
+      })) {
+        // drain
+      }
+    }, (err: unknown) => err instanceof RagApiError && err.status === 503);
+    assert.equal(postCalls, 1);
+    assert.equal(replayCalls, 5);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+
+  // 4. Non-reachable fetch errors (cause, AggregateError, direct code) fast-fail when lastSequence === 0.
+  const connRefusedErr = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+  const aggErr = new AggregateError([connRefusedErr], "All addresses refused");
+  const wrappedAggFetchErr = Object.assign(new TypeError("fetch failed"), { cause: aggErr });
+  const dnsErr = Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error("getaddrinfo ENOTFOUND"), { code: "ENOTFOUND" }),
+  });
+  const invalidUrlErr = Object.assign(new TypeError("Invalid URL"), { code: "ERR_INVALID_URL" });
+
+  for (const nonReachable of [wrappedAggFetchErr, dnsErr, invalidUrlErr]) {
+    let calls = 0;
+    const failingFetch = (() => {
+      calls += 1;
+      return Promise.reject(nonReachable);
+    }) as unknown as typeof fetch;
+
+    await assert.rejects(async () => {
+      for await (const _ of client(failingFetch).askStream({
+        sessionId: "s1",
+        question: "q",
+        requestId: "req-fastfail",
+      })) {
+        // drain
+      }
+    }, (err: unknown) => err === nonReachable);
+    assert.equal(calls, 1);
+  }
+});

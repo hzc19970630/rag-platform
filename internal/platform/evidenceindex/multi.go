@@ -23,19 +23,42 @@ type ExternalSearchSink interface {
 	DeleteDocumentVersion(ctx context.Context, tenantID, versionID string) error
 }
 
+type folderPathUpdater interface {
+	UpdateFolderPathPrefix(ctx context.Context, tenantID, knowledgeBaseID, oldPrefix, newPrefix string) error
+}
+
 // MultiWriter composes the primary PostgreSQL Evidence Index writer with an
 // optional ExternalSearchSink. PostgreSQL remains the source of truth: every
 // method executes against Postgres first and forwards to the external sink only
 // after Postgres succeeds.
 type MultiWriter struct {
-	pg         *Writer
-	external   ExternalSearchSink
-	tableMu    sync.RWMutex
-	tableCache map[string]bool
+	pg            *Writer
+	external      ExternalSearchSink
+	maintenanceDB *gorm.DB
+	tableMu       sync.RWMutex
+	tableCache    map[string]bool
 }
 
 func NewMultiWriter(pg *Writer, external ExternalSearchSink) *MultiWriter {
 	return &MultiWriter{pg: pg, external: external, tableCache: make(map[string]bool, 8)}
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used only when a caller
+// omits tenant context and MultiWriter must resolve a version's tenant_id.
+func (w *MultiWriter) SetMaintenanceDB(db *gorm.DB) {
+	if w != nil {
+		w.maintenanceDB = db
+	}
+}
+
+func (w *MultiWriter) maintDB() *gorm.DB {
+	if w != nil && w.maintenanceDB != nil {
+		return w.maintenanceDB
+	}
+	if w != nil && w.pg != nil {
+		return w.pg.db
+	}
+	return nil
 }
 
 func (w *MultiWriter) hasTable(tx *gorm.DB, name string) bool {
@@ -62,6 +85,13 @@ func (w *MultiWriter) WriteEmbeddings(ctx context.Context, versionID, model stri
 		return fmt.Errorf("postgres evidence index writer is not configured")
 	}
 	return w.pg.WriteEmbeddings(ctx, versionID, model, records)
+}
+
+func (w *MultiWriter) WriteEmbeddingsTx(tx *gorm.DB, versionID, model string, records []ports.EmbeddingRecord) error {
+	if w.pg == nil {
+		return fmt.Errorf("postgres evidence index writer is not configured")
+	}
+	return w.pg.WriteEmbeddingsTx(tx, versionID, model, records)
 }
 
 func (w *MultiWriter) WriteChunkEmbeddingsTx(tx *gorm.DB, model string, records []ports.EmbeddingRecord) error {
@@ -145,8 +175,14 @@ func (w *MultiWriter) IndexChunks(ctx context.Context, versionID string, chunks 
 // IndexVersion verifies PostgreSQL embedded chunks and promotes the version's
 // child chunks to EVIDENCE_READY in the optional external search sink.
 func (w *MultiWriter) IndexVersion(ctx context.Context, versionID string) error {
+	tenantCtx := ctx
+	if tenantID, ok := tenantdb.TenantFrom(ctx); !ok || strings.TrimSpace(tenantID) == "" {
+		if resolved, err := w.resolveTenantID(ctx, versionID); err == nil && strings.TrimSpace(resolved) != "" {
+			tenantCtx = tenantdb.WithTenant(ctx, resolved)
+		}
+	}
 	if w.pg != nil {
-		if err := w.pg.IndexVersion(ctx, versionID); err != nil {
+		if err := w.pg.IndexVersion(tenantCtx, versionID); err != nil {
 			return err
 		}
 	}
@@ -154,7 +190,7 @@ func (w *MultiWriter) IndexVersion(ctx context.Context, versionID string) error 
 		return nil
 	}
 
-	meta, _, err := w.loadVersionMetadata(ctx, versionID, nil)
+	meta, _, err := w.loadVersionMetadata(tenantCtx, versionID, nil)
 	if err != nil {
 		return fmt.Errorf("load metadata for publish version %s: %w", versionID, err)
 	}
@@ -241,6 +277,23 @@ func (w *MultiWriter) DeleteVersion(ctx context.Context, versionID string) error
 	return w.external.DeleteDocumentVersion(ctx, tenantID, versionID)
 }
 
+// UpdateFolderPathPrefix executes the PostgreSQL hook (no-op) and forwards to
+// the optional external search sink when it supports bulk prefix rewrites.
+func (w *MultiWriter) UpdateFolderPathPrefix(ctx context.Context, tenantID, knowledgeBaseID, oldPrefix, newPrefix string) error {
+	if w.pg != nil {
+		if err := w.pg.UpdateFolderPathPrefix(ctx, tenantID, knowledgeBaseID, oldPrefix, newPrefix); err != nil {
+			return err
+		}
+	}
+	if w.external == nil {
+		return nil
+	}
+	if updater, ok := w.external.(folderPathUpdater); ok {
+		return updater.UpdateFolderPathPrefix(ctx, tenantID, knowledgeBaseID, oldPrefix, newPrefix)
+	}
+	return fmt.Errorf("external search sink does not support folder path prefix updates")
+}
+
 type versionIndexMetadata struct {
 	tenantID          string
 	knowledgeBaseID   string
@@ -257,11 +310,13 @@ func (w *MultiWriter) resolveTenantID(ctx context.Context, versionID string) (st
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
 		return tenantID, nil
 	}
-	if w.pg == nil || w.pg.db == nil {
+	db := w.maintDB()
+	if db == nil {
 		return "", fmt.Errorf("delete external version %s: tenant id is required", versionID)
 	}
 	var version models.DocumentVersion
-	if err := w.pg.db.WithContext(ctx).Model(&models.DocumentVersion{}).
+	if err := tenantdb.Unscoped(db.WithContext(ctx), "evidenceindex multiwriter: resolve version tenant when caller omitted tenant context").
+		Model(&models.DocumentVersion{}).
 		Select("tenant_id").
 		Where("id = ?", versionID).
 		First(&version).Error; err != nil {
@@ -289,7 +344,12 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			return versionIndexMetadata{}, nil, fmt.Errorf("load document version %s: %w", versionID, err)
 		}
 	} else {
-		if err := w.pg.db.WithContext(ctx).Model(&models.DocumentVersion{}).
+		db := w.maintDB()
+		if db == nil {
+			return versionIndexMetadata{}, nil, fmt.Errorf("postgres database is not configured")
+		}
+		if err := tenantdb.Unscoped(db.WithContext(ctx), "evidenceindex multiwriter: resolve version tenant when caller omitted tenant context").
+			Model(&models.DocumentVersion{}).
 			Where("id = ?", versionID).
 			First(&version).Error; err != nil {
 			return versionIndexMetadata{}, nil, fmt.Errorf("load document version %s: %w", versionID, err)
@@ -368,18 +428,22 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 		}
 
 		if len(chunkIDs) > 0 && w.hasTable(tx, "chunks") {
-			var revRows []struct {
-				ID              string
-				CurrentRevision int
-			}
-			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Chunk{}).
-				Select("id, current_revision").
-				Where("id IN ?", chunkIDs).
-				Scan(&revRows).Error; err != nil {
-				return fmt.Errorf("load chunk revisions: %w", err)
-			}
-			for _, row := range revRows {
-				revisions[row.ID] = row.CurrentRevision
+			const chunkIDBatchSize = 500
+			for start := 0; start < len(chunkIDs); start += chunkIDBatchSize {
+				end := min(start+chunkIDBatchSize, len(chunkIDs))
+				var revRows []struct {
+					ID              string
+					CurrentRevision int
+				}
+				if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Chunk{}).
+					Select("id, current_revision").
+					Where("id IN ?", chunkIDs[start:end]).
+					Scan(&revRows).Error; err != nil {
+					return fmt.Errorf("load chunk revisions: %w", err)
+				}
+				for _, row := range revRows {
+					revisions[row.ID] = row.CurrentRevision
+				}
 			}
 		}
 		return nil

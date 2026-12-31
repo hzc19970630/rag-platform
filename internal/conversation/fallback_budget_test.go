@@ -3,6 +3,7 @@ package conversation
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/hzc19970630/rag-platform/internal/agenttools"
@@ -10,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
@@ -29,9 +31,20 @@ func (c *scriptedModelChatter) Complete(ctx context.Context, req model.ChatReque
 	return c.handle(ctx, req, len(c.calls))
 }
 
+type budgetCheckCall struct {
+	TenantID        string
+	KnowledgeBaseID string
+	Operation       string
+	RequestID       string
+	ActorID         string
+}
+
 type fakeGovernanceResolver struct {
 	plan           modelregistry.ChatRoutePlan
 	budgetErr      error
+	checkBudgetFn  func(callNum int, call budgetCheckCall) (modelregistry.BudgetCheckResult, error)
+	budgetChecks   []budgetCheckCall
+	releasedReqs   []string
 	fallbackAudits []string
 	suppressed     []string
 	recordedUsage  []modelregistry.UsageRecordInput
@@ -56,16 +69,31 @@ func (f *fakeGovernanceResolver) RecordFallbackSuppressed(capName, reason string
 	f.suppressed = append(f.suppressed, capName+":"+reason)
 }
 
-func (f *fakeGovernanceResolver) CheckBudget(context.Context, string, string, string, string, string) (modelregistry.BudgetCheckResult, error) {
+func (f *fakeGovernanceResolver) CheckBudget(_ context.Context, tenantID, kbID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error) {
+	call := budgetCheckCall{
+		TenantID:        tenantID,
+		KnowledgeBaseID: kbID,
+		Operation:       operation,
+		RequestID:       requestID,
+		ActorID:         actorID,
+	}
+	f.budgetChecks = append(f.budgetChecks, call)
+	if f.checkBudgetFn != nil {
+		return f.checkBudgetFn(len(f.budgetChecks), call)
+	}
 	if f.budgetErr != nil {
 		return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusExceeded}, f.budgetErr
 	}
-	return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK}, nil
+	return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: requestID}, nil
 }
 
 func (f *fakeGovernanceResolver) RecordUsage(_ context.Context, input modelregistry.UsageRecordInput) error {
 	f.recordedUsage = append(f.recordedUsage, input)
 	return nil
+}
+
+func (f *fakeGovernanceResolver) ReleaseBudgetReservation(_ context.Context, _, _, requestID string) {
+	f.releasedReqs = append(f.releasedReqs, requestID)
 }
 
 type staticToolRuntime struct {
@@ -402,6 +430,325 @@ func TestCompleteWithFallbackStreamFailoverAndPostDeltaGuard(t *testing.T) {
 		}
 		if resp.Text != "complete:chat-primary" || len(chatter.completeCalls) != 1 || len(chatter.streamCalls) != 0 {
 			t.Fatalf("expected Complete for tool request, got resp=%+v complete=%v stream=%v", resp, chatter.completeCalls, chatter.streamCalls)
+		}
+	})
+}
+
+func TestMultiTurnToolsKeepReservationAndEnforceBudgetAcrossRounds(t *testing.T) {
+	promptRegistry, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	toolReg := toolRegistry(t)
+	principal := authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}
+	scope := authz.AuthorizationScope{TenantID: "tenant-a", KnowledgeBaseIDs: []string{"kb-1"}}
+
+	t.Run("enforces budget before round 1 and sets KeepReservation on intermediate usage", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, attempt int) (model.ChatResponse, error) {
+				if attempt == 1 {
+					return model.ChatResponse{
+						Model:            "chat-primary",
+						ToolCalls:        []model.ToolCall{{ID: "call-1", Name: "table_query", Arguments: `{"question":"sum"}`}},
+						PromptTokens:     100,
+						CompletionTokens: 25,
+					}, nil
+				}
+				t.Fatalf("round 1 LLM call should have been blocked by budget check (attempt=%d)", attempt)
+				return model.ChatResponse{}, nil
+			},
+		}
+		gov := &fakeGovernanceResolver{
+			budgetErr: apperror.ErrQuotaExceeded,
+		}
+		svc := NewService(Options{
+			Chat:          chatter,
+			Models:        gov,
+			Prompts:       promptRegistry,
+			ToolRuntime:   staticToolRuntime{reg: toolReg},
+			ToolMaxRounds: 2,
+			ToolMaxCalls:  4,
+		})
+		evidence := retrieval.EvidenceSet{Items: []retrieval.Candidate{{ChunkID: "c1", DocumentID: "doc-1", KnowledgeBaseID: "kb-1", Content: "sales table"}}}
+		registry := NewRegistry(evidence)
+		_, _, err := svc.generateWithToolsCall(
+			context.Background(), "how many rows", registry, evidence, nil, "chat-primary",
+			principal, scope, "kb-1", func(string, map[string]any) error { return nil },
+			chatCallContext{
+				parentCtx:       context.Background(),
+				principal:       principal,
+				knowledgeBaseID: "kb-1",
+				requestID:       "req-mt-r1",
+				primaryModel:    "chat-primary",
+				candidates:      []string{"chat-primary"},
+				guard:           &turnOutputGuard{},
+			},
+		)
+		if !errors.Is(err, apperror.ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded on round 1 budget check, got %v", err)
+		}
+		if len(chatter.calls) != 1 {
+			t.Fatalf("LLM calls = %d, want 1 (blocked before round 1)", len(chatter.calls))
+		}
+		if len(gov.budgetChecks) != 1 || gov.budgetChecks[0].RequestID != "req-mt-r1" {
+			t.Fatalf("expected round 1 CheckBudget with requestID=req-mt-r1, got %+v", gov.budgetChecks)
+		}
+		if len(gov.recordedUsage) != 1 || !gov.recordedUsage[0].KeepReservation {
+			t.Fatalf("round 0 RecordUsage must keep reservation, got %+v", gov.recordedUsage)
+		}
+		if len(gov.releasedReqs) != 0 {
+			t.Fatalf("fallback must not release reservation prematurely when keepReservation=true, released=%v", gov.releasedReqs)
+		}
+	})
+
+	t.Run("enforces budget before final no-tools synthesis and preserves reservation on failure", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, attempt int) (model.ChatResponse, error) {
+				if attempt <= 2 {
+					return model.ChatResponse{
+						Model:            "chat-primary",
+						ToolCalls:        []model.ToolCall{{ID: "call-" + string(rune('0'+attempt)), Name: "table_query", Arguments: `{"question":"sum"}`}},
+						PromptTokens:     50,
+						CompletionTokens: 10,
+					}, nil
+				}
+				t.Fatalf("final synthesis LLM call should have been blocked by budget check (attempt=%d)", attempt)
+				return model.ChatResponse{}, nil
+			},
+		}
+		gov := &fakeGovernanceResolver{
+			checkBudgetFn: func(callNum int, call budgetCheckCall) (modelregistry.BudgetCheckResult, error) {
+				// callNum 1 = before round 1 (allow); callNum 2 = before final no-tools synthesis (deny).
+				if callNum == 1 {
+					return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: call.RequestID}, nil
+				}
+				return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusExceeded}, apperror.ErrQuotaExceeded
+			},
+		}
+		svc := NewService(Options{
+			Chat:          chatter,
+			Models:        gov,
+			Prompts:       promptRegistry,
+			ToolRuntime:   staticToolRuntime{reg: toolReg},
+			ToolMaxRounds: 2,
+			ToolMaxCalls:  4,
+		})
+		evidence := retrieval.EvidenceSet{Items: []retrieval.Candidate{{ChunkID: "c1", DocumentID: "doc-1", KnowledgeBaseID: "kb-1", Content: "sales table"}}}
+		registry := NewRegistry(evidence)
+		_, _, err := svc.generateWithToolsCall(
+			context.Background(), "how many rows", registry, evidence, nil, "chat-primary",
+			principal, scope, "kb-1", func(string, map[string]any) error { return nil },
+			chatCallContext{
+				parentCtx:       context.Background(),
+				principal:       principal,
+				knowledgeBaseID: "kb-1",
+				requestID:       "req-mt-final",
+				primaryModel:    "chat-primary",
+				candidates:      []string{"chat-primary"},
+				guard:           &turnOutputGuard{},
+			},
+		)
+		if !errors.Is(err, apperror.ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded before final synthesis, got %v", err)
+		}
+		if len(chatter.calls) != 2 {
+			t.Fatalf("LLM calls = %d, want 2", len(chatter.calls))
+		}
+		if len(gov.budgetChecks) != 2 {
+			t.Fatalf("expected 2 CheckBudget calls (round 1 + final synthesis), got %d", len(gov.budgetChecks))
+		}
+		for idx, rec := range gov.recordedUsage {
+			if !rec.KeepReservation {
+				t.Fatalf("usage[%d] must have KeepReservation=true: %+v", idx, rec)
+			}
+		}
+	})
+
+	t.Run("retryWithCitations checks budget and skips retry when exceeded", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, attempt int) (model.ChatResponse, error) {
+				switch attempt {
+				case 1:
+					// Round 0 triggers a tool call so toolEvidence becomes true.
+					return model.ChatResponse{
+						Model:            "chat-primary",
+						ToolCalls:        []model.ToolCall{{ID: "call-retry", Name: "table_query", Arguments: `{"question":"sum"}`}},
+						PromptTokens:     30,
+						CompletionTokens: 10,
+					}, nil
+				case 2:
+					// Round 1 returns uncited text, which would normally trigger retryWithCitations.
+					return model.ChatResponse{
+						Model:            "chat-primary",
+						Text:             "There are 42 rows in total without citation markers.",
+						PromptTokens:     40,
+						CompletionTokens: 12,
+					}, nil
+				default:
+					t.Fatalf("retryWithCitations must not call LLM when budget is exceeded (attempt=%d)", attempt)
+					return model.ChatResponse{}, nil
+				}
+			},
+		}
+		gov := &fakeGovernanceResolver{
+			checkBudgetFn: func(callNum int, call budgetCheckCall) (modelregistry.BudgetCheckResult, error) {
+				// callNum 1 = before round 1 (allow); callNum 2 = inside retryWithCitations (deny).
+				if callNum == 1 {
+					return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: call.RequestID}, nil
+				}
+				return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusExceeded}, apperror.ErrQuotaExceeded
+			},
+		}
+		svc := NewService(Options{
+			Chat:          chatter,
+			Models:        gov,
+			Prompts:       promptRegistry,
+			ToolRuntime:   staticToolRuntime{reg: toolReg},
+			ToolMaxRounds: 2,
+			ToolMaxCalls:  4,
+		})
+		evidence := retrieval.EvidenceSet{Items: []retrieval.Candidate{{ChunkID: "c1", DocumentID: "doc-1", KnowledgeBaseID: "kb-1", Content: "sales table"}}}
+		registry := NewRegistry(evidence)
+		resp, _, err := svc.generateWithToolsCall(
+			context.Background(), "how many rows", registry, evidence, nil, "chat-primary",
+			principal, scope, "kb-1", func(string, map[string]any) error { return nil },
+			chatCallContext{
+				parentCtx:       context.Background(),
+				principal:       principal,
+				knowledgeBaseID: "kb-1",
+				requestID:       "req-mt-retry",
+				primaryModel:    "chat-primary",
+				candidates:      []string{"chat-primary"},
+				guard:           &turnOutputGuard{},
+			},
+		)
+		if err != nil {
+			t.Fatalf("retryWithCitations budget rejection should fall back cleanly to original response, got %v", err)
+		}
+		if len(chatter.calls) != 2 || resp.Text != "There are 42 rows in total without citation markers." {
+			t.Fatalf("unexpected retry behavior: calls=%d text=%q", len(chatter.calls), resp.Text)
+		}
+		if len(gov.budgetChecks) != 2 || gov.budgetChecks[1].RequestID != "req-mt-retry" {
+			t.Fatalf("expected round 1 + retryWithCitations CheckBudget calls, got %+v", gov.budgetChecks)
+		}
+	})
+
+	t.Run("error path does not release reservation when keepReservation is true", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, _ int) (model.ChatResponse, error) {
+				return model.ChatResponse{}, resilience.ProviderStatusError(400, "bad prompt")
+			},
+		}
+		gov := &fakeGovernanceResolver{}
+		svc := NewService(Options{Chat: chatter, Models: gov})
+		_, _, err := svc.completeWithFallback(context.Background(), chatCallContext{
+			parentCtx:       context.Background(),
+			principal:       principal,
+			knowledgeBaseID: "kb-1",
+			requestID:       "req-keep-err",
+			primaryModel:    "chat-primary",
+			candidates:      []string{"chat-primary"},
+			guard:           &turnOutputGuard{},
+			keepReservation: true,
+		}, model.ChatRequest{Query: "bad"})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if len(gov.releasedReqs) != 0 {
+			t.Fatalf("keepReservation=true must defer release to outer owner, got released=%v", gov.releasedReqs)
+		}
+	})
+}
+
+func TestTitleForConversationMetersBudgetAndFallsBackOnQuotaExceeded(t *testing.T) {
+	promptRegistry, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	conv := models.Conversation{
+		ID:              "conv-title-1",
+		TenantID:        "tenant-a",
+		KnowledgeBaseID: "kb-1",
+		UserID:          "user-a",
+	}
+	query := "How do we configure automated database backups and retention policies for compliance?"
+
+	t.Run("checks budget and records title token usage on success", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, _ int) (model.ChatResponse, error) {
+				return model.ChatResponse{
+					Text:             "Database Backup Policy",
+					Model:            "gpt-4o-mini",
+					PromptTokens:     42,
+					CompletionTokens: 6,
+				}, nil
+			},
+		}
+		gov := &fakeGovernanceResolver{}
+		svc := NewService(Options{Chat: chatter, Models: gov, Prompts: promptRegistry})
+
+		got := svc.titleForConversation(context.Background(), conv, query)
+		if got != "Database Backup Policy" {
+			t.Fatalf("title = %q, want %q", got, "Database Backup Policy")
+		}
+		if len(gov.budgetChecks) != 1 {
+			t.Fatalf("budgetChecks = %+v, want 1", gov.budgetChecks)
+		}
+		chk := gov.budgetChecks[0]
+		if chk.Operation != "title" || chk.TenantID != "tenant-a" || chk.KnowledgeBaseID != "kb-1" || chk.RequestID != "title:conv-title-1" || chk.ActorID != "user-a" {
+			t.Fatalf("unexpected title budget check: %+v", chk)
+		}
+		if len(gov.recordedUsage) != 1 {
+			t.Fatalf("recordedUsage = %+v, want 1", gov.recordedUsage)
+		}
+		rec := gov.recordedUsage[0]
+		if rec.Operation != "title" || rec.Model != "gpt-4o-mini" || rec.PromptTokens != 42 || rec.CompletionTokens != 6 || rec.RequestID != "title:conv-title-1" || rec.KeepReservation {
+			t.Fatalf("unexpected title usage record: %+v", rec)
+		}
+		if len(gov.releasedReqs) != 0 {
+			t.Fatalf("successful RecordUsage releases reservation; unexpected extra ReleaseBudgetReservation: %v", gov.releasedReqs)
+		}
+	})
+
+	t.Run("degrades gracefully to truncated fallback when quota exceeded", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, _ int) (model.ChatResponse, error) {
+				t.Fatal("title LLM must not be called when budget is exceeded")
+				return model.ChatResponse{}, nil
+			},
+		}
+		gov := &fakeGovernanceResolver{budgetErr: apperror.ErrQuotaExceeded}
+		svc := NewService(Options{Chat: chatter, Models: gov, Prompts: promptRegistry})
+
+		got := svc.titleForConversation(context.Background(), conv, query)
+		want := truncateRunes(query, conversationTitleMaxRunes)
+		if got != want || strings.TrimSpace(got) == "" {
+			t.Fatalf("fallback title = %q, want %q", got, want)
+		}
+		if len(chatter.calls) != 0 {
+			t.Fatalf("expected 0 LLM calls on quota exceeded, got %d", len(chatter.calls))
+		}
+		if len(gov.recordedUsage) != 0 {
+			t.Fatalf("expected 0 usage records on quota exceeded, got %+v", gov.recordedUsage)
+		}
+	})
+
+	t.Run("releases reservation and falls back when title LLM call fails", func(t *testing.T) {
+		chatter := &scriptedModelChatter{
+			handle: func(_ context.Context, _ model.ChatRequest, _ int) (model.ChatResponse, error) {
+				return model.ChatResponse{}, errors.New("upstream unavailable")
+			},
+		}
+		gov := &fakeGovernanceResolver{}
+		svc := NewService(Options{Chat: chatter, Models: gov, Prompts: promptRegistry})
+
+		got := svc.titleForConversation(context.Background(), conv, query)
+		want := truncateRunes(query, conversationTitleMaxRunes)
+		if got != want {
+			t.Fatalf("fallback title on LLM error = %q, want %q", got, want)
+		}
+		if len(gov.releasedReqs) != 1 || gov.releasedReqs[0] != "title:conv-title-1" {
+			t.Fatalf("expected reservation release on title LLM error, got %v", gov.releasedReqs)
 		}
 	})
 }

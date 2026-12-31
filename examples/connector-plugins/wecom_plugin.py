@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from common import (
     ACLData,
@@ -20,10 +20,15 @@ from common import (
     ManifestPage,
     PluginItem,
     TokenCache,
+    UpstreamHTTPError,
+    decode_cursor,
+    encode_cursor,
     http_bytes_request,
     http_json_request,
     is_loopback_host,
+    is_updated_since,
     paginate_items,
+    parse_strict_int,
     serve_plugin,
     url_origin,
     validate_upstream_url,
@@ -36,12 +41,31 @@ _WECOM_ALLOWED_DOWNLOAD_SUFFIXES = (
     ".myqcloud.com",
 )
 _WEDOC_FILE_TYPES = frozenset({3, 4, 5})
+_WECOM_TOKEN_EXPIRED_CODES = frozenset({40001, 40014, 42001})
+_WECOM_RATE_LIMIT_CODES = frozenset({45009, 45033})
+_WECOM_FORBIDDEN_CODES = frozenset({48002, 48009, 60011, 60020})
+_WECOM_NOT_FOUND_CODES = frozenset({60102, 60111, 640004})
+
+
+def _check_wecom_response(resp: Dict[str, Any], op: str) -> None:
+    errcode = resp.get("errcode", 0)
+    if errcode == 0:
+        return
+    if errcode in _WECOM_TOKEN_EXPIRED_CODES:
+        raise UpstreamHTTPError(401, f"wecom {op} unauthorized")
+    if errcode in _WECOM_RATE_LIMIT_CODES:
+        raise UpstreamHTTPError(429, f"wecom {op} rate limited")
+    if errcode in _WECOM_FORBIDDEN_CODES:
+        raise UpstreamHTTPError(403, f"wecom {op} forbidden")
+    if errcode in _WECOM_NOT_FOUND_CODES:
+        raise UpstreamHTTPError(404, f"wecom {op} not found")
+    raise UpstreamHTTPError(502, f"wecom {op} failed (errcode {errcode})")
 
 
 def _is_allowed_wecom_download_url(download_url: str, base_url: str) -> bool:
     base_host = urllib.parse.urlsplit(base_url).hostname or ""
-    parsed = validate_upstream_url(download_url, require_https=not is_loopback_host(base_host))
-    if (parsed.scheme.lower(), parsed.netloc.lower()) == url_origin(base_url):
+    parsed = validate_upstream_url(download_url, require_https=not is_loopback_host(base_host), resolve_dns=False)
+    if url_origin(download_url) == url_origin(base_url):
         return True
     host = (parsed.hostname or "").lower().rstrip(".")
     return parsed.scheme.lower() == "https" and any(
@@ -125,17 +149,43 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                     "description": "WeDrive space IDs to synchronize.",
                 },
                 "fatherId": {"type": "string", "description": "Optional root folder fileid."},
-                "useDemoData": {"type": "boolean", "default": True},
+                "useDemoData": {"type": "boolean", "default": False},
             },
         }
 
-    def _is_live_mode(self, config: Dict[str, Any], credential: Optional[Dict[str, Any]]) -> bool:
-        if config.get("useDemoData") is True:
-            return False
-        return bool(credential and credential.get("token") and config.get("corpId"))
+    def _is_demo_mode(self, config: Dict[str, Any]) -> bool:
+        return config.get("useDemoData") is True
 
-    def _get_live_token(self, config: Dict[str, Any], credential: Dict[str, Any]) -> str:
-        base_url = str(config.get("apiBaseUrl") or "https://qyapi.weixin.qq.com").rstrip("/")
+    def _parse_space_ids(self, config: Dict[str, Any], *, required: bool) -> List[str]:
+        raw = config.get("spaceIds")
+        if raw is None:
+            spaces: List[str] = []
+        elif not isinstance(raw, list):
+            raise ValueError("wecom config.spaceIds must be a list of space IDs")
+        else:
+            spaces = [str(s).strip() for s in raw if str(s).strip()]
+        if required and not spaces:
+            raise ValueError("wecom live mode requires non-empty config.spaceIds")
+        return spaces
+
+    def _require_live_config(
+        self, config: Dict[str, Any], credential: Optional[Dict[str, Any]]
+    ) -> Tuple[str, Dict[str, Any]]:
+        if not str(config.get("corpId") or "").strip():
+            raise ValueError("wecom live mode requires config.corpId (or set useDemoData=true for fixtures)")
+        if not credential or not str(credential.get("token") or "").strip():
+            raise ValueError("wecom live mode requires credential.token (or set useDemoData=true for fixtures)")
+        raw_base = config.get("apiBaseUrl")
+        if raw_base is not None and not str(raw_base).strip():
+            raise ValueError("wecom live mode requires a non-empty config.apiBaseUrl")
+        base_url = str(raw_base or "https://qyapi.weixin.qq.com").strip().rstrip("/")
+        validate_upstream_url(base_url, resolve_dns=False)
+        return base_url, credential
+
+    def _get_live_token_with_key(
+        self, config: Dict[str, Any], credential: Dict[str, Any]
+    ) -> Tuple[str, str]:
+        base_url = str(config.get("apiBaseUrl") or "https://qyapi.weixin.qq.com").strip().rstrip("/")
         corp_id = str(config.get("corpId") or "").strip()
         secret = str(credential.get("token") or "").strip()
         cache_key = TokenCache.make_key("wecom", base_url, corp_id, secret)
@@ -147,15 +197,47 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                 f"{base_url}/cgi-bin/gettoken?{qs}",
                 allowed_origin=base_url,
             )
-            if resp.get("errcode", 0) != 0 or not resp.get("access_token"):
-                raise ValueError(f"wecom gettoken failed: {resp.get('errmsg', 'unknown error')}")
+            _check_wecom_response(resp, "gettoken")
+            if not resp.get("access_token"):
+                raise UpstreamHTTPError(401, "wecom gettoken failed: missing access_token")
             try:
                 ttl = float(resp.get("expires_in", 7200))
             except (TypeError, ValueError):
                 ttl = 7200.0
             return str(resp["access_token"]), ttl
 
-        return self._token_cache.get_or_fetch(cache_key, _fetch)
+        return self._token_cache.get_or_fetch(cache_key, _fetch), cache_key
+
+    def _get_live_token(self, config: Dict[str, Any], credential: Dict[str, Any]) -> str:
+        token, _ = self._get_live_token_with_key(config, credential)
+        return token
+
+    def _call_with_token(
+        self,
+        config: Dict[str, Any],
+        credential: Dict[str, Any],
+        fn: Callable[[str], Dict[str, Any]],
+        *,
+        op: str = "api",
+    ) -> Dict[str, Any]:
+        for attempt in range(2):
+            token, cache_key = self._get_live_token_with_key(config, credential)
+            try:
+                resp = fn(token)
+            except UpstreamHTTPError as exc:
+                if exc.status == 401 and attempt == 0:
+                    self._token_cache.invalidate_if_matches(cache_key, token)
+                    continue
+                raise
+            errcode = resp.get("errcode", 0)
+            if errcode in _WECOM_TOKEN_EXPIRED_CODES:
+                if attempt == 0:
+                    self._token_cache.invalidate_if_matches(cache_key, token)
+                    continue
+                raise UpstreamHTTPError(401, f"wecom {op} unauthorized")
+            _check_wecom_response(resp, op)
+            return resp
+        raise UpstreamHTTPError(401, "wecom authentication failed")
 
     def _map_space_acl(self, auth_list: List[Dict[str, Any]]) -> ACLData:
         acl = ACLData()
@@ -167,67 +249,135 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                 acl.users.append(f"wecom:user:{entry['userid']}")
         return acl
 
-    def _list_live_items(
-        self, config: Dict[str, Any], credential: Dict[str, Any]
-    ) -> Tuple[List[PluginItem], List[str]]:
-        base_url = str(config.get("apiBaseUrl") or "https://qyapi.weixin.qq.com").rstrip("/")
-        token = self._get_live_token(config, credential)
-        space_ids = [str(s) for s in (config.get("spaceIds") or []) if str(s).strip()]
-        items: List[PluginItem] = []
+    def _fetch_live_page(
+        self,
+        config: Dict[str, Any],
+        credential: Dict[str, Any],
+        *,
+        cursor: str,
+        page_size: int,
+        since: str,
+        max_items: int,
+    ) -> ManifestPage:
+        base_url, cred = self._require_live_config(config, credential)
+        space_ids = self._parse_space_ids(config, required=True)
+        space_idx = 0
+        start = 0
+        if cursor:
+            state = decode_cursor(cursor)
+            if "spaceIdx" in state:
+                space_idx = parse_strict_int(
+                    state["spaceIdx"], 0, name="cursor spaceIdx", minimum=0, allow_none=False
+                )
+            if "start" in state:
+                start = parse_strict_int(
+                    state["start"], 0, name="cursor start", minimum=0, allow_none=False
+                )
 
-        for space_id in space_ids:
-            info = http_json_request(
+        effective_limit = max(
+            1,
+            min(
+                parse_strict_int(page_size, 100, name="pageSize", minimum=1),
+                parse_strict_int(max_items, 500, name="maxItems", minimum=1),
+                100,
+            ),
+        )
+        since_norm = (since or "").strip()
+        if since_norm:
+            is_updated_since(None, since_norm)
+
+        if space_idx >= len(space_ids):
+            return ManifestPage(
+                items=[],
+                has_more=False,
+                next_cursor="",
+                sync_mode="incremental" if since_norm else "",
+            )
+
+        space_id = space_ids[space_idx]
+        info = self._call_with_token(
+            config,
+            cred,
+            lambda tok: http_json_request(
                 "POST",
-                f"{base_url}/cgi-bin/wedrive/space_info?access_token={urllib.parse.quote(token, safe='')}",
+                f"{base_url}/cgi-bin/wedrive/space_info?access_token={urllib.parse.quote(tok, safe='')}",
                 body={"spaceid": space_id},
                 allowed_origin=base_url,
-            )
-            auth_list = ((info.get("space_info") or {}).get("auth_list") or {}).get("auth_info") or []
-            space_acl = self._map_space_acl(auth_list)
+            ),
+            op="space_info",
+        )
+        auth_list = ((info.get("space_info") or {}).get("auth_list") or {}).get("auth_info") or []
+        space_acl = self._map_space_acl(auth_list)
 
-            start = 0
-            while True:
-                listing = http_json_request(
-                    "POST",
-                    f"{base_url}/cgi-bin/wedrive/file_list?access_token={urllib.parse.quote(token, safe='')}",
-                    body={
-                        "spaceid": space_id,
-                        "fatherid": str(config.get("fatherId") or space_id),
-                        "sort_type": 1,
-                        "start": start,
-                        "limit": 100,
-                    },
-                    allowed_origin=base_url,
+        listing = self._call_with_token(
+            config,
+            cred,
+            lambda tok: http_json_request(
+                "POST",
+                f"{base_url}/cgi-bin/wedrive/file_list?access_token={urllib.parse.quote(tok, safe='')}",
+                body={
+                    "spaceid": space_id,
+                    "fatherid": str(config.get("fatherId") or space_id),
+                    "sort_type": 1,
+                    "start": start,
+                    "limit": effective_limit,
+                },
+                allowed_origin=base_url,
+            ),
+            op="file_list",
+        )
+        file_list = (listing.get("file_list") or {}).get("item") or []
+        items: List[PluginItem] = []
+        for f in file_list:
+            file_id = str(f.get("fileid") or "").strip()
+            name = str(f.get("file_name") or file_id).strip()
+            file_type = int(f.get("file_type") or 0)
+            if not file_id or file_type == 1:  # skip folders
+                continue
+            mtime = f.get("mtime")
+            if since_norm and not is_updated_since(mtime, since_norm):
+                continue
+            is_wedoc = file_type in _WEDOC_FILE_TYPES or bool(str(f.get("docid") or "").strip())
+            if is_wedoc:
+                doc_id = str(f.get("docid") or file_id).strip()
+                ext_id = f"wecom:wedoc:{space_id}:{doc_id}"
+            else:
+                ext_id = f"wecom:wedrive:{space_id}:{file_id}"
+            items.append(
+                PluginItem(
+                    id=ext_id,
+                    path=f"/{space_id}/{name}",
+                    version=str(mtime or "1"),
+                    updated_at=str(mtime or ""),
+                    content=b"",
+                    acl=space_acl,
                 )
-                file_list = (listing.get("file_list") or {}).get("item") or []
-                for f in file_list:
-                    file_id = str(f.get("fileid") or "").strip()
-                    name = str(f.get("file_name") or file_id).strip()
-                    file_type = int(f.get("file_type") or 0)
-                    if not file_id or file_type == 1:  # skip folders
-                        continue
-                    is_wedoc = file_type in _WEDOC_FILE_TYPES or bool(str(f.get("docid") or "").strip())
-                    if is_wedoc:
-                        doc_id = str(f.get("docid") or file_id).strip()
-                        ext_id = f"wecom:wedoc:{space_id}:{doc_id}"
-                    else:
-                        ext_id = f"wecom:wedrive:{space_id}:{file_id}"
-                    items.append(
-                        PluginItem(
-                            id=ext_id,
-                            path=f"/{space_id}/{name}",
-                            version=str(f.get("mtime") or "1"),
-                            content=b"",
-                            acl=space_acl,
-                        )
-                    )
-                if not listing.get("has_more"):
-                    break
-                next_start = int(listing.get("next_start") or (start + len(file_list)))
-                if next_start <= start:
-                    break
-                start = next_start
-        return items, []
+            )
+
+        raw_next_start = listing.get("next_start")
+        if isinstance(raw_next_start, int) and not isinstance(raw_next_start, bool):
+            next_start = raw_next_start
+        elif isinstance(raw_next_start, str) and raw_next_start.strip().isdigit():
+            next_start = int(raw_next_start.strip())
+        else:
+            next_start = start + len(file_list)
+        space_has_more = bool(listing.get("has_more")) and next_start > start
+        if space_has_more:
+            has_more = True
+            next_cursor = encode_cursor({"spaceIdx": space_idx, "start": next_start})
+        elif space_idx + 1 < len(space_ids):
+            has_more = True
+            next_cursor = encode_cursor({"spaceIdx": space_idx + 1, "start": 0})
+        else:
+            has_more = False
+            next_cursor = ""
+
+        return ManifestPage(
+            items=[it.to_manifest_dict() for it in items],
+            has_more=has_more,
+            next_cursor=next_cursor,
+            sync_mode="incremental" if since_norm else "",
+        )
 
     def test_connection(
         self,
@@ -235,10 +385,15 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
         config: Dict[str, Any],
         credential: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            items, _ = self._list_live_items(config, credential)
-            return {"ok": True, "message": f"WeCom WeDrive reachable ({len(items)} files)", "sampleCount": len(items)}
+        if not self._is_demo_mode(config):
+            _, cred = self._require_live_config(config, credential)
+            self._get_live_token(config, cred)
+            page = self._fetch_live_page(config, cred, cursor="", page_size=5, since="", max_items=5)
+            return {
+                "ok": True,
+                "message": f"WeCom WeDrive reachable ({len(page.items)} sample files)",
+                "sampleCount": len(page.items),
+            }
         items, _ = _demo_wecom_items()
         return {"ok": True, "message": f"WeCom WeDrive plugin ready in demo mode ({len(items)} items)", "sampleCount": len(items)}
 
@@ -253,16 +408,23 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
         since: str,
         max_items: int,
     ) -> ManifestPage:
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            items, deleted = self._list_live_items(config, credential)
-        else:
-            items, deleted = _demo_wecom_items()
-            space_filter = {str(s) for s in (config.get("spaceIds") or []) if str(s).strip()}
-            if space_filter:
-                items = [it for it in items if any(f":{sp}:" in it.id for sp in space_filter)]
+        if not self._is_demo_mode(config):
+            _, cred = self._require_live_config(config, credential)
+            return self._fetch_live_page(
+                config,
+                cred,
+                cursor=cursor,
+                page_size=page_size,
+                since=since,
+                max_items=max_items,
+            )
 
-        return paginate_items(items, deleted, cursor=cursor, page_size=page_size, since=since)
+        items, deleted = _demo_wecom_items()
+        space_filter = set(self._parse_space_ids(config, required=False))
+        if space_filter:
+            items = [it for it in items if any(f":{sp}:" in it.id for sp in space_filter)]
+
+        return paginate_items(items, deleted, cursor=cursor, page_size=min(page_size, max_items), since=since)
 
     def fetch_file(
         self,
@@ -272,24 +434,25 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
         item: Dict[str, Any],
     ) -> Tuple[bytes, str]:
         item_id = str(item.get("id") or "")
-        if self._is_live_mode(config, credential):
-            assert credential is not None
-            base_url = str(config.get("apiBaseUrl") or "https://qyapi.weixin.qq.com").rstrip("/")
-            token = self._get_live_token(config, credential)
+        if not self._is_demo_mode(config):
+            base_url, cred = self._require_live_config(config, credential)
             parts = item_id.split(":")
             if len(parts) < 4 or not parts[-1].strip():
                 raise ValueError("invalid wecom item id")
             item_kind = parts[1].strip().lower()
             target_id = parts[-1].strip()
             if item_kind == "wedoc":
-                resp = http_json_request(
-                    "POST",
-                    f"{base_url}/cgi-bin/wedoc/document/get?access_token={urllib.parse.quote(token, safe='')}",
-                    body={"docid": target_id},
-                    allowed_origin=base_url,
+                resp = self._call_with_token(
+                    config,
+                    cred,
+                    lambda tok: http_json_request(
+                        "POST",
+                        f"{base_url}/cgi-bin/wedoc/document/get?access_token={urllib.parse.quote(tok, safe='')}",
+                        body={"docid": target_id},
+                        allowed_origin=base_url,
+                    ),
+                    op="wedoc fetch",
                 )
-                if resp.get("errcode", 0) != 0:
-                    raise ValueError(f"wecom wedoc fetch failed: {resp.get('errmsg', 'unknown error')}")
                 doc_payload = resp.get("document")
                 if isinstance(doc_payload, (dict, list)):
                     encoded = json.dumps(doc_payload, ensure_ascii=False).encode("utf-8")
@@ -299,17 +462,26 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
 
             if item_kind != "wedrive":
                 raise ValueError(f"unsupported wecom item kind: {item_kind}")
-            resp = http_json_request(
-                "POST",
-                f"{base_url}/cgi-bin/wedrive/file_download?access_token={urllib.parse.quote(token, safe='')}",
-                body={"fileid": target_id},
-                allowed_origin=base_url,
+            resp = self._call_with_token(
+                config,
+                cred,
+                lambda tok: http_json_request(
+                    "POST",
+                    f"{base_url}/cgi-bin/wedrive/file_download?access_token={urllib.parse.quote(tok, safe='')}",
+                    body={"fileid": target_id},
+                    allowed_origin=base_url,
+                ),
+                op="wedrive download",
             )
-            if resp.get("errcode", 0) != 0:
-                raise ValueError(f"wecom wedrive download failed: {resp.get('errmsg', 'unknown error')}")
             download_url = str(resp.get("download_url") or "").strip()
-            if not download_url or not _is_allowed_wecom_download_url(download_url, base_url):
+
+            def _validate_download_hop(target_url: str) -> None:
+                if not _is_allowed_wecom_download_url(target_url, base_url):
+                    raise ValueError("wecom wedrive download_url host is not permitted")
+
+            if not download_url:
                 raise ValueError("wecom wedrive download_url host is not permitted")
+            _validate_download_hop(download_url)
             dl_headers: Dict[str, str] = {}
             cookie_name = str(resp.get("cookie_name") or "").strip()
             cookie_value = str(resp.get("cookie_value") or "").strip()
@@ -325,6 +497,7 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                 timeout=30.0,
                 max_bytes=100 * 1024 * 1024,
                 require_https=not is_loopback_host(base_host),
+                redirect_validator=_validate_download_hop,
             )
 
         items, _ = _demo_wecom_items()

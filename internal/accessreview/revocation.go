@@ -75,15 +75,15 @@ func canManageKBRevocationTx(tx *gorm.DB, principal authz.Principal, kbID string
 func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principal authz.Principal, item models.AccessReviewItem, now time.Time) error {
 	switch item.SubjectType {
 	case SubjectTenantMember:
+		if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
+			return fmt.Errorf("lock tenant memberships: %w", err)
+		}
 		actorRole, err := actorTenantRoleTx(tx, principal)
 		if err != nil {
 			return err
 		}
 		if actorRole != "owner" && actorRole != "admin" {
 			return apperror.ErrForbidden
-		}
-		if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
-			return fmt.Errorf("lock tenant memberships: %w", err)
 		}
 		var target models.Membership
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", item.SubjectID).First(&target).Error; err != nil {
@@ -153,6 +153,9 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 		return nil
 
 	case SubjectAPIKey:
+		if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
+			return fmt.Errorf("lock tenant memberships: %w", err)
+		}
 		actorRole, err := actorTenantRoleTx(tx, principal)
 		if err != nil {
 			return err
@@ -165,6 +168,9 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error
 
 	case SubjectSCIMToken:
+		if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
+			return fmt.Errorf("lock tenant memberships: %w", err)
+		}
 		actorRole, err := actorTenantRoleTx(tx, principal)
 		if err != nil {
 			return err

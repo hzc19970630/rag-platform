@@ -335,12 +335,13 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 		var rows []struct {
 			ResourceID        string `gorm:"column:resource_id"`
 			DocumentID        string `gorm:"column:document_id"`
+			KnowledgeBaseID   string `gorm:"column:knowledge_base_id"`
 			FolderID          string `gorm:"column:folder_id"`
 			SourceACLEnforced bool   `gorm:"column:source_acl_enforced"`
 		}
 		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
 			return tx.Table("chunks c").
-				Select("c.id AS resource_id, d.id AS document_id, COALESCE(d.folder_id, '') AS folder_id, d.source_acl_enforced AS source_acl_enforced").
+				Select("c.id AS resource_id, d.id AS document_id, d.knowledge_base_id AS knowledge_base_id, COALESCE(d.folder_id, '') AS folder_id, d.source_acl_enforced AS source_acl_enforced").
 				Joins("JOIN document_versions dv ON dv.id = c.document_version_id").
 				Joins("JOIN documents d ON d.id = dv.document_id").
 				Where("c.tenant_id = ? AND dv.tenant_id = ? AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = c.document_version_id AND c.id IN ?",
@@ -351,6 +352,7 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 		}
 		for _, row := range rows {
 			chunkMeta[row.ResourceID] = ResourceAccessMeta{
+				KnowledgeBaseID:   row.KnowledgeBaseID,
 				FolderID:          row.FolderID,
 				SourceACLEnforced: row.SourceACLEnforced,
 			}
@@ -366,13 +368,14 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 	if len(documentIDs) > 0 && s.hasTable("documents", &models.Document{}) {
 		var rows []struct {
 			ResourceID        string `gorm:"column:resource_id"`
+			KnowledgeBaseID   string `gorm:"column:knowledge_base_id"`
 			FolderID          string `gorm:"column:folder_id"`
 			SourceACLEnforced bool   `gorm:"column:source_acl_enforced"`
 		}
 		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
 			return tenantdb.MustScoped(tx, scope.TenantID).
 				Model(&models.Document{}).
-				Select("id AS resource_id, COALESCE(folder_id, '') AS folder_id, source_acl_enforced").
+				Select("id AS resource_id, knowledge_base_id AS knowledge_base_id, COALESCE(folder_id, '') AS folder_id, source_acl_enforced").
 				Where("deleted_at IS NULL AND id IN ?", documentIDs).
 				Scan(&rows).Error
 		}); err != nil {
@@ -380,6 +383,7 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 		}
 		for _, row := range rows {
 			docMeta[row.ResourceID] = ResourceAccessMeta{
+				KnowledgeBaseID:   row.KnowledgeBaseID,
 				FolderID:          row.FolderID,
 				SourceACLEnforced: row.SourceACLEnforced,
 			}

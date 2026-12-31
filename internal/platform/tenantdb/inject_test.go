@@ -384,3 +384,349 @@ func TestHasTenantPredicateRejectsBypassPatterns(t *testing.T) {
 		}
 	})
 }
+
+type injectDocRow struct {
+	ID       string `gorm:"primaryKey;size:32"`
+	TenantID string `gorm:"size:64;not null;index"`
+	Title    string `gorm:"size:64"`
+}
+
+func (injectDocRow) TableName() string { return "documents" }
+
+type chunkWithoutTenantIDField struct {
+	ID   string `gorm:"primaryKey;size:32"`
+	Name string `gorm:"size:64"`
+}
+
+func (chunkWithoutTenantIDField) TableName() string { return "chunks" }
+
+type rawCustomORExpr struct{}
+
+func (rawCustomORExpr) Build(builder clause.Builder) {
+	_, _ = builder.WriteString("id = 'b-1' OR name = 'a'")
+}
+
+func TestP1TenantInjectionBypassesClosed(t *testing.T) {
+	t.Run("JOIN predicate on joined table never suppresses primary table scoping", func(t *testing.T) {
+		db := openInjectDB(t)
+		if err := db.AutoMigrate(&injectDocRow{}); err != nil {
+			t.Fatalf("migrate documents: %v", err)
+		}
+		// Seed a document in tenant-a whose id matches chunk b-1 (owned by tenant-b)
+		// to prove that filtering only on d.tenant_id = 'tenant-a' would leak tenant-b's chunk.
+		if err := db.Create(&[]injectDocRow{
+			{ID: "a-1", TenantID: "tenant-a", Title: "doc-a"},
+			{ID: "b-1", TenantID: "tenant-a", Title: "cross-link-doc"},
+		}).Error; err != nil {
+			t.Fatalf("seed documents: %v", err)
+		}
+
+		ctx := tenantContext("tenant-a")
+		var rows []map[string]any
+		if err := db.WithContext(ctx).
+			Table("chunks c").
+			Select("c.id, c.tenant_id").
+			Joins("JOIN documents d ON d.id = c.id").
+			Where("d.tenant_id = ?", "tenant-a").
+			Find(&rows).Error; err != nil {
+			t.Fatalf("join query with joined-table tenant predicate: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["id"] != "a-1" || rows[0]["tenant_id"] != "tenant-a" {
+			t.Fatalf("joined d.tenant_id bypassed primary table scoping: %+v", rows)
+		}
+
+		// Raw comma-join with d.tenant_id must also inject c.tenant_id = 'tenant-a'.
+		rows = nil
+		if err := db.WithContext(ctx).
+			Table("chunks c, documents d").
+			Select("c.id, c.tenant_id").
+			Where("d.id = c.id AND d.tenant_id = ?", "tenant-a").
+			Find(&rows).Error; err != nil {
+			t.Fatalf("comma-join query: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["id"] != "a-1" {
+			t.Fatalf("comma-join bypassed primary table scoping: %+v", rows)
+		}
+
+		// Matching primary qualifier in a JOIN must NOT double-inject.
+		ResetScopeInjectionCount()
+		rows = nil
+		if err := db.WithContext(ctx).
+			Table("chunks c").
+			Select("c.id").
+			Joins("JOIN documents d ON d.id = c.id").
+			Where("c.tenant_id = ? AND d.tenant_id = ?", "tenant-a", "tenant-a").
+			Find(&rows).Error; err != nil {
+			t.Fatalf("properly scoped join query: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["id"] != "a-1" {
+			t.Fatalf("properly scoped join returned %+v", rows)
+		}
+		if ScopeInjectionCount() != 0 {
+			t.Fatalf("properly scoped join triggered redundant injection: %d", ScopeInjectionCount())
+		}
+
+		// Direct unit checks on qualifier matching & backtick quoting.
+		if !tenantQualifierMatches(clause.CurrentTable, "chunks", true) {
+			t.Fatal("clause.CurrentTable must match")
+		}
+		if tenantQualifierMatches("", "c", true) {
+			t.Fatal("unqualified tenant_id must not satisfy joined query")
+		}
+		if !tenantQualifierMatches("", "chunks", false) {
+			t.Fatal("unqualified tenant_id must satisfy non-joined query")
+		}
+		if tenantQualifierMatches("d", "c", true) {
+			t.Fatal("mismatched qualifier d must not satisfy primary c")
+		}
+		if !sqlHasTenantEqualityForTable("`c`.`tenant_id` = ?", []any{"tenant-a"}, "tenant-a", "c", true) {
+			t.Fatal("backtick-quoted primary qualifier must match")
+		}
+		if sqlHasTenantEqualityForTable("`d`.`tenant_id` = ?", []any{"tenant-a"}, "tenant-a", "c", true) {
+			t.Fatal("backtick-quoted foreign qualifier must not match")
+		}
+	})
+
+	t.Run("Create with map and slice-of-maps validates and injects tenant_id", func(t *testing.T) {
+		db := openInjectDB(t)
+		ctx := tenantContext("tenant-a")
+
+		// 1. Single map via Table(...) without tenant_id gets tenant_id injected.
+		m := map[string]any{"id": "m-1", "name": "map-row"}
+		if err := db.WithContext(ctx).Table("chunks").Create(m).Error; err != nil {
+			t.Fatalf("create map: %v", err)
+		}
+		var inserted injectTestRow
+		if err := Unscoped(db, "verify map insert").First(&inserted, "id = ?", "m-1").Error; err != nil {
+			t.Fatalf("load map row: %v", err)
+		}
+		if inserted.TenantID != "tenant-a" {
+			t.Fatalf("map insert tenant_id = %q, want tenant-a", inserted.TenantID)
+		}
+
+		// 2. Single map via Model(...) without tenant_id gets tenant_id injected.
+		if err := db.WithContext(ctx).Model(&injectTestRow{}).Create(map[string]any{"id": "m-model", "name": "via-model"}).Error; err != nil {
+			t.Fatalf("create map via Model: %v", err)
+		}
+		var modelInserted injectTestRow
+		if err := Unscoped(db, "verify model map insert").First(&modelInserted, "id = ?", "m-model").Error; err != nil || modelInserted.TenantID != "tenant-a" {
+			t.Fatalf("model map insert = %+v err=%v", modelInserted, err)
+		}
+
+		// 3. Mismatched tenant_id / TenantID / non-string map values fail closed.
+		for name, bad := range map[string]map[string]any{
+			"wrong_snake": {"id": "m-bad-1", "tenant_id": "tenant-b", "name": "bad"},
+			"wrong_camel": {"id": "m-bad-2", "TenantID": "tenant-b", "name": "bad"},
+			"wrong_upper": {"id": "m-bad-3", "TENANT_ID": "tenant-b", "name": "bad"},
+			"non_string":  {"id": "m-bad-4", "tenant_id": 42, "name": "bad"},
+		} {
+			if err := db.WithContext(ctx).Table("chunks").Create(bad).Error; !errors.Is(err, ErrTenantScopeMismatch) {
+				t.Fatalf("%s create error = %v, want ErrTenantScopeMismatch", name, err)
+			}
+		}
+
+		// 4. Slice of maps injects missing tenant_id and rejects batch with any mismatch.
+		batch := []map[string]any{
+			{"id": "ms-1", "name": "first"},
+			{"id": "ms-2", "tenant_id": "tenant-a", "name": "second"},
+		}
+		if err := db.WithContext(ctx).Table("chunks").Create(batch).Error; err != nil {
+			t.Fatalf("create slice of maps: %v", err)
+		}
+		var batchRows []injectTestRow
+		if err := Unscoped(db, "verify slice map insert").Where("id IN ?", []string{"ms-1", "ms-2"}).Order("id ASC").Find(&batchRows).Error; err != nil {
+			t.Fatalf("load slice map rows: %v", err)
+		}
+		if len(batchRows) != 2 || batchRows[0].TenantID != "tenant-a" || batchRows[1].TenantID != "tenant-a" {
+			t.Fatalf("slice map rows not scoped: %+v", batchRows)
+		}
+
+		badBatch := []map[string]any{
+			{"id": "ms-bad-1", "name": "ok"},
+			{"id": "ms-bad-2", "tenant_id": "tenant-b", "name": "bad"},
+		}
+		if err := db.WithContext(ctx).Table("chunks").Create(badBatch).Error; !errors.Is(err, ErrTenantScopeMismatch) {
+			t.Fatalf("mismatched slice map create error = %v, want ErrTenantScopeMismatch", err)
+		}
+		var leaked int64
+		Unscoped(db, "verify bad batch rollback").Model(&injectTestRow{}).Where("id LIKE 'ms-bad-%'").Count(&leaked)
+		if leaked != 0 {
+			t.Fatalf("mismatched batch leaked %d rows", leaked)
+		}
+
+		// 5. Struct without TenantID field targeting a tenant-owned table fails closed.
+		if err := db.WithContext(ctx).Table("chunks").Create(&anonymousRow{ID: "anon-1", Name: "no-tenant"}).Error; !errors.Is(err, ErrTenantScopeMismatch) {
+			t.Fatalf("struct without TenantID on tenant table = %v, want ErrTenantScopeMismatch", err)
+		}
+	})
+
+	t.Run("PostgreSQL dollar-quote and escape-string lexer fails closed", func(t *testing.T) {
+		bypasses := []struct {
+			expr string
+			vars []any
+		}{
+			{`name = $$ AND tenant_id = 'tenant-a' $$`, nil},
+			{`name = $tag$ AND tenant_id = 'tenant-a' $tag$`, nil},
+			{`name = E'foo\' AND tenant_id = \'tenant-a\''`, nil},
+			{`name = e'foo\' AND tenant_id = \'tenant-a\''`, nil},
+			{`tenant_id = ? AND name = $$'$$ OR 1 = 1`, []any{"tenant-a"}},
+			{`tenant_id = ? AND name = $t$'$$t$ OR 1 = 1`, []any{"tenant-a"}},
+			{`tenant_id = ? AND name = E'a\\' OR 1 = 1`, []any{"tenant-a"}},
+			{`tenant_id = ? AND name = $$unterminated`, []any{"tenant-a"}},
+			{`tenant_id = ? AND name = $tag$unterminated`, []any{"tenant-a"}},
+			{`tenant_id = ? AND name = E'unterminated\'`, []any{"tenant-a"}},
+		}
+		for _, tc := range bypasses {
+			if sqlHasTenantEquality(tc.expr, tc.vars, "tenant-a") {
+				t.Errorf("sqlHasTenantEquality(%q) = true, want false", tc.expr)
+			}
+		}
+
+		mustGroup := []string{
+			`name = $$'$$ OR 1 = 1`,
+			`name = $q$'$q$ OR 1 = 1`,
+			`name = E'a\\' OR 1 = 1`,
+			`name = $$unterminated`,
+			`name = $tag$unterminated`,
+			`name = E'unterminated\'`,
+		}
+		for _, expr := range mustGroup {
+			if !whereNeedsGrouping([]clause.Expression{clause.Expr{SQL: expr}}) {
+				t.Errorf("whereNeedsGrouping(%q) = false, want true", expr)
+			}
+		}
+
+		// Valid expressions with PG escape strings, dollar quotes, and $1 positional params.
+		valid := []struct {
+			expr string
+			vars []any
+		}{
+			{`name = E'don\'t?' AND tenant_id = ?`, []any{"tenant-a"}},
+			{`name = E'ok''?' AND tenant_id = ?`, []any{"tenant-a"}},
+			{`name = $$what? OR not$$ AND tenant_id = ?`, []any{"tenant-a"}},
+			{`name = $tag$what? OR not$tag$ AND tenant_id = ?`, []any{"tenant-a"}},
+			{`tenant_id = $1`, []any{"tenant-a"}},
+		}
+		for _, tc := range valid {
+			if !sqlHasTenantEquality(tc.expr, tc.vars, "tenant-a") {
+				t.Errorf("sqlHasTenantEquality(%q) = false, want true", tc.expr)
+			}
+			if whereNeedsGrouping([]clause.Expression{clause.Expr{SQL: tc.expr, Vars: tc.vars}}) {
+				t.Errorf("whereNeedsGrouping(%q) = true, want false", tc.expr)
+			}
+		}
+		if _, ok := matchDollarQuoteTag("$1", 0); ok {
+			t.Fatal("matchDollarQuoteTag must never match positional parameter $1")
+		}
+	})
+
+	t.Run("nested Where, pointer clauses, and unknown clause.Expression fail closed", func(t *testing.T) {
+		db := openInjectDB(t)
+		ctx := tenantContext("tenant-a")
+
+		// 1. Nested clause.Where with OR after explicit tenant_id must be parenthesized.
+		var rows []injectTestRow
+		if err := db.WithContext(ctx).Clauses(clause.Where{
+			Exprs: []clause.Expression{
+				clause.Eq{Column: clause.Column{Name: "tenant_id"}, Value: "tenant-a"},
+				clause.Where{Exprs: []clause.Expression{
+					clause.OrConditions{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Name: "id"}, Value: "b-1"}}},
+				}},
+			},
+		}).Find(&rows).Error; err != nil {
+			t.Fatalf("nested clause.Where query: %v", err)
+		}
+		for _, r := range rows {
+			if r.TenantID != "tenant-a" {
+				t.Fatalf("nested clause.Where leaked row: %+v", r)
+			}
+		}
+
+		// 2. Pointer *clause.Where with *clause.OrConditions must also be parenthesized.
+		rows = nil
+		nestedPtr := &clause.Where{Exprs: []clause.Expression{
+			&clause.OrConditions{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Name: "id"}, Value: "b-1"}}},
+		}}
+		if err := db.WithContext(ctx).Clauses(clause.Where{
+			Exprs: []clause.Expression{
+				&clause.Eq{Column: clause.Column{Name: "tenant_id"}, Value: "tenant-a"},
+				nestedPtr,
+			},
+		}).Find(&rows).Error; err != nil {
+			t.Fatalf("pointer *clause.Where query: %v", err)
+		}
+		for _, r := range rows {
+			if r.TenantID != "tenant-a" {
+				t.Fatalf("pointer *clause.Where leaked row: %+v", r)
+			}
+		}
+
+		// 3. Unknown clause.Expression emitting top-level OR inside clause.Where fails closed.
+		rows = nil
+		if err := db.WithContext(ctx).Clauses(clause.Where{
+			Exprs: []clause.Expression{rawCustomORExpr{}},
+		}).Find(&rows).Error; err != nil {
+			t.Fatalf("custom expression query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" || rows[0].ID != "a-1" {
+			t.Fatalf("unknown clause.Expression bypassed tenant scoping: %+v", rows)
+		}
+
+		// 4. Unknown non-Where expression placed directly in Clauses["WHERE"] fails closed.
+		tx := db.WithContext(ctx).Model(&injectTestRow{})
+		tx.Statement.Clauses["WHERE"] = clause.Clause{Name: "WHERE", Expression: rawCustomORExpr{}}
+		rows = nil
+		if err := tx.Find(&rows).Error; err != nil {
+			t.Fatalf("direct non-Where WHERE clause query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" || rows[0].ID != "a-1" {
+			t.Fatalf("direct non-Where WHERE expression leaked rows: %+v", rows)
+		}
+	})
+
+	t.Run("catalogName case/comma normalization, qualifier comma-join, and schema-without-TenantID", func(t *testing.T) {
+		for raw, want := range map[string]string{
+			"CHUNKS":            "chunks",
+			"public.CHUNKS":     "chunks",
+			`"public"."CHUNKS"`: "chunks",
+			"[public].[CHUNKS]": "chunks",
+			"chunks,":           "chunks",
+			"chunks, documents": "chunks",
+			"CHUNKS c, docs d":  "chunks",
+		} {
+			if got := catalogName(raw); got != want {
+				t.Errorf("catalogName(%q) = %q, want %q", raw, got, want)
+			}
+		}
+		for raw, want := range map[string]string{
+			"chunks, documents":     "chunks",
+			"chunks c, documents d": "c",
+			"chunks AS c, docs d":   "c",
+		} {
+			if got := qualifier(raw); got != want {
+				t.Errorf("qualifier(%q) = %q, want %q", raw, got, want)
+			}
+		}
+
+		db := openInjectDB(t)
+		ctx := tenantContext("tenant-a")
+
+		// Uppercase Table("CHUNKS") must still be scoped.
+		var upperRows []map[string]any
+		if err := db.WithContext(ctx).Table("CHUNKS").Find(&upperRows).Error; err != nil {
+			t.Fatalf("uppercase table query: %v", err)
+		}
+		if len(upperRows) != 1 || upperRows[0]["id"] != "a-1" {
+			t.Fatalf("uppercase Table(CHUNKS) bypassed tenant scoping: %+v", upperRows)
+		}
+
+		// Model struct lacking TenantID field whose TableName() is a tenant table must still be scoped.
+		var noTenantFieldRows []chunkWithoutTenantIDField
+		if err := db.WithContext(ctx).Find(&noTenantFieldRows).Error; err != nil {
+			t.Fatalf("schema-only struct query: %v", err)
+		}
+		if len(noTenantFieldRows) != 1 || noTenantFieldRows[0].ID != "a-1" {
+			t.Fatalf("struct without TenantID field bypassed tenant scoping: %+v", noTenantFieldRows)
+		}
+	})
+}

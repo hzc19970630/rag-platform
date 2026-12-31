@@ -27,6 +27,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/outbox"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
+	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
 )
 
 func main() {
@@ -144,19 +145,22 @@ func runWorker() error {
 			resolver = application.Models.ResolveVisionModel
 			chainResolver = application.Models.ResolveVisionChain
 		}
+		ocrOpts := ingestion.VisionOCRTranscriberOptions{
+			DB:                application.DB,
+			Chatter:           application.Chatter,
+			Model:             strings.TrimSpace(cfg.Chat.OCRVisionModel),
+			ModelResolver:     resolver,
+			ChainResolver:     chainResolver,
+			OfflineRecognizer: application.Docreader,
+			OfflineEngine:     cfg.Chat.OCROfflineEngine,
+			OfflineLanguages:  cfg.Chat.OCROfflineLanguages,
+			PageTimeout:       time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
+		}
+		if application.Models != nil {
+			ocrOpts.Governance = application.Models
+		}
 		pipeline.SetOCR(
-			ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
-				DB:                application.DB,
-				Chatter:           application.Chatter,
-				Model:             strings.TrimSpace(cfg.Chat.OCRVisionModel),
-				ModelResolver:     resolver,
-				ChainResolver:     chainResolver,
-				Governance:        application.Models,
-				OfflineRecognizer: application.Docreader,
-				OfflineEngine:     cfg.Chat.OCROfflineEngine,
-				OfflineLanguages:  cfg.Chat.OCROfflineLanguages,
-				PageTimeout:       time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
-			}),
+			ingestion.NewVisionOCRTranscriber(ocrOpts),
 			time.Duration(cfg.Chat.OCRDocumentTimeoutSec)*time.Second,
 		)
 		logger.Info("ocr_transcriber_ready",
@@ -323,28 +327,16 @@ const (
 	maintenanceSubtaskTimeout = 30 * time.Second
 )
 
-// buildDefaultChunker defaults to structure- and token-aware chunking unless
-// the operator explicitly configured legacy rune-window mode via CHUNK_STRATEGY.
+// buildDefaultChunker delegates directly to app.ChunkerForPolicy so worker
+// startup logging and per-KB TenantChunkingResolver never diverge.
 func buildDefaultChunker(cfg config.Config) (ingestion.Chunker, string) {
-	strategy := strings.ToLower(strings.TrimSpace(cfg.Chunk.Strategy))
-	explicitStrategy := cfg.ChunkEnvKeys != nil && cfg.ChunkEnvKeys["strategy"]
-	if strategy == "rune" || (explicitStrategy && strategy == ingestion.StrategyMarkerAwareWindow) {
-		c := ingestion.NewRuneChunker(ingestion.RuneChunkerOptions{
-			Size:    cfg.Chunk.Size,
-			Overlap: cfg.Chunk.Overlap,
-			Markers: cfg.Chunk.Markers,
-			MinSize: cfg.Chunk.MinSize,
-		})
-		return c, c.Strategy()
-	}
-	c := ingestion.NewTokenAwareChunker(ingestion.TokenAwareChunkerOptions{
-		ChunkSize:    cfg.Chunk.Size,
-		OverlapRunes: cfg.Chunk.Overlap,
-		MinRunes:     cfg.Chunk.MinSize,
-		Markers:      cfg.Chunk.Markers,
-		Strategy:     strategy,
+	return app.ChunkerForPolicy(tenantconfig.ChunkPolicy{
+		Strategy: cfg.Chunk.Strategy,
+		Size:     cfg.Chunk.Size,
+		Overlap:  cfg.Chunk.Overlap,
+		MinSize:  cfg.Chunk.MinSize,
+		Markers:  cfg.Chunk.Markers,
 	})
-	return c, c.Strategy()
 }
 
 func maintenanceTickTimeout(interval time.Duration) time.Duration {

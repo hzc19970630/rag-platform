@@ -57,6 +57,7 @@ type Service struct {
 	toolCalls         int
 	toolTimeout       time.Duration
 	dlp               DLPGuard
+	legalHold         LegalHoldGuard
 	cancelMu          sync.Mutex
 	activeCancels     map[string][]*activeCancelEntry
 	cancelSeq         atomic.Uint64
@@ -65,6 +66,8 @@ type Service struct {
 	cancelLifecycleMu sync.Mutex
 	cancelSubCancel   context.CancelFunc
 	cancelSubDone     chan struct{}
+	redisBackoffUntil atomic.Int64
+	redisBackoffTTL   time.Duration
 }
 
 // DLPGuard optionally applies tenant/KB PII masking or blocking on chat
@@ -84,6 +87,16 @@ type DLPOutputPolicyChecker interface {
 
 func (s *Service) SetDLPGuard(guard DLPGuard) {
 	s.dlp = guard
+}
+
+func (s *Service) SetLegalHoldGuard(guard LegalHoldGuard) {
+	if s == nil {
+		return
+	}
+	s.legalHold = guard
+	if setter, ok := s.sessions.(interface{ SetLegalHoldGuard(LegalHoldGuard) }); ok {
+		setter.SetLegalHoldGuard(guard)
+	}
 }
 
 // TableFallback answers one table question deterministically when the bound

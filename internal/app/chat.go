@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -17,14 +18,18 @@ func NewChatter(cfg config.Config) (conversation.Chatter, error) {
 	case "local":
 		return llm.NewLocalChatter(), nil
 	case "remote":
-		return llm.NewRemoteChatter(llm.RemoteChatterOptions{
+		opts := llm.RemoteChatterOptions{
 			BaseURL:   cfg.Chat.BaseURL,
 			APIKey:    cfg.Chat.APIKey,
 			Model:     cfg.Chat.Model,
 			MaxTokens: cfg.Chat.MaxTokens,
 			Timeout:   time.Duration(cfg.Chat.TimeoutSec) * time.Second,
 			HealthURL: cfg.Chat.HealthURL,
-		})
+		}
+		if visionModel := strings.TrimSpace(cfg.Chat.OCRVisionModel); visionModel != "" {
+			opts.VisionModels = []string{visionModel}
+		}
+		return llm.NewRemoteChatter(opts)
 	default:
 		return nil, fmt.Errorf("unsupported CHAT_SOURCE %q", cfg.Chat.Source)
 	}

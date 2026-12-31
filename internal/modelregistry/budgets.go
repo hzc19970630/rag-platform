@@ -2,6 +2,8 @@ package modelregistry
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -24,10 +26,19 @@ var (
 	// In-flight hard-cap reservation defaults bound concurrent burst overshoot
 	// between CheckBudget and RecordUsage. Package-level vars allow deterministic
 	// concurrency and TTL regression tests.
-	budgetReservationTokens  int64 = 1000
-	budgetReservationCostUSD       = 0.01
-	budgetReservationTTL           = 2 * time.Minute
-	maxBudgetReservationKeys       = 4096
+	budgetReservationTokens         int64 = 1000
+	budgetReservationCostUSD              = 0.01
+	budgetReservationTTL                  = 2 * time.Minute
+	budgetAnonReservationMaxTTL           = 30 * time.Second
+	maxBudgetReservationKeys              = 4096
+	budgetStoreTimeout                    = 500 * time.Millisecond
+	budgetStoreBackoff                    = 5 * time.Second
+	costBudgetPolicyCacheTTL              = 30 * time.Second
+	maxCostBudgetPolicyCacheEntries       = 4096
+
+	// ErrBudgetStoreUnavailable is returned when BudgetStoreFailClosed is true
+	// and the shared reservation store fails or is in cooldown under a hard cap.
+	ErrBudgetStoreUnavailable = errors.New("service_unavailable: budget reservation store is unavailable")
 )
 
 const (
@@ -88,10 +99,13 @@ type BudgetAlert struct {
 }
 
 // BudgetCheckResult reports the pre-flight evaluation of applicable policies.
+// ReservationID carries the effective request/reservation identifier held for
+// this call (including synthesized anonymous IDs when callers omit requestID).
 type BudgetCheckResult struct {
-	Status  string
-	Warning bool
-	Alerts  []BudgetAlert
+	Status        string
+	Warning       bool
+	Alerts        []BudgetAlert
+	ReservationID string
 }
 
 // UsageRecordInput records one executed model call into model_usage_events.
@@ -108,6 +122,9 @@ type UsageRecordInput struct {
 	RequestID        string
 	ActorID          string
 	CreatedAt        time.Time
+	// KeepReservation retains the caller's in-flight budget reservation after
+	// recording intermediate usage (for example between multi-turn tool rounds).
+	KeepReservation bool
 }
 
 // UsageTotals aggregates tokens, estimated USD cost, request counts and fallbacks.
@@ -303,7 +320,8 @@ func (r *Registry) UpsertBudgetPolicy(ctx context.Context, tenantID string, acto
 	if err != nil {
 		return BudgetPolicy{}, err
 	}
-	if !saved.Enabled {
+	r.invalidateBudgetPolicyFlagsCache(tenantID)
+	if !saved.Enabled || !hasHardLimit(saved) {
 		r.clearBudgetReservations(ctx, tenantID, kbID)
 	}
 	return budgetPolicyView(saved, kbName), nil
@@ -346,6 +364,7 @@ func (r *Registry) DeleteBudgetPolicy(ctx context.Context, tenantID string, acto
 		}).Error
 	})
 	if err == nil {
+		r.invalidateBudgetPolicyFlagsCache(tenantID)
 		r.clearBudgetReservations(ctx, tenantID, kbID)
 	}
 	return err
@@ -381,10 +400,255 @@ func (r *Registry) ReleaseBudgetReservation(ctx context.Context, tenantID, knowl
 		return
 	}
 	kbID := strings.TrimSpace(knowledgeBaseID)
+	now := r.now().UTC()
+	r.releaseLocalBudgetReservation(tenantID, kbID, reqID, now)
+	r.releaseStoreBudgetReservation(ctx, tenantID, kbID, reqID, now)
+}
+
+func budgetStoreCallContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := budgetStoreTimeout
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (r *Registry) budgetStoreInBackoff(now time.Time) bool {
+	until := r.budgetStoreBackoffUntil.Load()
+	return until > 0 && now.UnixNano() < until
+}
+
+func (r *Registry) noteBudgetStoreFailure(now time.Time, op string) {
+	backoff := budgetStoreBackoff
+	if backoff <= 0 {
+		backoff = 5 * time.Second
+	}
+	r.budgetStoreBackoffUntil.Store(now.Add(backoff).UnixNano())
+	if r.metrics != nil {
+		r.metrics.Inc("model_budget_store_fallback_total", metrics.Labels("operation", op))
+	}
+}
+
+func (r *Registry) noteBudgetStoreSuccess() {
+	if r.budgetStoreBackoffUntil.Load() != 0 {
+		r.budgetStoreBackoffUntil.Store(0)
+	}
+}
+
+func (r *Registry) newAnonymousReservationID(now time.Time) string {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err == nil {
+		return "anon:" + hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("anon:%d", now.UTC().UnixNano())
+}
+
+func (r *Registry) resolveReservationIdentity(tenantID, kbID, operation, requestID string, now time.Time) (reqID string, ttl time.Duration) {
+	ttl = budgetReservationTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Minute
+	}
+	reqID = strings.TrimSpace(requestID)
+	if reqID != "" {
+		return reqID, ttl
+	}
+	reqID = r.newAnonymousReservationID(now)
+	maxAnon := budgetAnonReservationMaxTTL
+	if maxAnon <= 0 {
+		maxAnon = 30 * time.Second
+	}
+	if ttl > maxAnon {
+		ttl = maxAnon
+	}
+	slog.Warn("budget_check_missing_request_id",
+		"tenant_id", tenantID,
+		"knowledge_base_id", kbID,
+		"operation", strings.TrimSpace(operation),
+		"reservation_id", reqID,
+		"ttl_seconds", int(ttl.Seconds()),
+	)
+	return reqID, ttl
+}
+
+type budgetSnapshot struct {
+	activePolicies []models.ModelBudgetPolicy
+	usage          dualScopeUsage
+	tenantPolicy   *models.ModelBudgetPolicy
+	kbPolicy       *models.ModelBudgetPolicy
+	tenantResAmt   scopeReservationAmount
+	kbResAmt       scopeReservationAmount
+}
+
+func (s budgetSnapshot) hasHardCap() bool {
+	return (s.tenantPolicy != nil && s.tenantResAmt.active()) || (s.kbPolicy != nil && s.kbResAmt.active())
+}
+
+func (r *Registry) loadBudgetSnapshot(ctx context.Context, tenantID, kbID string, now time.Time, warningsOnly bool) (budgetSnapshot, error) {
+	scopes := []string{""}
+	if kbID != "" {
+		scopes = append(scopes, kbID)
+	}
+	dayStart, monthStart := utcWindowStarts(now)
+	var snap budgetSnapshot
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		var policies []models.ModelBudgetPolicy
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Where("enabled = ? AND knowledge_base_id IN ?", true, scopes).
+			Find(&policies).Error; err != nil {
+			return fmt.Errorf("load model budget policies: %w", err)
+		}
+		needTenant, needKB, needMonthly := false, false, false
+		for _, policy := range policies {
+			if warningsOnly {
+				if !r.hasUnwarnedWarningThreshold(tenantID, policy, now) {
+					continue
+				}
+				if policy.MonthlyTokenWarn > 0 || policy.MonthlyCostWarnUSD > 0 {
+					needMonthly = true
+				}
+			} else {
+				if !hasAnyThreshold(policy) {
+					continue
+				}
+				if hasMonthlyThreshold(policy) {
+					needMonthly = true
+				}
+				if hasHardLimit(policy) {
+					amt := reservationAmountForPolicy(policy)
+					if policy.KnowledgeBaseID == "" {
+						pCopy := policy
+						snap.tenantPolicy = &pCopy
+						snap.tenantResAmt = amt
+					} else if kbID != "" {
+						pCopy := policy
+						snap.kbPolicy = &pCopy
+						snap.kbResAmt = amt
+					}
+				}
+			}
+			snap.activePolicies = append(snap.activePolicies, policy)
+			if policy.KnowledgeBaseID == "" {
+				needTenant = true
+			} else {
+				needKB = true
+			}
+		}
+		if len(snap.activePolicies) == 0 {
+			return nil
+		}
+		usage, err := sumPolicyUsage(tx, tenantID, kbID, dayStart, monthStart, needTenant, needKB, needMonthly)
+		if err != nil {
+			return err
+		}
+		snap.usage = usage
+		return nil
+	})
+	if err != nil {
+		return budgetSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func evaluateSnapshotWithPending(snap budgetSnapshot, pendingTenantTok, pendingKBTok int64, pendingTenantCost, pendingKBCost float64) ([]BudgetAlert, *BudgetAlert) {
+	var alerts []BudgetAlert
+	var blockedAlert *BudgetAlert
+	for _, policy := range snap.activePolicies {
+		var dTokens, mTokens, pendTokens int64
+		var dCost, mCost, pendCost float64
+		if policy.KnowledgeBaseID == "" {
+			dTokens, mTokens = snap.usage.TenantDailyTokens, snap.usage.TenantMonthlyTokens
+			dCost, mCost = snap.usage.TenantDailyCost, snap.usage.TenantMonthlyCost
+			pendTokens, pendCost = pendingTenantTok, pendingTenantCost
+		} else {
+			dTokens, mTokens = snap.usage.KBDailyTokens, snap.usage.KBMonthlyTokens
+			dCost, mCost = snap.usage.KBDailyCost, snap.usage.KBMonthlyCost
+			pendTokens, pendCost = pendingKBTok, pendingKBCost
+		}
+		status, scopeAlerts := evaluatePolicyWithPending(policy, dTokens, mTokens, dCost, mCost, pendTokens, pendCost)
+		alerts = append(alerts, scopeAlerts...)
+		if status == BudgetStatusExceeded && blockedAlert == nil {
+			for index := range scopeAlerts {
+				if scopeAlerts[index].Level == BudgetStatusExceeded {
+					copyAlert := scopeAlerts[index]
+					blockedAlert = &copyAlert
+					break
+				}
+			}
+		}
+	}
+	return alerts, blockedAlert
+}
+
+func collectDBWarningAlerts(snap budgetSnapshot) []BudgetAlert {
+	var alerts []BudgetAlert
+	for _, p := range snap.activePolicies {
+		var dTokens, mTokens int64
+		var dCost, mCost float64
+		if p.KnowledgeBaseID == "" {
+			dTokens, mTokens = snap.usage.TenantDailyTokens, snap.usage.TenantMonthlyTokens
+			dCost, mCost = snap.usage.TenantDailyCost, snap.usage.TenantMonthlyCost
+		} else {
+			dTokens, mTokens = snap.usage.KBDailyTokens, snap.usage.KBMonthlyTokens
+			dCost, mCost = snap.usage.KBDailyCost, snap.usage.KBMonthlyCost
+		}
+		_, scopeAlerts := evaluatePolicyWithPending(p, dTokens, mTokens, dCost, mCost, 0, 0)
+		for _, a := range scopeAlerts {
+			if a.Level == BudgetStatusWarning {
+				alerts = append(alerts, a)
+			}
+		}
+	}
+	return alerts
+}
+
+func (r *Registry) evaluateAndReserveLocalSnapshot(
+	snap budgetSnapshot,
+	tenantID, kbID, operation, reqID string,
+	ttl time.Duration,
+	now time.Time,
+	reserve bool,
+) ([]BudgetAlert, *BudgetAlert, string) {
 	lock := r.budgetLock(tenantID)
 	lock.Lock()
-	r.releaseBudgetReservation(ctx, tenantID, kbID, reqID, r.now().UTC())
-	lock.Unlock()
+	defer lock.Unlock()
+
+	excludeReq := ""
+	if reserve {
+		excludeReq = strings.TrimSpace(reqID)
+	}
+	var pendingTenantTok, pendingKBTok int64
+	var pendingTenantCost, pendingKBCost float64
+	if snap.tenantPolicy != nil && snap.tenantResAmt.active() {
+		pendingTenantTok, pendingTenantCost = r.localPendingBudgetUsage(tenantID, "", excludeReq, now)
+	}
+	if snap.kbPolicy != nil && snap.kbResAmt.active() && kbID != "" {
+		pendingKBTok, pendingKBCost = r.localPendingBudgetUsage(tenantID, kbID, excludeReq, now)
+	}
+	alerts, blockedAlert := evaluateSnapshotWithPending(snap, pendingTenantTok, pendingKBTok, pendingTenantCost, pendingKBCost)
+	if !reserve || blockedAlert != nil || !snap.hasHardCap() {
+		return alerts, blockedAlert, ""
+	}
+	r.reserveLocalBudget(tenantID, kbID, operation, reqID, ttl, now, snap.tenantResAmt, snap.kbResAmt)
+	return alerts, nil, reqID
+}
+
+func (r *Registry) rollbackTenantStoreReservation(ctx context.Context, store BudgetReservationStore, tenantID, kbID, reqID string) {
+	if store == nil || strings.TrimSpace(reqID) == "" {
+		return
+	}
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budgetStoreTimeout)
+	defer cancel()
+	if err := store.Release(rollbackCtx, tenantID, "", reqID); err != nil {
+		slog.Warn("budget_reservation_tenant_rollback_failed",
+			"tenant_id", tenantID,
+			"knowledge_base_id", kbID,
+			"request_id", reqID,
+			"error", err,
+		)
+	}
 }
 
 func (r *Registry) checkBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string, reserve bool) (BudgetCheckResult, error) {
@@ -399,35 +663,187 @@ func (r *Registry) checkBudget(ctx context.Context, tenantID, knowledgeBaseID, o
 	now := r.now().UTC()
 
 	var (
-		alerts       []BudgetAlert
-		blockedAlert *BudgetAlert
-		err          error
+		alerts        []BudgetAlert
+		blockedAlert  *BudgetAlert
+		reservationID string
+		err           error
 	)
-	if reserve {
-		if atomicStore, ok := r.activeBudgetStore().(AtomicBudgetReservationStore); ok {
-			var handled bool
-			alerts, blockedAlert, handled, err = r.checkAndReserveAtomic(ctx, atomicStore, tenantID, kbID, operation, requestID, now)
-			if err != nil {
-				return BudgetCheckResult{}, err
+
+	store := r.activeBudgetStore()
+	if store == nil {
+		// In-process local mode: serialize DB read + local pending + local reserve
+		// under the tenant mutex (zero network I/O outside DB).
+		lock := r.budgetLock(tenantID)
+		lock.Lock()
+		snap, snapErr := r.loadBudgetSnapshot(ctx, tenantID, kbID, now, false)
+		if snapErr != nil {
+			lock.Unlock()
+			return BudgetCheckResult{}, snapErr
+		}
+		if len(snap.activePolicies) > 0 {
+			excludeReq := ""
+			if reserve {
+				excludeReq = strings.TrimSpace(requestID)
 			}
-			if handled {
+			var pendingTenantTok, pendingKBTok int64
+			var pendingTenantCost, pendingKBCost float64
+			if snap.tenantPolicy != nil && snap.tenantResAmt.active() {
+				pendingTenantTok, pendingTenantCost = r.localPendingBudgetUsage(tenantID, "", excludeReq, now)
+			}
+			if snap.kbPolicy != nil && snap.kbResAmt.active() && kbID != "" {
+				pendingKBTok, pendingKBCost = r.localPendingBudgetUsage(tenantID, kbID, excludeReq, now)
+			}
+			alerts, blockedAlert = evaluateSnapshotWithPending(snap, pendingTenantTok, pendingKBTok, pendingTenantCost, pendingKBCost)
+			if reserve && blockedAlert == nil && snap.hasHardCap() {
+				reqID, ttl := r.resolveReservationIdentity(tenantID, kbID, operation, requestID, now)
+				r.reserveLocalBudget(tenantID, kbID, operation, reqID, ttl, now, snap.tenantResAmt, snap.kbResAmt)
+				reservationID = reqID
+			}
+		}
+		lock.Unlock()
+	} else {
+		// Shared-store mode: load DB snapshot ONCE outside any process mutex so
+		// neither PG nor Redis I/O ever runs while holding r.budgetLock.
+		snap, snapErr := r.loadBudgetSnapshot(ctx, tenantID, kbID, now, false)
+		if snapErr != nil {
+			return BudgetCheckResult{}, snapErr
+		}
+		if len(snap.activePolicies) == 0 {
+			return BudgetCheckResult{Status: BudgetStatusOK}, nil
+		}
+		// Fast-fail if persisted DB usage alone already breaches a hard limit.
+		dbAlerts, dbBlocked := evaluateSnapshotWithPending(snap, 0, 0, 0, 0)
+		if dbBlocked != nil {
+			alerts, blockedAlert = dbAlerts, dbBlocked
+			goto finalize
+		}
+		if !snap.hasHardCap() {
+			alerts = collectDBWarningAlerts(snap)
+			goto finalize
+		}
+
+		var reqID string
+		var ttl time.Duration
+		if reserve {
+			reqID, ttl = r.resolveReservationIdentity(tenantID, kbID, operation, requestID, now)
+		}
+
+		if r.budgetStoreInBackoff(now) {
+			if r.metrics != nil {
+				r.metrics.Inc("model_budget_store_fallback_total", metrics.Labels("operation", "backoff"))
+			}
+			if r.budgetStoreFailClosed {
+				return BudgetCheckResult{}, ErrBudgetStoreUnavailable
+			}
+			alerts, blockedAlert, reservationID = r.evaluateAndReserveLocalSnapshot(snap, tenantID, kbID, operation, reqID, ttl, now, reserve)
+			goto finalize
+		}
+
+		if reserve {
+			if atomicStore, ok := store.(AtomicBudgetReservationStore); ok {
+				var handled bool
+				alerts, blockedAlert, handled = r.reserveWithAtomicStore(ctx, atomicStore, snap, tenantID, kbID, operation, reqID, ttl, now)
+				if handled {
+					if blockedAlert == nil {
+						reservationID = reqID
+					}
+					goto finalize
+				}
+				if r.budgetStoreFailClosed {
+					return BudgetCheckResult{}, ErrBudgetStoreUnavailable
+				}
+				// Reuse the already-loaded DB snapshot in local memory only:
+				// zero PG re-query and zero further Redis retries.
+				alerts, blockedAlert, reservationID = r.evaluateAndReserveLocalSnapshot(snap, tenantID, kbID, operation, reqID, ttl, now, reserve)
 				goto finalize
 			}
 		}
-	}
 
-	{
-		// Serialize hard-cap check + in-flight reservation per tenant for
-		// in-process or non-atomic stores so concurrent requests cannot all
-		// read below-cap DB usage and overshoot a hard limit.
-		lock := r.budgetLock(tenantID)
-		lock.Lock()
-		var tenantRes, kbRes scopeReservationAmount
-		alerts, blockedAlert, tenantRes, kbRes, err = r.evaluateScopedBudgets(ctx, tenantID, kbID, now, false)
-		if reserve && err == nil && blockedAlert == nil && (tenantRes.active() || kbRes.active()) {
-			r.reserveBudget(ctx, tenantID, kbID, operation, requestID, now, tenantRes, kbRes)
+		// Non-atomic BudgetReservationStore or CheckBudgetReadOnly: execute
+		// store calls outside r.budgetLock with bounded timeout.
+		excludeReq := ""
+		if reserve {
+			excludeReq = strings.TrimSpace(reqID)
 		}
-		lock.Unlock()
+		var pendingTenantTok, pendingKBTok int64
+		var pendingTenantCost, pendingKBCost float64
+		storeFailed := false
+		if snap.tenantPolicy != nil && snap.tenantResAmt.active() {
+			sCtx, cancel := budgetStoreCallContext(ctx)
+			tok, cost, pErr := pendingUsageFromStore(sCtx, store, tenantID, "", excludeReq, now)
+			cancel()
+			if pErr != nil {
+				r.noteBudgetStoreFailure(now, "pending_usage")
+				slog.Warn("budget_reservation_store_pending_fallback", "tenant_id", tenantID, "scope", "tenant", "error", pErr)
+				storeFailed = true
+			} else {
+				r.noteBudgetStoreSuccess()
+				pendingTenantTok, pendingTenantCost = tok, cost
+			}
+		}
+		if !storeFailed && snap.kbPolicy != nil && snap.kbResAmt.active() && kbID != "" {
+			sCtx, cancel := budgetStoreCallContext(ctx)
+			tok, cost, pErr := pendingUsageFromStore(sCtx, store, tenantID, kbID, excludeReq, now)
+			cancel()
+			if pErr != nil {
+				r.noteBudgetStoreFailure(now, "pending_usage")
+				slog.Warn("budget_reservation_store_pending_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", pErr)
+				storeFailed = true
+			} else {
+				r.noteBudgetStoreSuccess()
+				pendingKBTok, pendingKBCost = tok, cost
+			}
+		}
+		if storeFailed {
+			if r.budgetStoreFailClosed {
+				return BudgetCheckResult{}, ErrBudgetStoreUnavailable
+			}
+			alerts, blockedAlert, reservationID = r.evaluateAndReserveLocalSnapshot(snap, tenantID, kbID, operation, reqID, ttl, now, reserve)
+			goto finalize
+		}
+
+		alerts, blockedAlert = evaluateSnapshotWithPending(snap, pendingTenantTok, pendingKBTok, pendingTenantCost, pendingKBCost)
+		if reserve && blockedAlert == nil {
+			op := strings.TrimSpace(operation)
+			reservedTenant := false
+			reserveFailed := false
+			if snap.tenantPolicy != nil && snap.tenantResAmt.active() {
+				sCtx, cancel := budgetStoreCallContext(ctx)
+				rErr := store.Reserve(sCtx, tenantID, "", reqID, op, snap.tenantResAmt.tokens, snap.tenantResAmt.costUSD, ttl, now)
+				cancel()
+				if rErr != nil {
+					r.noteBudgetStoreFailure(now, "reserve")
+					slog.Warn("budget_reservation_store_reserve_fallback", "tenant_id", tenantID, "scope", "tenant", "error", rErr)
+					reserveFailed = true
+				} else {
+					r.noteBudgetStoreSuccess()
+					reservedTenant = true
+				}
+			}
+			if !reserveFailed && snap.kbPolicy != nil && snap.kbResAmt.active() && kbID != "" {
+				sCtx, cancel := budgetStoreCallContext(ctx)
+				rErr := store.Reserve(sCtx, tenantID, kbID, reqID, op, snap.kbResAmt.tokens, snap.kbResAmt.costUSD, ttl, now)
+				cancel()
+				if rErr != nil {
+					r.noteBudgetStoreFailure(now, "reserve")
+					if reservedTenant {
+						r.rollbackTenantStoreReservation(ctx, store, tenantID, kbID, reqID)
+					}
+					slog.Warn("budget_reservation_store_reserve_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", rErr)
+					reserveFailed = true
+				} else {
+					r.noteBudgetStoreSuccess()
+				}
+			}
+			if reserveFailed {
+				if r.budgetStoreFailClosed {
+					return BudgetCheckResult{}, ErrBudgetStoreUnavailable
+				}
+				alerts, blockedAlert, reservationID = r.evaluateAndReserveLocalSnapshot(snap, tenantID, kbID, operation, reqID, ttl, now, reserve)
+				goto finalize
+			}
+			reservationID = reqID
+		}
 	}
 
 finalize:
@@ -435,7 +851,7 @@ finalize:
 		return BudgetCheckResult{}, err
 	}
 	if len(alerts) == 0 && blockedAlert == nil {
-		return BudgetCheckResult{Status: BudgetStatusOK}, nil
+		return BudgetCheckResult{Status: BudgetStatusOK, ReservationID: reservationID}, nil
 	}
 
 	if blockedAlert != nil {
@@ -446,7 +862,8 @@ finalize:
 				"metric", blockedAlert.Metric,
 			))
 		}
-		r.recordBudgetAudit(ctx, tenantID, actorID, requestID, AuditActionModelBudgetBlocked, false, *blockedAlert, operation)
+		auditReqID := strings.TrimSpace(requestID)
+		r.recordBudgetAudit(ctx, tenantID, actorID, auditReqID, AuditActionModelBudgetBlocked, false, *blockedAlert, operation)
 		return BudgetCheckResult{Status: BudgetStatusExceeded, Warning: true, Alerts: alerts},
 			fmt.Errorf("%w: %s %s %s budget limit reached (%.4g >= %.4g)",
 				apperror.ErrQuotaExceeded, blockedAlert.Scope, blockedAlert.Window, blockedAlert.Metric,
@@ -467,14 +884,18 @@ finalize:
 			))
 		}
 		if r.markBudgetWarned(tenantID, alert, now) {
-			r.recordBudgetAudit(ctx, tenantID, actorID, requestID, AuditActionModelBudgetWarning, true, alert, operation)
+			auditReqID := strings.TrimSpace(requestID)
+			if auditReqID == "" {
+				auditReqID = reservationID
+			}
+			r.recordBudgetAudit(ctx, tenantID, actorID, auditReqID, AuditActionModelBudgetWarning, true, alert, operation)
 		}
 	}
 	status := BudgetStatusOK
 	if warning {
 		status = BudgetStatusWarning
 	}
-	return BudgetCheckResult{Status: status, Warning: warning, Alerts: alerts}, nil
+	return BudgetCheckResult{Status: status, Warning: warning, Alerts: alerts, ReservationID: reservationID}, nil
 }
 
 type scopeReservationAmount struct {
@@ -667,150 +1088,62 @@ func remainingPendingCaps(policy models.ModelBudgetPolicy, dTokens, mTokens int6
 	return maxPendingTokens, maxPendingCostUSD
 }
 
-// checkAndReserveAtomic evaluates DB usage without holding the process-local
-// tenant mutex across network I/O and performs the pending-usage check +
-// reservation atomically via AtomicBudgetReservationStore (Redis Lua).
-// Returns handled=false when the shared store fails so the caller falls back
-// to the local locked path cleanly.
-func (r *Registry) checkAndReserveAtomic(
+func hardCapWindowStartMS(policy models.ModelBudgetPolicy, dayStart, monthStart time.Time) int64 {
+	if policy.MonthlyTokenLimit > 0 || policy.MonthlyCostLimitUSD > 0 {
+		return monthStart.UTC().UnixMilli()
+	}
+	return dayStart.UTC().UnixMilli()
+}
+
+// reserveWithAtomicStore executes single-RTT atomic pending checks and
+// reservations via AtomicBudgetReservationStore (Redis Lua) using the
+// already-loaded DB snapshot + per-scope max_event_id watermarks, with bounded
+// timeout and no tenant mutex held across network I/O. Returns handled=false
+// when the shared store errors so the caller can fail closed or degrade locally
+// without re-querying PostgreSQL.
+func (r *Registry) reserveWithAtomicStore(
 	ctx context.Context,
 	store AtomicBudgetReservationStore,
-	tenantID, kbID, operation, requestID string,
+	snap budgetSnapshot,
+	tenantID, kbID, operation, reqID string,
+	ttl time.Duration,
 	now time.Time,
-) ([]BudgetAlert, *BudgetAlert, bool, error) {
-	scopes := []string{""}
-	if kbID != "" {
-		scopes = append(scopes, kbID)
-	}
-	dayStart, monthStart := utcWindowStarts(now)
-	var (
-		activePolicies []models.ModelBudgetPolicy
-		usage          dualScopeUsage
-	)
-	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
-		var policies []models.ModelBudgetPolicy
-		if err := tenantdb.MustScoped(tx, tenantID).
-			Where("enabled = ? AND knowledge_base_id IN ?", true, scopes).
-			Find(&policies).Error; err != nil {
-			return fmt.Errorf("load model budget policies: %w", err)
-		}
-		needTenant, needKB, needMonthly := false, false, false
-		for _, policy := range policies {
-			if !hasAnyThreshold(policy) {
-				continue
-			}
-			if hasMonthlyThreshold(policy) {
-				needMonthly = true
-			}
-			activePolicies = append(activePolicies, policy)
-			if policy.KnowledgeBaseID == "" {
-				needTenant = true
-			} else {
-				needKB = true
-			}
-		}
-		if len(activePolicies) == 0 {
-			return nil
-		}
-		u, err := sumPolicyUsage(tx, tenantID, kbID, dayStart, monthStart, needTenant, needKB, needMonthly)
-		if err != nil {
-			return err
-		}
-		usage = u
-		return nil
-	})
-	if err != nil {
-		return nil, nil, true, err
-	}
-	if len(activePolicies) == 0 {
-		return nil, nil, true, nil
-	}
-
-	// Fast-fail if persisted DB usage already breaches a hard limit (no Redis RTT needed).
-	var (
-		alerts       []BudgetAlert
-		blockedAlert *BudgetAlert
-		tenantPolicy *models.ModelBudgetPolicy
-		kbPolicy     *models.ModelBudgetPolicy
-		tenantResAmt scopeReservationAmount
-		kbResAmt     scopeReservationAmount
-	)
-	for i := range activePolicies {
-		p := activePolicies[i]
-		var dTokens, mTokens int64
-		var dCost, mCost float64
-		if p.KnowledgeBaseID == "" {
-			dTokens, mTokens = usage.TenantDailyTokens, usage.TenantMonthlyTokens
-			dCost, mCost = usage.TenantDailyCost, usage.TenantMonthlyCost
-		} else {
-			dTokens, mTokens = usage.KBDailyTokens, usage.KBMonthlyTokens
-			dCost, mCost = usage.KBDailyCost, usage.KBMonthlyCost
-		}
-		status, scopeAlerts := evaluatePolicyWithPending(p, dTokens, mTokens, dCost, mCost, 0, 0)
-		if status == BudgetStatusExceeded {
-			alerts = append(alerts, scopeAlerts...)
-			if blockedAlert == nil {
-				for idx := range scopeAlerts {
-					if scopeAlerts[idx].Level == BudgetStatusExceeded {
-						c := scopeAlerts[idx]
-						blockedAlert = &c
-						break
-					}
-				}
-			}
-		}
-		if hasHardLimit(p) {
-			amt := reservationAmountForPolicy(p)
-			if p.KnowledgeBaseID == "" {
-				pCopy := p
-				tenantPolicy = &pCopy
-				tenantResAmt = amt
-			} else if kbID != "" {
-				pCopy := p
-				kbPolicy = &pCopy
-				kbResAmt = amt
-			}
-		}
-	}
-	if blockedAlert != nil {
-		return alerts, blockedAlert, true, nil
-	}
-
-	ttl := budgetReservationTTL
-	if ttl <= 0 {
-		ttl = 2 * time.Minute
-	}
-	reqID := strings.TrimSpace(requestID)
+) ([]BudgetAlert, *BudgetAlert, bool) {
 	op := strings.TrimSpace(operation)
 	reservedTenant := false
 	var (
-		tenantPendingTok int64
-		tenantPendingUSD float64
-		kbPendingTok     int64
-		kbPendingUSD     float64
+		alerts       []BudgetAlert
+		blockedAlert *BudgetAlert
 	)
+	usage := snap.usage
+	dayStart, monthStart := utcWindowStarts(now)
 
-	if tenantPolicy != nil && tenantResAmt.active() {
-		maxTok, maxCost := remainingPendingCaps(*tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost)
-		res, tryErr := store.TryReserve(ctx, AtomicReserveRequest{
+	if snap.tenantPolicy != nil && snap.tenantResAmt.active() {
+		maxTok, maxCost := remainingPendingCaps(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost)
+		sCtx, cancel := budgetStoreCallContext(ctx)
+		res, tryErr := store.TryReserve(sCtx, AtomicReserveRequest{
 			TenantID:          tenantID,
 			KnowledgeBaseID:   "",
 			RequestID:         reqID,
 			Operation:         op,
-			ReserveTokens:     tenantResAmt.tokens,
-			ReserveCostUSD:    tenantResAmt.costUSD,
+			ReserveTokens:     snap.tenantResAmt.tokens,
+			ReserveCostUSD:    snap.tenantResAmt.costUSD,
 			MaxPendingTokens:  maxTok,
 			MaxPendingCostUSD: maxCost,
+			DBMaxEventID:      usage.TenantMaxEventID,
+			WindowStartMS:     hardCapWindowStartMS(*snap.tenantPolicy, dayStart, monthStart),
 			TTL:               ttl,
 			Now:               now,
 		})
+		cancel()
 		if tryErr != nil {
+			r.noteBudgetStoreFailure(now, "try_reserve")
 			slog.Warn("budget_reservation_store_atomic_fallback", "tenant_id", tenantID, "scope", "tenant", "error", tryErr)
-			return nil, nil, false, nil
+			return nil, nil, false
 		}
-		tenantPendingTok, tenantPendingUSD = res.PendingTokens, res.PendingCost
+		r.noteBudgetStoreSuccess()
 		if !res.Admitted {
-			_, scopeAlerts := evaluatePolicyWithPending(*tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, res.PendingTokens, res.PendingCost)
+			_, scopeAlerts := evaluatePolicyWithPending(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, res.PendingTokens, res.PendingCost)
 			alerts = append(alerts, scopeAlerts...)
 			for idx := range scopeAlerts {
 				if scopeAlerts[idx].Level == BudgetStatusExceeded {
@@ -822,41 +1155,46 @@ func (r *Registry) checkAndReserveAtomic(
 			if blockedAlert == nil {
 				// Fail closed whenever the atomic store denies admission even
 				// if policy thresholds changed concurrently or rounded near a boundary.
-				blockedAlert = synthesizeAtomicDeniedAlert("tenant", "", *tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, res.PendingTokens, res.PendingCost)
+				blockedAlert = synthesizeAtomicDeniedAlert("tenant", "", *snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, res.PendingTokens, res.PendingCost)
 				alerts = append(alerts, *blockedAlert)
 			}
-			return alerts, blockedAlert, true, nil
+			return alerts, blockedAlert, true
 		}
 		reservedTenant = reqID != ""
 	}
 
-	if kbPolicy != nil && kbResAmt.active() && kbID != "" {
-		maxTok, maxCost := remainingPendingCaps(*kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost)
-		res, tryErr := store.TryReserve(ctx, AtomicReserveRequest{
+	if snap.kbPolicy != nil && snap.kbResAmt.active() && kbID != "" {
+		maxTok, maxCost := remainingPendingCaps(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost)
+		sCtx, cancel := budgetStoreCallContext(ctx)
+		res, tryErr := store.TryReserve(sCtx, AtomicReserveRequest{
 			TenantID:          tenantID,
 			KnowledgeBaseID:   kbID,
 			RequestID:         reqID,
 			Operation:         op,
-			ReserveTokens:     kbResAmt.tokens,
-			ReserveCostUSD:    kbResAmt.costUSD,
+			ReserveTokens:     snap.kbResAmt.tokens,
+			ReserveCostUSD:    snap.kbResAmt.costUSD,
 			MaxPendingTokens:  maxTok,
 			MaxPendingCostUSD: maxCost,
+			DBMaxEventID:      usage.KBMaxEventID,
+			WindowStartMS:     hardCapWindowStartMS(*snap.kbPolicy, dayStart, monthStart),
 			TTL:               ttl,
 			Now:               now,
 		})
+		cancel()
 		if tryErr != nil {
+			r.noteBudgetStoreFailure(now, "try_reserve")
 			if reservedTenant {
-				_ = store.Release(ctx, tenantID, "", reqID)
+				r.rollbackTenantStoreReservation(ctx, store, tenantID, kbID, reqID)
 			}
 			slog.Warn("budget_reservation_store_atomic_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", tryErr)
-			return nil, nil, false, nil
+			return nil, nil, false
 		}
-		kbPendingTok, kbPendingUSD = res.PendingTokens, res.PendingCost
+		r.noteBudgetStoreSuccess()
 		if !res.Admitted {
 			if reservedTenant {
-				_ = store.Release(ctx, tenantID, "", reqID)
+				r.rollbackTenantStoreReservation(ctx, store, tenantID, kbID, reqID)
 			}
-			_, scopeAlerts := evaluatePolicyWithPending(*kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, res.PendingTokens, res.PendingCost)
+			_, scopeAlerts := evaluatePolicyWithPending(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, res.PendingTokens, res.PendingCost)
 			alerts = append(alerts, scopeAlerts...)
 			for idx := range scopeAlerts {
 				if scopeAlerts[idx].Level == BudgetStatusExceeded {
@@ -866,39 +1204,15 @@ func (r *Registry) checkAndReserveAtomic(
 				}
 			}
 			if blockedAlert == nil {
-				blockedAlert = synthesizeAtomicDeniedAlert("knowledge_base", kbID, *kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, res.PendingTokens, res.PendingCost)
+				blockedAlert = synthesizeAtomicDeniedAlert("knowledge_base", kbID, *snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, res.PendingTokens, res.PendingCost)
 				alerts = append(alerts, *blockedAlert)
 			}
-			return alerts, blockedAlert, true, nil
+			return alerts, blockedAlert, true
 		}
 	}
 
-	// Collect warning-level alerts for admitted requests using actual DB usage.
-	for _, p := range activePolicies {
-		var dTokens, mTokens int64
-		var dCost, mCost float64
-		var pendTok int64
-		var pendUSD float64
-		if p.KnowledgeBaseID == "" {
-			dTokens, mTokens = usage.TenantDailyTokens, usage.TenantMonthlyTokens
-			dCost, mCost = usage.TenantDailyCost, usage.TenantMonthlyCost
-			pendTok, pendUSD = tenantPendingTok, tenantPendingUSD
-		} else {
-			dTokens, mTokens = usage.KBDailyTokens, usage.KBMonthlyTokens
-			dCost, mCost = usage.KBDailyCost, usage.KBMonthlyCost
-			pendTok, pendUSD = kbPendingTok, kbPendingUSD
-		}
-		// evaluatePolicyWithPending emits warning alerts strictly against actual DB usage.
-		_, scopeAlerts := evaluatePolicyWithPending(p, dTokens, mTokens, dCost, mCost, 0, 0)
-		_ = pendTok
-		_ = pendUSD
-		for _, a := range scopeAlerts {
-			if a.Level == BudgetStatusWarning {
-				alerts = append(alerts, a)
-			}
-		}
-	}
-	return alerts, nil, true, nil
+	alerts = append(alerts, collectDBWarningAlerts(snap)...)
+	return alerts, nil, true
 }
 
 // RecordUsage persists one model invocation's tokens and estimated USD cost,
@@ -990,15 +1304,32 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		RequestID:        strings.TrimSpace(input.RequestID),
 		CreatedAt:        createdAt,
 	}
-	lock := r.budgetLock(tenantID)
-	lock.Lock()
-	insertErr := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
-		return tx.Create(&row).Error
-	})
-	if insertErr == nil {
-		r.releaseBudgetReservation(ctx, tenantID, row.KnowledgeBaseID, row.RequestID, r.now().UTC())
+	store := r.activeBudgetStore()
+	now := r.now().UTC()
+	var insertErr error
+	if store == nil {
+		// In-process mode: keep DB insert + local reservation release atomic
+		// under the tenant mutex so concurrent checks cannot observe a gap.
+		lock := r.budgetLock(tenantID)
+		lock.Lock()
+		insertErr = tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+			return tx.Create(&row).Error
+		})
+		if insertErr == nil && !input.KeepReservation {
+			r.releaseLocalBudgetReservation(tenantID, row.KnowledgeBaseID, row.RequestID, now)
+		}
+		lock.Unlock()
+	} else {
+		insertErr = tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+			return tx.Create(&row).Error
+		})
+		if insertErr == nil {
+			if !input.KeepReservation {
+				r.releaseLocalBudgetReservation(tenantID, row.KnowledgeBaseID, row.RequestID, now)
+			}
+			r.commitOrReleaseStoreBudget(ctx, store, tenantID, row.KnowledgeBaseID, row.RequestID, int64(row.ID), int64(totalTokens), estimatedCost, input.KeepReservation, row.CreatedAt, now)
+		}
 	}
-	lock.Unlock()
 	if insertErr != nil {
 		return fmt.Errorf("record model usage: %w", insertErr)
 	}
@@ -1011,18 +1342,7 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 }
 
 func (r *Registry) warnIfUnpricedUnderCostBudget(ctx context.Context, tenantID, kbID, modelName, operation string, totalTokens int) {
-	scopes := []string{""}
-	if kbID != "" {
-		scopes = append(scopes, kbID)
-	}
-	var count int64
-	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
-		return tenantdb.MustScoped(tx, tenantID).Model(&models.ModelBudgetPolicy{}).
-			Where("enabled = ? AND knowledge_base_id IN ? AND (daily_cost_limit_usd > 0 OR monthly_cost_limit_usd > 0 OR daily_cost_warn_usd > 0 OR monthly_cost_warn_usd > 0)", true, scopes).
-			Limit(1).
-			Count(&count).Error
-	})
-	if err != nil || count == 0 {
+	if !r.hasCostBudgetPolicy(ctx, tenantID, kbID, r.now().UTC()) {
 		return
 	}
 	if r.metrics != nil {
@@ -1036,6 +1356,136 @@ func (r *Registry) warnIfUnpricedUnderCostBudget(ctx context.Context, tenantID, 
 		"total_tokens", totalTokens,
 		"hint", "configure input/output cost per million USD in model catalog so cost budget policies track spend accurately",
 	)
+}
+
+func (r *Registry) hasCostBudgetPolicy(ctx context.Context, tenantID, kbID string, now time.Time) bool {
+	tenantFlags, kbFlags, ok := r.loadBudgetPolicyFlags(ctx, tenantID, kbID, now)
+	if !ok {
+		return false
+	}
+	return tenantFlags.hasCostPolicy || kbFlags.hasCostPolicy
+}
+
+func (r *Registry) loadBudgetPolicyFlags(ctx context.Context, tenantID, kbID string, now time.Time) (tenantFlags, kbFlags budgetPolicyFlags, ok bool) {
+	if r.db == nil || !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+		return budgetPolicyFlags{}, budgetPolicyFlags{}, true
+	}
+	tenantKey := budgetReservationKey(tenantID, "")
+	kbKey := ""
+	if kbID != "" {
+		kbKey = budgetReservationKey(tenantID, kbID)
+	}
+	ttl := costBudgetPolicyCacheTTL
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	r.mu.Lock()
+	tEntry, tHit := r.budgetPolicyFlagsCache[tenantKey]
+	tFresh := tHit && now.Sub(tEntry.checkedAt) < ttl
+	kFresh := kbKey == ""
+	var kEntry budgetPolicyFlagsCacheEntry
+	if kbKey != "" {
+		var kHit bool
+		kEntry, kHit = r.budgetPolicyFlagsCache[kbKey]
+		kFresh = kHit && now.Sub(kEntry.checkedAt) < ttl
+	}
+	r.mu.Unlock()
+	if tFresh && kFresh {
+		return tEntry.flags, kEntry.flags, true
+	}
+
+	scopes := []string{""}
+	if kbID != "" {
+		scopes = append(scopes, kbID)
+	}
+	var policies []models.ModelBudgetPolicy
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).
+			Select("knowledge_base_id", "daily_token_limit", "monthly_token_limit", "daily_cost_warn_usd", "daily_cost_limit_usd", "monthly_cost_warn_usd", "monthly_cost_limit_usd").
+			Where("enabled = ? AND knowledge_base_id IN ?", true, scopes).
+			Find(&policies).Error
+	})
+	if err != nil {
+		return budgetPolicyFlags{}, budgetPolicyFlags{}, false
+	}
+
+	for _, p := range policies {
+		flags := budgetPolicyFlags{
+			hasCostPolicy: p.DailyCostLimitUSD > 0 || p.MonthlyCostLimitUSD > 0 || p.DailyCostWarnUSD > 0 || p.MonthlyCostWarnUSD > 0,
+			hasHardCap:    hasHardLimit(p),
+		}
+		if p.KnowledgeBaseID == "" {
+			tenantFlags.hasCostPolicy = tenantFlags.hasCostPolicy || flags.hasCostPolicy
+			tenantFlags.hasHardCap = tenantFlags.hasHardCap || flags.hasHardCap
+		} else if p.KnowledgeBaseID == kbID {
+			kbFlags.hasCostPolicy = kbFlags.hasCostPolicy || flags.hasCostPolicy
+			kbFlags.hasHardCap = kbFlags.hasHardCap || flags.hasHardCap
+		}
+	}
+
+	r.mu.Lock()
+	if r.budgetPolicyFlagsCache == nil {
+		r.budgetPolicyFlagsCache = make(map[string]budgetPolicyFlagsCacheEntry)
+	}
+	limit := maxCostBudgetPolicyCacheEntries
+	put := func(key string, flags budgetPolicyFlags) {
+		if limit > 0 && len(r.budgetPolicyFlagsCache) >= limit {
+			if _, exists := r.budgetPolicyFlagsCache[key]; !exists {
+				r.evictBudgetPolicyFlagsCacheLocked(now, ttl, limit)
+			}
+		}
+		r.budgetPolicyFlagsCache[key] = budgetPolicyFlagsCacheEntry{
+			flags:     flags,
+			checkedAt: now,
+		}
+	}
+	put(tenantKey, tenantFlags)
+	if kbKey != "" {
+		put(kbKey, kbFlags)
+	}
+	r.mu.Unlock()
+	return tenantFlags, kbFlags, true
+}
+
+func (r *Registry) evictBudgetPolicyFlagsCacheLocked(now time.Time, ttl time.Duration, limit int) {
+	for k, entry := range r.budgetPolicyFlagsCache {
+		if now.Sub(entry.checkedAt) >= ttl {
+			delete(r.budgetPolicyFlagsCache, k)
+		}
+	}
+	if len(r.budgetPolicyFlagsCache) < limit {
+		return
+	}
+	type item struct {
+		key string
+		at  time.Time
+	}
+	items := make([]item, 0, len(r.budgetPolicyFlagsCache))
+	for k, entry := range r.budgetPolicyFlagsCache {
+		items = append(items, item{key: k, at: entry.checkedAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].at.Equal(items[j].at) {
+			return items[i].at.Before(items[j].at)
+		}
+		return items[i].key < items[j].key
+	})
+	keep := limit / 2
+	evictCount := len(items) - keep
+	for i := 0; i < evictCount && i < len(items); i++ {
+		delete(r.budgetPolicyFlagsCache, items[i].key)
+	}
+}
+
+func (r *Registry) invalidateBudgetPolicyFlagsCache(tenantID string) {
+	prefix := strings.TrimSpace(tenantID) + "\x00"
+	r.mu.Lock()
+	for k := range r.budgetPolicyFlagsCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.budgetPolicyFlagsCache, k)
+		}
+	}
+	r.mu.Unlock()
 }
 
 func (r *Registry) evaluatePostWriteWarnings(ctx context.Context, tenantID, kbID, operation, requestID, actorID string) {
@@ -1467,14 +1917,39 @@ func budgetReservationKey(tenantID, kbID string) string {
 }
 
 func (r *Registry) pendingBudgetUsage(ctx context.Context, tenantID, kbID string, now time.Time) (int64, float64) {
-	if store := r.activeBudgetStore(); store != nil {
-		tokens, cost, err := store.PendingUsage(ctx, tenantID, kbID, now)
+	if store := r.activeBudgetStore(); store != nil && !r.budgetStoreInBackoff(now) {
+		sCtx, cancel := budgetStoreCallContext(ctx)
+		tokens, cost, err := store.PendingUsage(sCtx, tenantID, kbID, now)
+		cancel()
 		if err == nil {
+			r.noteBudgetStoreSuccess()
 			return tokens, cost
 		}
+		r.noteBudgetStoreFailure(now, "pending_usage")
 		slog.Warn("budget_reservation_store_pending_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
 	}
+	return r.localPendingBudgetUsage(tenantID, kbID, "", now)
+}
+
+// excludingPendingUsageStore is an optional extension on BudgetReservationStore
+// enabling non-atomic stores to exclude the caller's own in-flight requestID
+// during multi-turn budget re-checks (matching atomic Lua idempotency).
+type excludingPendingUsageStore interface {
+	PendingUsageExcluding(ctx context.Context, tenantID, kbID, excludeRequestID string, now time.Time) (int64, float64, error)
+}
+
+func pendingUsageFromStore(ctx context.Context, store BudgetReservationStore, tenantID, kbID, excludeRequestID string, now time.Time) (int64, float64, error) {
+	if excludeRequestID != "" {
+		if ex, ok := store.(excludingPendingUsageStore); ok {
+			return ex.PendingUsageExcluding(ctx, tenantID, kbID, excludeRequestID, now)
+		}
+	}
+	return store.PendingUsage(ctx, tenantID, kbID, now)
+}
+
+func (r *Registry) localPendingBudgetUsage(tenantID, kbID, excludeRequestID string, now time.Time) (int64, float64) {
 	key := budgetReservationKey(tenantID, kbID)
+	excludeReq := strings.TrimSpace(excludeRequestID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entries := r.budgetReservations[key]
@@ -1489,6 +1964,9 @@ func (r *Registry) pendingBudgetUsage(ctx context.Context, tenantID, kbID string
 			continue
 		}
 		active = append(active, entry)
+		if excludeReq != "" && entry.requestID == excludeReq {
+			continue
+		}
 		tokens += entry.tokens
 		cost += entry.costUSD
 	}
@@ -1500,8 +1978,10 @@ func (r *Registry) pendingBudgetUsage(ctx context.Context, tenantID, kbID string
 	return tokens, roundUSD(cost)
 }
 
-func (r *Registry) reserveBudget(ctx context.Context, tenantID, kbID, operation, requestID string, now time.Time, tenantRes, kbRes scopeReservationAmount) {
-	ttl := budgetReservationTTL
+func (r *Registry) reserveLocalBudget(tenantID, kbID, operation, requestID string, ttl time.Duration, now time.Time, tenantRes, kbRes scopeReservationAmount) {
+	if ttl <= 0 {
+		ttl = budgetReservationTTL
+	}
 	if ttl <= 0 {
 		ttl = 2 * time.Minute
 	}
@@ -1510,24 +1990,6 @@ func (r *Registry) reserveBudget(ctx context.Context, tenantID, kbID, operation,
 		return
 	}
 	op := strings.TrimSpace(operation)
-	if store := r.activeBudgetStore(); store != nil {
-		storeOK := true
-		if tenantRes.active() {
-			if err := store.Reserve(ctx, tenantID, "", reqID, op, tenantRes.tokens, tenantRes.costUSD, ttl, now); err != nil {
-				slog.Warn("budget_reservation_store_reserve_fallback", "tenant_id", tenantID, "scope", "tenant", "error", err)
-				storeOK = false
-			}
-		}
-		if kbRes.active() && kbID != "" {
-			if err := store.Reserve(ctx, tenantID, kbID, reqID, op, kbRes.tokens, kbRes.costUSD, ttl, now); err != nil {
-				slog.Warn("budget_reservation_store_reserve_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
-				storeOK = false
-			}
-		}
-		if storeOK {
-			return
-		}
-	}
 	expiresAt := now.Add(ttl)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1558,13 +2020,11 @@ func (r *Registry) reserveBudget(ctx context.Context, tenantID, kbID, operation,
 			costUSD:   amt.costUSD,
 			expiresAt: expiresAt,
 		}
-		if reqID != "" {
-			list := r.budgetReservations[key]
-			for i := range list {
-				if list[i].requestID == reqID {
-					list[i] = next
-					return
-				}
+		list := r.budgetReservations[key]
+		for i := range list {
+			if list[i].requestID == reqID {
+				list[i] = next
+				return
 			}
 		}
 		r.budgetReservations[key] = append(r.budgetReservations[key], next)
@@ -1577,20 +2037,137 @@ func (r *Registry) reserveBudget(ctx context.Context, tenantID, kbID, operation,
 	}
 }
 
-func (r *Registry) releaseBudgetReservation(ctx context.Context, tenantID, kbID, requestID string, now time.Time) {
+func (r *Registry) commitOrReleaseStoreBudget(
+	ctx context.Context,
+	store BudgetReservationStore,
+	tenantID, kbID, requestID string,
+	eventID, tokens int64,
+	costUSD float64,
+	keepReservation bool,
+	eventCreatedAt time.Time,
+	now time.Time,
+) {
+	if store == nil {
+		return
+	}
+	reqID := strings.TrimSpace(requestID)
+	tenantFlags, kbFlags, flagsLoaded := r.loadBudgetPolicyFlags(ctx, tenantID, kbID, now)
+	if flagsLoaded && !tenantFlags.hasHardCap && !kbFlags.hasHardCap {
+		// Neither tenant nor KB scope has an active hard-cap policy, so no
+		// reservation or commit watermark is needed in Redis.
+		return
+	}
+	if r.budgetStoreInBackoff(now) {
+		if r.metrics != nil {
+			r.metrics.Inc("model_budget_store_fallback_total", metrics.Labels("operation", "commit_backoff"))
+		}
+		return
+	}
+	if !flagsLoaded {
+		// Policy lookup transiently failed: best-effort release of any active
+		// reservation without writing new watermark fields.
+		if !keepReservation && reqID != "" {
+			r.releaseStoreBudgetReservation(ctx, tenantID, kbID, reqID, now)
+		}
+		return
+	}
+	if atomicStore, ok := store.(AtomicBudgetReservationStore); ok {
+		commitOne := func(scopeKB, scopeLabel string) {
+			sCtx, cancel := budgetStoreCallContext(ctx)
+			err := atomicStore.CommitUsage(sCtx, AtomicCommitRequest{
+				TenantID:        tenantID,
+				KnowledgeBaseID: scopeKB,
+				RequestID:       reqID,
+				EventID:         eventID,
+				Tokens:          tokens,
+				CostUSD:         costUSD,
+				KeepReservation: keepReservation,
+				CreatedAt:       eventCreatedAt,
+				Now:             now,
+			})
+			cancel()
+			if err != nil {
+				r.noteBudgetStoreFailure(now, "commit")
+				slog.Warn("budget_reservation_store_commit_failed", "tenant_id", tenantID, "scope", scopeLabel, "knowledge_base_id", scopeKB, "error", err)
+			} else {
+				r.noteBudgetStoreSuccess()
+			}
+		}
+		if tenantFlags.hasHardCap {
+			commitOne("", "tenant")
+		}
+		if kbID != "" && kbFlags.hasHardCap && !r.budgetStoreInBackoff(now) {
+			commitOne(kbID, "knowledge_base")
+		}
+		return
+	}
+	if !keepReservation && reqID != "" {
+		if tenantFlags.hasHardCap {
+			sCtx, cancel := budgetStoreCallContext(ctx)
+			err := store.Release(sCtx, tenantID, "", reqID)
+			cancel()
+			if err != nil {
+				r.noteBudgetStoreFailure(now, "release")
+				slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "scope", "tenant", "error", err)
+				return
+			}
+			r.noteBudgetStoreSuccess()
+		}
+		if kbID != "" && kbFlags.hasHardCap && !r.budgetStoreInBackoff(now) {
+			sCtx, cancel := budgetStoreCallContext(ctx)
+			err := store.Release(sCtx, tenantID, kbID, reqID)
+			cancel()
+			if err != nil {
+				r.noteBudgetStoreFailure(now, "release")
+				slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+			} else {
+				r.noteBudgetStoreSuccess()
+			}
+		}
+	}
+}
+
+func (r *Registry) releaseStoreBudgetReservation(ctx context.Context, tenantID, kbID, requestID string, now time.Time) {
 	reqID := strings.TrimSpace(requestID)
 	if reqID == "" {
 		return
 	}
-	if store := r.activeBudgetStore(); store != nil {
-		if err := store.Release(ctx, tenantID, "", reqID); err != nil {
-			slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "scope", "tenant", "error", err)
+	store := r.activeBudgetStore()
+	if store == nil {
+		return
+	}
+	if r.budgetStoreInBackoff(now) {
+		if r.metrics != nil {
+			r.metrics.Inc("model_budget_store_fallback_total", metrics.Labels("operation", "release_backoff"))
 		}
-		if kbID != "" {
-			if err := store.Release(ctx, tenantID, kbID, reqID); err != nil {
-				slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
-			}
+		return
+	}
+	sCtx, cancel := budgetStoreCallContext(ctx)
+	err := store.Release(sCtx, tenantID, "", reqID)
+	cancel()
+	if err != nil {
+		r.noteBudgetStoreFailure(now, "release")
+		slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "scope", "tenant", "error", err)
+		return
+	}
+	r.noteBudgetStoreSuccess()
+	if kbID != "" {
+		sCtx, cancel := budgetStoreCallContext(ctx)
+		err := store.Release(sCtx, tenantID, kbID, reqID)
+		cancel()
+		if err != nil {
+			r.noteBudgetStoreFailure(now, "release")
+			slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+		} else {
+			r.noteBudgetStoreSuccess()
 		}
+	}
+}
+
+func (r *Registry) releaseLocalBudgetReservation(tenantID, kbID, requestID string, now time.Time) {
+	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1639,15 +2216,18 @@ func (r *Registry) releaseBudgetReservation(ctx context.Context, tenantID, kbID,
 }
 
 func (r *Registry) clearBudgetReservations(ctx context.Context, tenantID, kbID string) {
-	if store := r.activeBudgetStore(); store != nil {
-		if err := store.Clear(ctx, tenantID, kbID); err != nil {
-			slog.Warn("budget_reservation_store_clear_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
-		}
-	}
 	key := budgetReservationKey(tenantID, kbID)
 	r.mu.Lock()
 	delete(r.budgetReservations, key)
 	r.mu.Unlock()
+	if store := r.activeBudgetStore(); store != nil {
+		sCtx, cancel := budgetStoreCallContext(ctx)
+		err := store.Clear(sCtx, tenantID, kbID)
+		cancel()
+		if err != nil {
+			slog.Warn("budget_reservation_store_clear_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+		}
+	}
 }
 
 func (r *Registry) recordBudgetAudit(ctx context.Context, tenantID, actorID, requestID, action string, allowed bool, alert BudgetAlert, operation string) {
@@ -1798,12 +2378,14 @@ type dualScopeUsage struct {
 	KBDailyCost         float64 `gorm:"column:kb_daily_cost"`
 	KBMonthlyTokens     int64   `gorm:"column:kb_monthly_tokens"`
 	KBMonthlyCost       float64 `gorm:"column:kb_monthly_cost"`
+	TenantMaxEventID    int64   `gorm:"column:tenant_max_event_id"`
+	KBMaxEventID        int64   `gorm:"column:kb_max_event_id"`
 }
 
 // sumPolicyUsage aggregates daily and (when needMonthly is true) monthly tokens
-// + cost for the requested tenant and/or knowledge-base scope in a single SQL
-// pass. Daily-only policies scan only rows since dayStart instead of the whole
-// month.
+// + cost plus scope-specific COALESCE(MAX(id), 0) watermarks for the requested
+// tenant and/or knowledge-base scope in a single SQL pass. Daily-only policies
+// scan only rows since dayStart instead of the whole month.
 func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart time.Time, needTenant, needKB, needMonthly bool) (dualScopeUsage, error) {
 	var row dualScopeUsage
 	base := tenantdb.MustScoped(tx, tenantID).Table("model_usage_events")
@@ -1817,14 +2399,16 @@ func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart tim
 		if !needMonthly {
 			q = base.Select(
 				`COALESCE(SUM(total_tokens), 0) AS kb_daily_tokens,
-				 COALESCE(SUM(estimated_cost_usd), 0) AS kb_daily_cost`,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS kb_daily_cost,
+				 COALESCE(MAX(id), 0) AS kb_max_event_id`,
 			).Where("knowledge_base_id = ? AND created_at >= ?", kbID, windowStart)
 		} else {
 			q = base.Select(
 				`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
 				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
 				 COALESCE(SUM(total_tokens), 0) AS kb_monthly_tokens,
-				 COALESCE(SUM(estimated_cost_usd), 0) AS kb_monthly_cost`,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS kb_monthly_cost,
+				 COALESCE(MAX(id), 0) AS kb_max_event_id`,
 				dayStart, dayStart,
 			).Where("knowledge_base_id = ? AND created_at >= ?", kbID, windowStart)
 		}
@@ -1832,14 +2416,16 @@ func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart tim
 		if !needMonthly {
 			q = base.Select(
 				`COALESCE(SUM(total_tokens), 0) AS tenant_daily_tokens,
-				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_daily_cost`,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_daily_cost,
+				 COALESCE(MAX(id), 0) AS tenant_max_event_id`,
 			).Where("created_at >= ?", windowStart)
 		} else {
 			q = base.Select(
 				`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
 				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
 				 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
-				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost`,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost,
+				 COALESCE(MAX(id), 0) AS tenant_max_event_id`,
 				dayStart, dayStart,
 			).Where("created_at >= ?", windowStart)
 		}
@@ -1849,8 +2435,10 @@ func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart tim
 				`COALESCE(SUM(total_tokens), 0) AS tenant_daily_tokens,
 				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_daily_cost,
 				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
-				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost`,
-				kbID, kbID,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
+				 COALESCE(MAX(id), 0) AS tenant_max_event_id,
+				 COALESCE(MAX(CASE WHEN knowledge_base_id = ? THEN id END), 0) AS kb_max_event_id`,
+				kbID, kbID, kbID,
 			).Where("created_at >= ?", windowStart)
 		} else {
 			q = base.Select(
@@ -1861,8 +2449,10 @@ func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart tim
 				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
 				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
 				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN total_tokens ELSE 0 END), 0) AS kb_monthly_tokens,
-				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_monthly_cost`,
-				dayStart, dayStart, kbID, dayStart, kbID, dayStart, kbID, kbID,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_monthly_cost,
+				 COALESCE(MAX(id), 0) AS tenant_max_event_id,
+				 COALESCE(MAX(CASE WHEN knowledge_base_id = ? THEN id END), 0) AS kb_max_event_id`,
+				dayStart, dayStart, kbID, dayStart, kbID, dayStart, kbID, kbID, kbID,
 			).Where("created_at >= ?", windowStart)
 		}
 	}

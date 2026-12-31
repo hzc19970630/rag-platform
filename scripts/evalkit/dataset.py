@@ -9,6 +9,7 @@ permission probes, graph reachability) stay in the suite validators.
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 
@@ -17,6 +18,74 @@ MAX_FILENAME_LENGTH = 255
 
 class DatasetError(Exception):
     """Raised when a dataset cannot be read as UTF-8 JSON."""
+
+
+def _parse_pipe_cells(line: str) -> list[str]:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return []
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _parse_csv_cells(line: str) -> list[str]:
+    try:
+        rows = list(csv.reader([line]))
+    except csv.Error:
+        return []
+    if not rows:
+        return []
+    return [cell.strip() for cell in rows[0]]
+
+
+def _has_contiguous_cells(row_cells: list[str], target_cells: list[str]) -> bool:
+    n = len(target_cells)
+    if n == 0 or len(row_cells) < n:
+        return False
+    for index in range(len(row_cells) - n + 1):
+        if row_cells[index : index + n] == target_cells:
+            return True
+    return False
+
+
+def marker_matches_content(marker: str, content: str) -> bool:
+    """Return True if an alignedEvidence marker matches raw or pipe-table-normalized content.
+
+    Supports exact substring matching, comma-CSV markers matching Markdown pipe
+    table rows (as emitted by docreader/tablehouse ingestion), and pipe-table
+    markers matching raw CSV rows or pipe rows with differing padding.
+    """
+    if not marker or not content:
+        return False
+    if marker in content:
+        return True
+    if "\n" in marker or "\r" in marker:
+        return False
+
+    if "," in marker:
+        csv_cells = _parse_csv_cells(marker)
+        if len(csv_cells) >= 2:
+            for line in content.splitlines():
+                if "|" not in line:
+                    continue
+                if _has_contiguous_cells(_parse_pipe_cells(line), csv_cells):
+                    return True
+
+    if "|" in marker:
+        pipe_cells = _parse_pipe_cells(marker)
+        if len(pipe_cells) >= 2:
+            for line in content.splitlines():
+                if "|" in line:
+                    if _has_contiguous_cells(_parse_pipe_cells(line), pipe_cells):
+                        return True
+                if "," in line:
+                    if _has_contiguous_cells(_parse_csv_cells(line), pipe_cells):
+                        return True
+
+    return False
 
 
 def load_set(path: Path | str) -> dict:

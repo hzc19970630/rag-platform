@@ -8,6 +8,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -408,4 +409,90 @@ func TestAuditChainCallbackRejectsMapAndUnsupportedInserts(t *testing.T) {
 	if row.ChainSeq != 1 || row.HashAlg != AuditHashAlgHMACSHA256 || row.HashKID != "kid-cb-1" {
 		t.Fatalf("valid insert was not sealed properly: %+v", row)
 	}
+}
+
+type sqlStateMsgErr struct {
+	code string
+	msg  string
+}
+
+func (e sqlStateMsgErr) Error() string    { return e.msg }
+func (e sqlStateMsgErr) SQLState() string { return e.code }
+
+func TestIsMissingAuditChainTableStrictMatching(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		isPG bool
+		want bool
+	}{
+		{"nil error", nil, true, false},
+		{"pg 42P01 audit_chain_heads", sqlStateMsgErr{code: "42P01", msg: `ERROR: relation "audit_chain_heads" does not exist (SQLSTATE 42P01)`}, true, true},
+		{"pg 42P01 other table", sqlStateMsgErr{code: "42P01", msg: `ERROR: relation "other_table" does not exist (SQLSTATE 42P01)`}, true, false},
+		{"pg 42703 missing column on audit_chain_heads", sqlStateMsgErr{code: "42703", msg: `ERROR: column "foo" of relation "audit_chain_heads" does not exist (SQLSTATE 42703)`}, true, false},
+		{"pg 42883 missing function", sqlStateMsgErr{code: "42883", msg: `ERROR: function audit_chain_heads() does not exist (SQLSTATE 42883)`}, true, false},
+		{"pg untyped relation missing", errors.New(`relation "public.audit_chain_heads" does not exist`), true, true},
+		{"pg untyped column missing without relation", errors.New(`column audit_chain_heads_seq does not exist`), true, false},
+		{"sqlite no such table audit_chain_heads", errors.New(`SQL logic error: no such table: audit_chain_heads`), false, true},
+		{"sqlite no such table other", errors.New(`SQL logic error: no such table: audit_logs`), false, false},
+		{"sqlite no such column", errors.New(`SQL logic error: no such column: audit_chain_heads`), false, false},
+		{"sqlite does not exist rejected", errors.New(`audit_chain_heads does not exist`), false, false},
+	}
+	for _, tc := range cases {
+		if got := isMissingAuditChainTable(tc.err, tc.isPG); got != tc.want {
+			t.Errorf("%s: isMissingAuditChainTable(%v, isPG=%v) = %v, want %v", tc.name, tc.err, tc.isPG, got, tc.want)
+		}
+	}
+}
+
+func TestAuditChainSignerConcurrentSignAndWithVerifyKeysRaceFree(t *testing.T) {
+	signer := NewAuditChainSigner("active-hmac-secret-32-bytes-minimum", "hmac-v2")
+	entry := models.AuditLog{
+		TenantID:     "t-race",
+		ChainSeq:     1,
+		PrevHash:     GenesisAuditHash,
+		ActorID:      "u-1",
+		Action:       "read",
+		ResourceType: "document",
+		ResourceID:   "doc-1",
+		Allowed:      true,
+		CreatedAt:    time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				h, alg, kid := signer.Sign(entry)
+				if h == "" || alg != AuditHashAlgHMACSHA256 || kid != "hmac-v2" {
+					t.Errorf("unexpected Sign result: %q %q %q", h, alg, kid)
+					return
+				}
+				sig, expAlg, expKid, err := signer.SignExportPayloadStrict([]byte("export-data"))
+				if err != nil || sig == "" || expAlg != AuditHashAlgHMACSHA256 || expKid != "hmac-v2" {
+					t.Errorf("unexpected SignExportPayloadStrict result: %q %q %q %v", sig, expAlg, expKid, err)
+					return
+				}
+				signed := entry
+				signed.EntryHash, signed.HashAlg, signed.HashKID = h, alg, kid
+				if ok, reason := signer.VerifyEntry(signed); !ok {
+					t.Errorf("VerifyEntry failed under concurrency: %s", reason)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			signer.WithVerifyKeys(map[string][]byte{
+				"hmac-v1": []byte("previous-hmac-secret"),
+			})
+			signer.WithAllowUnkeyedLegacy(i%2 == 0)
+		}
+	}()
+	wg.Wait()
 }

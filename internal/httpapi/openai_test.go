@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -44,9 +45,17 @@ func (s *openAITestKeywordSearcher) SearchKeyword(_ context.Context, req retriev
 type openAITestStreamingChatter struct {
 	deltas []string
 	text   string
+	err    error
+	onCall func()
 }
 
 func (c *openAITestStreamingChatter) Complete(_ context.Context, _ model.ChatRequest) (model.ChatResponse, error) {
+	if c.onCall != nil {
+		c.onCall()
+	}
+	if c.err != nil {
+		return model.ChatResponse{}, c.err
+	}
 	return model.ChatResponse{
 		Text:             c.text,
 		Model:            "openai-test-llm",
@@ -56,10 +65,16 @@ func (c *openAITestStreamingChatter) Complete(_ context.Context, _ model.ChatReq
 }
 
 func (c *openAITestStreamingChatter) StreamComplete(_ context.Context, _ model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+	if c.onCall != nil {
+		c.onCall()
+	}
 	for _, d := range c.deltas {
 		if err := onDelta(d); err != nil {
 			return model.ChatResponse{}, err
 		}
+	}
+	if c.err != nil {
+		return model.ChatResponse{}, c.err
 	}
 	return model.ChatResponse{
 		Text:             c.text,
@@ -635,4 +650,208 @@ func parseOpenAISSE(t *testing.T, body string) ([]contract.OpenAIChatCompletionC
 		chunks = append(chunks, chunk)
 	}
 	return chunks, sawDone
+}
+
+func TestOpenAIChatCompletionsUpstreamErrorPropagationAndSanitization(t *testing.T) {
+	// 1. Unit check for classifyAnswerFailure across all terminal statuses.
+	cases := []struct {
+		status     string
+		errorCode  string
+		wantIsErr  bool
+		wantStatus int
+		wantCode   string
+	}{
+		{conversation.AnswerTimedOut, conversation.CodeTimeout, true, http.StatusGatewayTimeout, "gateway_timeout"},
+		{conversation.AnswerCancelled, conversation.CodeCancelled, true, http.StatusRequestTimeout, "request_cancelled"},
+		{conversation.AnswerFailed, conversation.CodeModelError, true, http.StatusBadGateway, "bad_gateway"},
+		{conversation.AnswerFailed, "unexpected_internal", true, http.StatusInternalServerError, "internal_error"},
+		{conversation.AnswerRefused, conversation.CodeUngroundedAnswer, false, 0, ""},
+		{conversation.AnswerCompleted, "", false, 0, ""},
+	}
+	for _, tc := range cases {
+		spec, isErr := classifyAnswerFailure(tc.status, tc.errorCode)
+		if isErr != tc.wantIsErr {
+			t.Fatalf("classifyAnswerFailure(%q,%q) isErr=%v, want %v", tc.status, tc.errorCode, isErr, tc.wantIsErr)
+		}
+		if isErr && (spec.status != tc.wantStatus || spec.code != tc.wantCode) {
+			t.Fatalf("classifyAnswerFailure(%q,%q) = (%d,%q), want (%d,%q)", tc.status, tc.errorCode, spec.status, spec.code, tc.wantStatus, tc.wantCode)
+		}
+	}
+
+	// 2. End-to-end sync AND streaming HTTP propagation on /v1/chat/completions.
+	f := newOpenAIFixture(t, true)
+	headers := map[string]string{"X-Dev-Tenant-ID": "tenant-a", "X-Dev-User-ID": "owner-a"}
+	secretLeak := "postgres://admin:supersecret@db:5432/prod sk-live-99999"
+
+	errScenarios := []struct {
+		name       string
+		chatErr    error
+		cancelReq  bool
+		wantStatus int
+		wantCode   string
+	}{
+		{"timeout_504", context.DeadlineExceeded, false, http.StatusGatewayTimeout, "gateway_timeout"},
+		{"cancelled_408", context.Canceled, true, http.StatusRequestTimeout, "request_cancelled"},
+		{"model_error_502_sanitized", errors.New("upstream failed: " + secretLeak), false, http.StatusBadGateway, "bad_gateway"},
+	}
+
+	doReqWithCancel := func(body string, cancelOnCall bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if cancelOnCall {
+			reqCtx, cancel := context.WithCancel(req.Context())
+			req = req.WithContext(reqCtx)
+			f.chatter.onCall = cancel
+			defer func() {
+				f.chatter.onCall = nil
+				cancel()
+			}()
+		} else {
+			f.chatter.onCall = nil
+		}
+		rec := httptest.NewRecorder()
+		f.router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, sc := range errScenarios {
+		t.Run(sc.name+"_sync", func(t *testing.T) {
+			f.chatter.err = sc.chatErr
+			f.chatter.deltas = nil
+			f.chatter.text = ""
+			rec := doReqWithCancel(`{"model":"kb:kb-a","messages":[{"role":"user","content":"What is policy?"}]}`, sc.cancelReq)
+			if rec.Code != sc.wantStatus {
+				t.Fatalf("sync status = %d, want %d; body=%s", rec.Code, sc.wantStatus, rec.Body.String())
+			}
+			raw := rec.Body.String()
+			if strings.Contains(raw, "supersecret") || strings.Contains(raw, "sk-live-99999") || strings.Contains(raw, "postgres://") {
+				t.Fatalf("OpenAI sync error response leaked raw internal error: %s", raw)
+			}
+			var errResp contract.OpenAIErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("decode OpenAI error envelope: %v (raw=%s)", err, raw)
+			}
+			if errResp.Error.Code != sc.wantCode || strings.TrimSpace(errResp.Error.Message) == "" {
+				t.Fatalf("unexpected sync error envelope: %+v", errResp)
+			}
+		})
+
+		t.Run(sc.name+"_stream_post_start", func(t *testing.T) {
+			// Streaming headers flush on EventStatus before generation fails, so
+			// OpenAI SSE must emit a sanitized SSE error frame + [DONE] with NO
+			// fake fallback text and NO finish_reason=stop.
+			f.chatter.err = sc.chatErr
+			f.chatter.deltas = nil
+			f.chatter.text = ""
+			rec := doReqWithCancel(`{"model":"kb:kb-a","messages":[{"role":"user","content":"What is policy?"}],"stream":true}`, sc.cancelReq)
+			raw := rec.Body.String()
+			if strings.Contains(raw, "supersecret") || strings.Contains(raw, "sk-live-99999") || strings.Contains(raw, "postgres://") {
+				t.Fatalf("OpenAI stream error leaked raw internal error: %s", raw)
+			}
+			if !strings.Contains(raw, `"code":"`+sc.wantCode+`"`) || !strings.Contains(raw, "data: [DONE]") {
+				t.Fatalf("stream post-start missing sanitized error code %q or [DONE]: %s", sc.wantCode, raw)
+			}
+			if strings.Contains(raw, `"finish_reason":"stop"`) || strings.Contains(raw, "insufficient evidence") {
+				t.Fatalf("stream post-start must not emit fake fallback text or finish_reason=stop: %s", raw)
+			}
+		})
+	}
+
+	// 2b. Streaming pre-start (!stream.isStarted()): idempotent replay of an
+	//     already-failed answer returns the proper HTTP error status + JSON envelope.
+	now := time.Now().UTC()
+	convPre := models.Conversation{
+		ID: "conv-openai-prestart", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", UserID: "owner-a",
+		Title: "prestart", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := f.db.Create(&convPre).Error; err != nil {
+		t.Fatalf("seed conv-openai-prestart: %v", err)
+	}
+	if err := f.db.Create(&models.Message{
+		ID: "msg-openai-prestart", ConversationID: convPre.ID, TenantID: "tenant-a", UserID: "owner-a",
+		RequestID: "req-openai-prestart-504", Role: conversation.MessageRoleAssistant,
+		Content: "fallback", Status: conversation.AnswerTimedOut, ErrorCode: conversation.CodeTimeout,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed msg-openai-prestart: %v", err)
+	}
+	reqPre := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model": "kb:kb-a",
+		"messages": [{"role": "user", "content": "What is policy?"}],
+		"stream": true,
+		"rag_options": {"session_id": "conv-openai-prestart"}
+	}`))
+	reqPre.Header.Set("Content-Type", "application/json")
+	reqPre.Header.Set("X-Request-ID", "req-openai-prestart-504")
+	for k, v := range headers {
+		reqPre.Header.Set(k, v)
+	}
+	recPre := httptest.NewRecorder()
+	f.router.ServeHTTP(recPre, reqPre)
+	if recPre.Code != http.StatusGatewayTimeout {
+		t.Fatalf("stream pre-start status = %d, want 504; body=%s", recPre.Code, recPre.Body.String())
+	}
+	var preErr contract.OpenAIErrorResponse
+	if err := json.Unmarshal(recPre.Body.Bytes(), &preErr); err != nil || preErr.Error.Code != "gateway_timeout" {
+		t.Fatalf("stream pre-start envelope = %+v (raw=%s), want gateway_timeout", preErr, recPre.Body.String())
+	}
+
+	// 3. AnswerRefused MUST still return 200 OK with finish_reason="content_filter" on sync & stream.
+	f.chatter.err = nil
+	f.chatter.deltas = []string{"Ungrounded answer with no citations."}
+	f.chatter.text = "Ungrounded answer with no citations."
+
+	refusedSync := doOpenAIRequest(f.router, http.MethodPost, "/v1/chat/completions", `{
+		"model": "kb:kb-a",
+		"messages": [{"role": "user", "content": "What is policy?"}]
+	}`, headers)
+	if refusedSync.Code != http.StatusOK {
+		t.Fatalf("refused sync status = %d, want 200: %s", refusedSync.Code, refusedSync.Body.String())
+	}
+	var syncResp contract.OpenAIChatCompletionResponse
+	if err := json.Unmarshal(refusedSync.Body.Bytes(), &syncResp); err != nil {
+		t.Fatalf("decode refused sync response: %v", err)
+	}
+	if len(syncResp.Choices) != 1 || syncResp.Choices[0].FinishReason != "content_filter" {
+		t.Fatalf("refused sync choices = %+v, want finish_reason=content_filter", syncResp.Choices)
+	}
+
+	refusedStream := doOpenAIRequest(f.router, http.MethodPost, "/v1/chat/completions", `{
+		"model": "kb:kb-a",
+		"messages": [{"role": "user", "content": "What is policy?"}],
+		"stream": true
+	}`, headers)
+	if refusedStream.Code != http.StatusOK {
+		t.Fatalf("refused stream status = %d, want 200: %s", refusedStream.Code, refusedStream.Body.String())
+	}
+	refusedChunks, sawDone := parseOpenAISSE(t, refusedStream.Body.String())
+	if !sawDone || len(refusedChunks) == 0 {
+		t.Fatalf("refused stream did not complete cleanly: %s", refusedStream.Body.String())
+	}
+	lastChoice := refusedChunks[len(refusedChunks)-1].Choices
+	if len(lastChoice) != 1 || lastChoice[0].FinishReason == nil || *lastChoice[0].FinishReason != "content_filter" {
+		t.Fatalf("refused stream final finish_reason = %+v, want content_filter", lastChoice)
+	}
+
+	// 4. Streaming post-start error emits SSE error frame + [DONE] with NO fake fallback text or finish_reason=stop.
+	recPostStart := httptest.NewRecorder()
+	cPostStart, _ := gin.CreateTestContext(recPostStart)
+	postStream := newOpenAISSEStream(cPostStart, time.Now().Unix(), "kb:kb-a")
+	if err := postStream.ensureStarted(); err != nil {
+		t.Fatalf("ensureStarted: %v", err)
+	}
+	spec, _ := classifyAnswerFailure(conversation.AnswerFailed, conversation.CodeModelError)
+	if err := postStream.emitErrorSpec(spec, nil); err != nil {
+		t.Fatalf("emitErrorSpec: %v", err)
+	}
+	postBody := recPostStart.Body.String()
+	if !strings.Contains(postBody, `"code":"bad_gateway"`) || !strings.Contains(postBody, "data: [DONE]") {
+		t.Fatalf("post-start SSE error frame missing bad_gateway or [DONE]: %q", postBody)
+	}
+	if strings.Contains(postBody, `"finish_reason":"stop"`) || strings.Contains(postBody, "insufficient evidence") {
+		t.Fatalf("post-start SSE error must not emit fake fallback text or finish_reason=stop: %q", postBody)
+	}
 }

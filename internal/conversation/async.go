@@ -65,10 +65,14 @@ type storedAnswerScope struct {
 
 // PreparedAnswer is the API-side result of accepting one question. Existing is
 // set for an idempotent retry; the caller should replay the recorded answer
-// instead of waiting for a new terminal event.
+// instead of waiting for a new terminal event. When a previously FAILED job is
+// requeued (or a caller attaches to an in-flight retry), StartAfterSequence
+// points past the earlier attempt's terminal events so tails skip stale
+// EventError/EventComplete rows from Attempt 1.
 type PreparedAnswer struct {
-	RequestID string
-	Existing  *AnswerResult
+	RequestID          string
+	Existing           *AnswerResult
+	StartAfterSequence int
 }
 
 // AsyncEnabled reports whether POST /sessions/:id/messages should enqueue work.
@@ -96,6 +100,7 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 	if err != nil {
 		return PreparedAnswer{}, err
 	}
+	startAfter := 0
 	if !created {
 		// The answer may have landed between the pre-flight lookup and the
 		// insert; otherwise an active job is already generating it.
@@ -105,15 +110,20 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 			return PreparedAnswer{RequestID: prepared.requestID, Existing: &recorded}, nil
 		}
 		if job.Status != AnswerJobFailed {
-			return PreparedAnswer{RequestID: prepared.requestID}, nil
+			if job.Status == AnswerJobQueued || job.Status == AnswerJobRunning {
+				startAfter = s.latestTerminalEventSequence(ctx, principal, prepared.requestID)
+			}
+			return PreparedAnswer{RequestID: prepared.requestID, StartAfterSequence: startAfter}, nil
 		}
-		requeued, err := s.requeueAnswerJob(ctx, &job, prepared)
+		requeued, requeuedAfter, err := s.requeueAnswerJob(ctx, &job, prepared)
 		if err != nil {
 			return PreparedAnswer{}, err
 		}
 		if !requeued {
-			return PreparedAnswer{RequestID: prepared.requestID}, nil
+			startAfter = s.latestTerminalEventSequence(ctx, principal, prepared.requestID)
+			return PreparedAnswer{RequestID: prepared.requestID, StartAfterSequence: startAfter}, nil
 		}
+		startAfter = requeuedAfter
 	} else {
 		if _, err := s.persistMessage(ctx, models.Message{
 			ConversationID: prepared.conversation.ID, TenantID: principal.TenantID, KnowledgeBaseID: prepared.conversation.KnowledgeBaseID,
@@ -145,7 +155,49 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 	}); err != nil {
 		return PreparedAnswer{}, s.abortAnswerJob(ctx, &job, CodeQueueUnavailable, fmt.Errorf("enqueue answer job: %w", err))
 	}
-	return PreparedAnswer{RequestID: job.RequestID}, nil
+	return PreparedAnswer{RequestID: job.RequestID, StartAfterSequence: startAfter}, nil
+}
+
+func (s *Service) latestTerminalEventSequence(ctx context.Context, principal authz.Principal, requestID string) int {
+	events, err := s.ReplayEvents(ctx, principal, requestID, 0)
+	if err != nil {
+		return 0
+	}
+	latest := 0
+	for _, ev := range events {
+		if (ev.Type == EventError || ev.Type == EventComplete) && ev.Sequence > latest {
+			latest = ev.Sequence
+		}
+	}
+	return latest
+}
+
+// sanitizedAnswerErrorMessage maps internal failure codes to static client-safe
+// messages so raw infrastructure errors (DSNs, IPs, SQL, stack traces) are
+// never persisted into stream_events EventError payloads.
+func sanitizedAnswerErrorMessage(code string) string {
+	switch strings.TrimSpace(code) {
+	case CodeTimeout:
+		return "answer generation timed out"
+	case CodeCancelled, CodeClientDisconnected:
+		return "answer generation was cancelled"
+	case CodeModelError:
+		return "upstream model service failed to generate an answer"
+	case apperror.CodeQuotaExceeded:
+		return "model budget quota exceeded"
+	case CodeForbidden:
+		return "access denied for this knowledge base"
+	case CodeWorkerLost:
+		return "the worker lease expired before the answer completed"
+	case CodeWorkerError:
+		return "answer worker failed to complete the request"
+	case CodeQueueUnavailable:
+		return "answer queue is temporarily unavailable"
+	case CodeJobInvalid:
+		return "answer job payload is invalid"
+	default:
+		return "answer generation failed"
+	}
 }
 
 // RunAnswer executes one queued answer job. It is safe to call more than once:
@@ -291,6 +343,22 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	return finalizeComplete(result.Status, result.ErrorCode)
 }
 
+const (
+	minAnswerLeaseHeartbeatInterval = 10 * time.Millisecond
+	maxAnswerLeaseHeartbeatInterval = 10 * time.Second
+)
+
+func answerLeaseHeartbeatInterval(leaseTTL time.Duration) time.Duration {
+	interval := leaseTTL / 3
+	if interval > maxAnswerLeaseHeartbeatInterval {
+		interval = maxAnswerLeaseHeartbeatInterval
+	}
+	if interval < minAnswerLeaseHeartbeatInterval {
+		interval = minAnswerLeaseHeartbeatInterval
+	}
+	return interval
+}
+
 // startAnswerLeaseHeartbeat periodically extends the claimed job's lease while
 // long retrieval/tool/LLM runs execute so the stale sweeper does not reclaim an
 // active worker mid-flight. If ownership is lost, it cancels runCtx immediately
@@ -300,10 +368,7 @@ func (s *Service) startAnswerLeaseHeartbeat(ctx context.Context, job *models.Ans
 	if !ok || job == nil || job.LeaseOwner == "" || s.leaseTTL <= 0 {
 		return ctx, func() {}, func() bool { return false }
 	}
-	interval := s.leaseTTL / 3
-	if interval < 10*time.Millisecond {
-		interval = 10 * time.Millisecond
-	}
+	interval := answerLeaseHeartbeatInterval(s.leaseTTL)
 	runCtx, cancelRun := context.WithCancel(ctx)
 	hbCtx, cancelHB := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -367,6 +432,14 @@ func (s *Service) SweepStaleAnswers(ctx context.Context, now time.Time, limit in
 	if limit <= 0 {
 		limit = 100
 	}
+	staleMsg := sanitizedAnswerErrorMessage(CodeWorkerLost)
+	if atomicStore, ok := s.jobs.(atomicTerminalAnswerJobStore); ok {
+		rows, err := atomicStore.SweepStaleWithTerminalEvents(ctx, now, limit, CodeWorkerLost, staleMsg)
+		if err != nil {
+			return 0, err
+		}
+		return int64(len(rows)), nil
+	}
 	rows, err := s.jobs.SweepStale(ctx, now, limit)
 	if err != nil {
 		return 0, err
@@ -375,14 +448,9 @@ func (s *Service) SweepStaleAnswers(ctx context.Context, now time.Time, limit in
 	for _, row := range rows {
 		job := models.AnswerJob{ID: row.ID, TenantID: row.TenantID, UserID: row.UserID, RequestID: row.RequestID}
 		jobCtx := tenantdb.WithTenant(ctx, row.TenantID)
-		emit := s.jobEvents(jobCtx, &job, nil)
-		if err := emit(EventError, map[string]any{"code": CodeWorkerLost, "message": "the worker lease expired before the answer completed"}); err != nil {
-			slog.Warn("sweep_stale_answer_emit_error_failed", "job_id", row.ID, "tenant_id", row.TenantID, "error", err)
-			emitErrs = append(emitErrs, fmt.Errorf("emit stale error for job %s: %w", row.ID, err))
-		}
-		if err := emit(EventComplete, map[string]any{"status": AnswerFailed, "code": CodeWorkerLost}); err != nil {
-			slog.Warn("sweep_stale_answer_emit_complete_failed", "job_id", row.ID, "tenant_id", row.TenantID, "error", err)
-			emitErrs = append(emitErrs, fmt.Errorf("emit stale complete for job %s: %w", row.ID, err))
+		if err := s.emitFailedTerminalEventsFallback(jobCtx, &job, CodeWorkerLost, staleMsg); err != nil {
+			slog.Warn("sweep_stale_answer_emit_failed", "job_id", row.ID, "tenant_id", row.TenantID, "error", err)
+			emitErrs = append(emitErrs, fmt.Errorf("emit stale terminal events for job %s: %w", row.ID, err))
 		}
 	}
 	return int64(len(rows)), errors.Join(emitErrs...)
@@ -441,34 +509,37 @@ func (s *Service) claimAnswerJob(ctx context.Context, task tasks.Answer) (models
 	return models.AnswerJob{}, false, nil
 }
 
-func (s *Service) requeueAnswerJob(ctx context.Context, job *models.AnswerJob, prepared preparedAnswer) (bool, error) {
+func (s *Service) requeueAnswerJob(ctx context.Context, job *models.AnswerJob, prepared preparedAnswer) (bool, int, error) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
 	scopeJSON, err := encodeAuthorizationScope(prepared.scope, prepared.principal)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	values := map[string]any{
 		"status": AnswerJobQueued, "lease_owner": "", "lease_until": nil,
 		"error_code": "", "scope_json": &scopeJSON, "updated_at": time.Now(),
 	}
+	startAfter := job.NextSequence
 	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok {
-		updated, err := fenced.RequeueIfFailed(writeCtx, job.ID, job.TenantID, values)
+		seq, updated, err := fenced.RequeueIfFailed(writeCtx, job.ID, job.TenantID, values)
 		if err != nil {
-			return false, fmt.Errorf("requeue answer job: %w", err)
+			return false, 0, fmt.Errorf("requeue answer job: %w", err)
 		}
 		if !updated {
-			return false, nil
+			return false, 0, nil
 		}
+		startAfter = seq
 	} else if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
-		return false, fmt.Errorf("requeue answer job: %w", err)
+		return false, 0, fmt.Errorf("requeue answer job: %w", err)
 	}
 	job.Status = AnswerJobQueued
 	job.LeaseOwner = ""
 	job.LeaseUntil = nil
 	job.ErrorCode = ""
 	job.ScopeJSON = &scopeJSON
-	return true, nil
+	job.NextSequence = startAfter
+	return true, startAfter, nil
 }
 
 func (s *Service) verifyAnswerJobLease(ctx context.Context, job *models.AnswerJob) (bool, error) {
@@ -548,6 +619,19 @@ func (s *Service) abortAnswerJob(ctx context.Context, job *models.AnswerJob, cod
 func (s *Service) failAnswerJob(ctx context.Context, job *models.AnswerJob, code string, cause error) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
+	if cause != nil {
+		slog.Warn("answer_job_failed",
+			"job_id", job.ID, "tenant_id", job.TenantID, "request_id", job.RequestID,
+			"code", code, "error", cause,
+		)
+	}
+	msg := sanitizedAnswerErrorMessage(code)
+	if atomicStore, ok := s.jobs.(atomicTerminalAnswerJobStore); ok && job.LeaseOwner != "" {
+		if _, err := atomicStore.FailIfOwnedWithTerminalEvents(writeCtx, job.ID, job.TenantID, job.LeaseOwner, code, msg, time.Now()); err != nil {
+			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+		}
+		return nil
+	}
 	values := map[string]any{
 		"status": AnswerJobFailed, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
 	}
@@ -564,9 +648,7 @@ func (s *Service) failAnswerJob(ctx context.Context, job *models.AnswerJob, code
 			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
 		}
 	}
-	emit := s.jobEvents(ctx, job, nil)
-	_ = emit(EventError, map[string]any{"code": code, "message": cause.Error()})
-	_ = emit(EventComplete, map[string]any{"status": AnswerFailed, "code": code})
+	_ = s.emitFailedTerminalEventsFallback(ctx, job, code, msg)
 	return nil
 }
 
@@ -575,6 +657,19 @@ func (s *Service) failAnswerJob(ctx context.Context, job *models.AnswerJob, code
 func (s *Service) failAnswerJobUnclaimed(ctx context.Context, job *models.AnswerJob, code string, cause error) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
+	if cause != nil {
+		slog.Warn("answer_job_failed_unclaimed",
+			"job_id", job.ID, "tenant_id", job.TenantID, "request_id", job.RequestID,
+			"code", code, "error", cause,
+		)
+	}
+	msg := sanitizedAnswerErrorMessage(code)
+	if atomicStore, ok := s.jobs.(atomicTerminalAnswerJobStore); ok {
+		if _, err := atomicStore.FailNonTerminalWithTerminalEvents(writeCtx, job.ID, job.TenantID, code, msg, time.Now()); err != nil {
+			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+		}
+		return nil
+	}
 	values := map[string]any{
 		"status": AnswerJobFailed, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
 	}
@@ -591,10 +686,38 @@ func (s *Service) failAnswerJobUnclaimed(ctx context.Context, job *models.Answer
 			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
 		}
 	}
-	emit := s.jobEvents(ctx, job, nil)
-	_ = emit(EventError, map[string]any{"code": code, "message": cause.Error()})
-	_ = emit(EventComplete, map[string]any{"status": AnswerFailed, "code": code})
+	_ = s.emitFailedTerminalEventsFallback(ctx, job, code, msg)
 	return nil
+}
+
+func (s *Service) emitFailedTerminalEventsFallback(ctx context.Context, job *models.AnswerJob, code, message string) error {
+	emitEvent := func(eventType string, data map[string]any) error {
+		seqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
+		defer cancel()
+		var (
+			seq int
+			err error
+		)
+		if failedSeq, ok := s.jobs.(failedSequenceAnswerJobStore); ok {
+			var stillFailed bool
+			seq, stillFailed, err = failedSeq.NextSequenceIfFailed(seqCtx, job.ID, job.TenantID)
+			if err != nil {
+				return err
+			}
+			if !stillFailed {
+				return nil
+			}
+		} else {
+			seq, err = s.nextAnswerSequence(seqCtx, job.ID, job.TenantID)
+			if err != nil {
+				return err
+			}
+		}
+		return s.appendEventAt(ctx, job.RequestID, job.TenantID, job.UserID, seq, eventType, data, nil)
+	}
+	err1 := emitEvent(EventError, map[string]any{"code": code, "message": message})
+	err2 := emitEvent(EventComplete, map[string]any{"status": AnswerFailed, "code": code})
+	return errors.Join(err1, err2)
 }
 
 // jobEvents appends events at the job's shared sequence. emit is nil for worker

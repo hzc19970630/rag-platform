@@ -16,6 +16,7 @@ env:
   # Runners are outside mainland China; the repository default goproxy.cn is
   # slow there and is used by both the Go toolchain and Docker builds.
   GO_PROXY: https://proxy.golang.org,direct
+  GO_SUMDB: sum.golang.org
 
 jobs:
   verify:
@@ -97,6 +98,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
           python -m unittest discover -s examples/connector-plugins -p "test_*.py" -v
           python -m unittest discover -s scripts -p "test_*.py" -v
+          python -m unittest discover -s scripts/evalkit/tests -p "test_*.py" -v
           python scripts/b7a_corpus_benchmark.py --self-test
           python -m venv /tmp/venv-docreader
           /tmp/venv-docreader/bin/pip install -q -r services/docreader/requirements.txt
@@ -301,9 +303,7 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Validate evaluation sets
-        run: |
-          make eval-validate
-          python3 -m scripts.evalkit.integrity --strict tests/eval/realistic/eval_set.json
+        run: make eval-validate
       - name: Prepare evaluation environment
         if: steps.credentials.outputs.enabled == 'true'
         run: |
@@ -336,10 +336,10 @@ jobs:
       - name: Check API health
         if: steps.credentials.outputs.enabled == 'true'
         run: curl -fsS http://localhost:8082/healthz
-      - name: Run M3 gate
+      - name: Run realistic eval gate
         id: m3
         if: steps.credentials.outputs.enabled == 'true'
-        run: python3 scripts/eval_suite.py --suite m3 --report-dir tests/eval/ci --redact-base-url --embedding-model "$EVAL_EMBEDDING_MODEL" --embedding-dimension "$EVAL_EMBEDDING_DIMENSION"
+        run: python3 scripts/eval_suite.py --suite realistic --report-dir tests/eval/ci --redact-base-url --embedding-model "$EVAL_EMBEDDING_MODEL" --embedding-dimension "$EVAL_EMBEDDING_DIMENSION"
       - name: Run M7 evaluation
         if: always() && steps.credentials.outputs.enabled == 'true' && (steps.m3.outcome == 'success' || steps.m3.outcome == 'failure')
         run: python3 scripts/eval_suite.py --suite m7 --report-dir tests/eval/ci --redact-base-url
@@ -419,6 +419,7 @@ jobs:
           tags: rag-platform-api:ci
           build-args: |
             GOPROXY=${{ env.GO_PROXY }}
+            GOSUMDB=${{ env.GO_SUMDB }}
           cache-from: type=gha,scope=ci-api
           cache-to: type=gha,mode=max,scope=ci-api
       - name: Trivy api image scan (linux/amd64)
@@ -451,6 +452,7 @@ jobs:
           tags: rag-platform-api:ci-arm64
           build-args: |
             GOPROXY=${{ env.GO_PROXY }}
+            GOSUMDB=${{ env.GO_SUMDB }}
           cache-from: type=gha,scope=ci-api-arm64
           cache-to: type=gha,mode=max,scope=ci-api-arm64
       - name: Verify api arm64 architecture and scan
@@ -505,8 +507,31 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
+      - name: Build docreader image (INSTALL_RAPIDOCR=1, linux/amd64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/docreader/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: rag-platform-docreader:ci-rapidocr
+          build-args: |
+            INSTALL_RAPIDOCR=1
+          cache-from: type=gha,scope=ci-docreader-rapidocr
+          cache-to: type=gha,mode=max,scope=ci-docreader-rapidocr
+      - name: Smoke check RapidOCR offline engine import
+        run: docker run --rm rag-platform-docreader:ci-rapidocr python -c "import rapidocr_onnxruntime, docreader_pkg.offline_ocr as o; assert o._rapidocr_installed()"
+      - name: Trivy docreader RapidOCR image scan (linux/amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-docreader:ci-rapidocr
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
       - name: Clean docreader images
-        run: docker rmi -f rag-platform-docreader:ci rag-platform-docreader:ci-arm64 || true
+        run: docker rmi -f rag-platform-docreader:ci rag-platform-docreader:ci-arm64 rag-platform-docreader:ci-rapidocr || true
       - name: Build tablehouse image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -560,6 +585,7 @@ jobs:
           tags: rag-platform-mcp:ci
           build-args: |
             GOPROXY=${{ env.GO_PROXY }}
+            GOSUMDB=${{ env.GO_SUMDB }}
           cache-from: type=gha,scope=ci-mcp
           cache-to: type=gha,mode=max,scope=ci-mcp
       - name: Trivy mcp image scan (linux/amd64)
@@ -581,6 +607,7 @@ jobs:
           tags: rag-platform-mcp:ci-arm64
           build-args: |
             GOPROXY=${{ env.GO_PROXY }}
+            GOSUMDB=${{ env.GO_SUMDB }}
           cache-from: type=gha,scope=ci-mcp-arm64
           cache-to: type=gha,mode=max,scope=ci-mcp-arm64
       - name: Verify mcp arm64 architecture

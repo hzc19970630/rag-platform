@@ -37,6 +37,8 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   let lastSequence = 0;
   let complete = false;
   let accumulatedDelta = "";
+  let postError: unknown;
+  let notFoundDuringPostRecovery = false;
 
   const handle = (event: StreamEvent) => {
     if (options.signal.aborted || complete) return;
@@ -45,9 +47,19 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     // the server-side SSE tail budget expires; ignore it so the reconnect loop
     // resumes cleanly from lastSequence without surfacing a false error.
     if (isError && event.data?.code === "tail_timeout") return;
-    if (!isError && event.sequence <= lastSequence) return;
-    if (event.sequence > lastSequence) {
-      lastSequence = event.sequence;
+    if (
+      isError &&
+      event.data?.code === "not_found" &&
+      lastSequence === 0 &&
+      postError !== undefined
+    ) {
+      notFoundDuringPostRecovery = true;
+      return;
+    }
+    const seq = typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
+    if (!isError && seq > 0 && seq <= lastSequence) return;
+    if (seq > lastSequence) {
+      lastSequence = seq;
     }
     if (event.type === "thinking" && event.data?.revoked === true) {
       accumulatedDelta = "";
@@ -79,7 +91,6 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     options.onEvent(event);
   };
 
-  let postError: unknown;
   options.onStatus?.("connecting");
   try {
     await streamPost(
@@ -118,6 +129,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     await sleep(delay, options.signal);
     const after = lastSequence;
     const path = `/requests/${encodeURIComponent(options.requestId)}/events?stream=1&after=${after}`;
+    notFoundDuringPostRecovery = false;
     try {
       await streamGet(path, handle, {
         signal: options.signal,
@@ -125,18 +137,25 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
       });
     } catch (cause) {
       if (options.signal.aborted) throw cause;
-      if (cause instanceof ApiError && cause.status === 404 && lastSequence === 0 && postError !== undefined) {
+      if (
+        cause instanceof ApiError &&
+        (cause.status === 404 || cause.code === "not_found") &&
+        lastSequence === 0 &&
+        postError !== undefined
+      ) {
         throw postError;
       }
       if (isClientError(cause)) throw cause;
       lastError = cause;
     }
+    if (notFoundDuringPostRecovery) throw postError;
     if (complete) return;
     // Reset backoff & consecutive-failure budget whenever forward progress arrived
     // so long healthy generations across multiple server tail windows never terminate early.
     if (lastSequence > after) {
       attempt = 0;
       lastError = undefined;
+      postError = undefined;
     } else {
       attempt += 1;
     }

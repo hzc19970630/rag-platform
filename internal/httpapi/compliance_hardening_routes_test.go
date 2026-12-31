@@ -204,6 +204,7 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 	}
 
 	// Candidate policy dry-run with builtin + custom rules + bad payloads
+	customCandidate := []contract.DLPCustomRule{{Name: "acct", Pattern: `ABC-\d{6}`, Replacement: "[ACCT]", Enabled: true}}
 	rec = doReq(http.MethodPost, "/api/v1/compliance/dlp/test", "u-owner", contract.DLPTestRequest{
 		Text: "token=ABC-123456",
 		Policy: &contract.DLPPolicyUpsertRequest{
@@ -213,7 +214,7 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 			ApplyOnQuery:  true,
 			ApplyOnOutput: true,
 			BuiltinRules:  []contract.DLPBuiltinRule{{ID: "cn_mobile", Enabled: true}},
-			CustomRules:   []contract.DLPCustomRule{{Name: "acct", Pattern: `ABC-\d{6}`, Replacement: "[ACCT]", Enabled: true}},
+			CustomRules:   &customCandidate,
 		},
 	})
 	if rec.Code != http.StatusOK {
@@ -245,5 +246,57 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 		if strings.Contains(metricKey, "audit_chain_verify_failures_total") && strings.Contains(metricKey, "t-fin") {
 			t.Fatalf("audit_chain_verify_failures_total must not carry raw tenant label: %q", metricKey)
 		}
+	}
+
+	// P1-3: PUT /compliance/dlp-policies preserves customRules when omitted/null and clears when explicit [].
+	seedCustom := []contract.DLPCustomRule{
+		{Name: "secret_proj", Pattern: `PROJ-\d{4}`, Action: "redact", Replacement: "[PROJ]", Enabled: true},
+	}
+	rec = doReq(http.MethodPut, "/api/v1/compliance/dlp-policies", "u-owner", contract.DLPPolicyUpsertRequest{
+		Enabled: true, Mode: "mask", ApplyOnIngest: true, ApplyOnQuery: true, ApplyOnOutput: true,
+		CustomRules: &seedCustom,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("seed dlp policy with custom rule = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	doRawPut := func(rawJSON string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/compliance/dlp-policies", strings.NewReader(rawJSON))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Dev-Tenant-ID", "t-fin")
+		req.Header.Set("X-Dev-User-ID", "u-owner")
+		r := httptest.NewRecorder()
+		router.ServeHTTP(r, req)
+		return r
+	}
+
+	// Omitting customRules preserves the existing rule.
+	rec = doRawPut(`{"enabled":true,"mode":"block","applyOnIngest":true,"applyOnQuery":true,"applyOnOutput":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put dlp omitting customRules = %d: %s", rec.Code, rec.Body.String())
+	}
+	var savedPol contract.DLPPolicy
+	if err := json.Unmarshal(rec.Body.Bytes(), &savedPol); err != nil {
+		t.Fatalf("decode saved policy: %v", err)
+	}
+	if len(savedPol.CustomRules) != 1 || savedPol.CustomRules[0].Name != "secret_proj" {
+		t.Fatalf("omitting customRules wiped custom rules: %+v", savedPol.CustomRules)
+	}
+
+	// Explicit empty slice pointer in typed request clears custom rules without emitting null for nil.
+	emptyCustom := []contract.DLPCustomRule{}
+	rec = doReq(http.MethodPut, "/api/v1/compliance/dlp-policies", "u-owner", contract.DLPPolicyUpsertRequest{
+		Enabled: true, Mode: "block", ApplyOnIngest: true, ApplyOnQuery: true, ApplyOnOutput: true,
+		CustomRules: &emptyCustom,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put dlp clearing customRules = %d: %s", rec.Code, rec.Body.String())
+	}
+	savedPol = contract.DLPPolicy{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &savedPol); err != nil {
+		t.Fatalf("decode cleared policy: %v", err)
+	}
+	if len(savedPol.CustomRules) != 0 {
+		t.Fatalf("explicit empty customRules must clear custom rules, got %+v", savedPol.CustomRules)
 	}
 }

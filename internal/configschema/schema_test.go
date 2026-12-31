@@ -38,8 +38,8 @@ func TestDefaultsComeFromSchema(t *testing.T) {
 	if got := len(FieldsFor(DomainChunking)); got != 5 {
 		t.Fatalf("chunking field count = %d", got)
 	}
-	if got := StringDefault("strategy"); got != ChunkStrategyMarkerAwareWindow {
-		t.Fatalf("chunking strategy default = %q, want %q", got, ChunkStrategyMarkerAwareWindow)
+	if got := StringDefault("strategy"); got != ChunkStrategyTokenAware {
+		t.Fatalf("chunking strategy default = %q, want %q", got, ChunkStrategyTokenAware)
 	}
 	strategyField, ok := FieldByKey(DomainChunking, "strategy")
 	if !ok || strategyField.Kind != KindString || len(strategyField.Enum) != 3 {
@@ -116,7 +116,7 @@ func TestValidateChunkingRejectsRelations(t *testing.T) {
 	if err := Validate(DomainChunking, rawMap(t, map[string]any{"strategy": 42})); err == nil || !strings.Contains(err.Error(), "strategy must be a string") {
 		t.Fatalf("non-string strategy error = %v", err)
 	}
-	if defaults := DefaultValuesFor(DomainChunking); defaults["strategy"] != ChunkStrategyMarkerAwareWindow {
+	if defaults := DefaultValuesFor(DomainChunking); defaults["strategy"] != ChunkStrategyTokenAware {
 		t.Fatalf("DefaultValuesFor(chunking)[strategy] = %v", defaults["strategy"])
 	}
 }

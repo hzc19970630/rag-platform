@@ -2,8 +2,12 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -11,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
+	"github.com/hzc19970630/rag-platform/internal/platform/token"
 )
 
 // embeddingSpaceResolver is the registry subset the router needs. Keeping it
@@ -18,6 +23,16 @@ import (
 type embeddingSpaceResolver interface {
 	ResolveEmbedding(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.EmbeddingSpace, error)
 	ResolveEmbeddingModelSpace(ctx context.Context, tenantID, modelName string) (modelregistry.EmbeddingSpace, error)
+}
+
+type embeddingBudgetGovernance interface {
+	CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
+	ReleaseBudgetReservation(ctx context.Context, tenantID, knowledgeBaseID, requestID string)
+}
+
+type usageReportingEmbedder interface {
+	EmbedWithUsage(ctx context.Context, texts []string) ([][]float32, int, error)
 }
 
 // embeddingRouter resolves the exact adapter for a knowledge base's vector
@@ -64,7 +79,7 @@ func (r *embeddingRouter) ResolveEmbedding(ctx context.Context, tenantID, knowle
 	if err != nil {
 		return embedding.Binding{}, nil, fmt.Errorf("knowledge base %s: %w", knowledgeBaseID, err)
 	}
-	return binding, adapter, nil
+	return binding, r.wrapMetered(adapter, tenantID, knowledgeBaseID, binding.Model), nil
 }
 
 // EmbedderForModel builds the adapter for a model name that is not (yet) the
@@ -74,7 +89,119 @@ func (r *embeddingRouter) EmbedderForModel(ctx context.Context, tenantID, modelN
 	if err != nil {
 		return embedding.Binding{}, nil, err
 	}
-	return r.resolveSpace(space)
+	binding, adapter, err := r.resolveSpace(space)
+	if err != nil {
+		return embedding.Binding{}, nil, err
+	}
+	return binding, r.wrapMetered(adapter, tenantID, "", binding.Model), nil
+}
+
+func (r *embeddingRouter) wrapMetered(adapter embedding.Embedder, tenantID, kbID, modelName string) embedding.Embedder {
+	if adapter == nil || strings.TrimSpace(tenantID) == "" {
+		return adapter
+	}
+	gov, ok := r.spaces.(embeddingBudgetGovernance)
+	if !ok || gov == nil {
+		return adapter
+	}
+	return &meteredEmbedder{
+		inner:      adapter,
+		governance: gov,
+		tenantID:   strings.TrimSpace(tenantID),
+		kbID:       strings.TrimSpace(kbID),
+		modelName:  strings.TrimSpace(modelName),
+	}
+}
+
+type meteredEmbedder struct {
+	inner      embedding.Embedder
+	governance embeddingBudgetGovernance
+	tenantID   string
+	kbID       string
+	modelName  string
+}
+
+func (m *meteredEmbedder) Dimension() int { return m.inner.Dimension() }
+func (m *meteredEmbedder) Name() string   { return m.inner.Name() }
+
+func (m *meteredEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 || m.governance == nil || m.tenantID == "" {
+		return m.inner.Embed(ctx, texts)
+	}
+	reqID := newEmbedBudgetRequestID()
+	checkRes, err := m.governance.CheckBudget(ctx, m.tenantID, m.kbID, "embedding", reqID, "system")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(checkRes.ReservationID) != "" {
+		reqID = checkRes.ReservationID
+	}
+	usageRecorded := false
+	defer func() {
+		if !usageRecorded {
+			m.governance.ReleaseBudgetReservation(context.WithoutCancel(ctx), m.tenantID, m.kbID, reqID)
+		}
+	}()
+
+	var (
+		vectors      [][]float32
+		promptTokens int
+	)
+	if reporter, ok := m.inner.(usageReportingEmbedder); ok {
+		vectors, promptTokens, err = reporter.EmbedWithUsage(ctx, texts)
+	} else {
+		vectors, err = m.inner.Embed(ctx, texts)
+		if err == nil {
+			for _, text := range texts {
+				promptTokens += token.Estimate(text)
+			}
+		}
+	}
+	modelName := m.modelName
+	if modelName == "" {
+		modelName = strings.TrimSpace(m.inner.Name())
+	}
+	if err != nil {
+		// Still bill completed earlier batches if EmbedWithUsage reported partial spend.
+		if promptTokens > 0 && modelName != "" {
+			if recordErr := m.governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
+				TenantID:        m.tenantID,
+				KnowledgeBaseID: m.kbID,
+				Operation:       "embedding",
+				Model:           modelName,
+				PromptTokens:    promptTokens,
+				RequestID:       reqID,
+				ActorID:         "system",
+			}); recordErr != nil {
+				slog.Warn("embedding_usage_record_failed", "tenant_id", m.tenantID, "knowledge_base_id", m.kbID, "model", modelName, "error", recordErr)
+			} else {
+				usageRecorded = true
+			}
+		}
+		return nil, err
+	}
+	if recordErr := m.governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
+		TenantID:        m.tenantID,
+		KnowledgeBaseID: m.kbID,
+		Operation:       "embedding",
+		Model:           modelName,
+		PromptTokens:    promptTokens,
+		RequestID:       reqID,
+		ActorID:         "system",
+	}); recordErr != nil {
+		slog.Warn("embedding_usage_record_failed", "tenant_id", m.tenantID, "knowledge_base_id", m.kbID, "model", modelName, "error", recordErr)
+	} else if modelName != "" {
+		usageRecorded = true
+	}
+	return vectors, nil
+}
+
+func newEmbedBudgetRequestID() string {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err == nil {
+		return "embed:" + hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("embed:%d", time.Now().UTC().UnixNano())
 }
 
 func (r *embeddingRouter) resolveSpace(space modelregistry.EmbeddingSpace) (embedding.Binding, embedding.Embedder, error) {

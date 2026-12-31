@@ -2,12 +2,20 @@ package accessreview
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestDelegatedNonAdminReviewerCannotRevokeAdminAPIKeyOrSCIMToken(t *testing.T) {
@@ -510,5 +518,199 @@ func TestSelfApprovalBlockedForDepartmentAndGroupFolderACL(t *testing.T) {
 		Decision: "confirm", Reason: "independent group review",
 	}); err != nil {
 		t.Fatalf("owner confirming group folder ACL failed: %v", err)
+	}
+}
+
+type arPGRecorder struct {
+	mu       sync.Mutex
+	events   []string
+	lockKeys []string
+	queries  []string
+}
+
+type arFakeConnector struct{ rec *arPGRecorder }
+
+func (c *arFakeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &arFakeConn{rec: c.rec}, nil
+}
+func (c *arFakeConnector) Driver() driver.Driver { return &arFakeDriver{rec: c.rec} }
+
+type arFakeDriver struct{ rec *arPGRecorder }
+
+func (d *arFakeDriver) Open(string) (driver.Conn, error) { return &arFakeConn{rec: d.rec}, nil }
+
+type arFakeConn struct{ rec *arPGRecorder }
+
+func (*arFakeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (*arFakeConn) Close() error                        { return nil }
+func (*arFakeConn) Begin() (driver.Tx, error)           { return &arFakeTx{}, nil }
+func (*arFakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &arFakeTx{}, nil
+}
+func (c *arFakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	if strings.Contains(query, "pg_advisory_xact_lock") && len(args) > 0 {
+		if key, ok := args[0].Value.(string); ok {
+			c.rec.lockKeys = append(c.rec.lockKeys, key)
+			c.rec.events = append(c.rec.events, "lock:"+key)
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+func (c *arFakeConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	c.rec.queries = append(c.rec.queries, query)
+	upper := strings.ToUpper(query)
+	switch {
+	case strings.Contains(query, `"memberships"`):
+		c.rec.events = append(c.rec.events, "query:memberships")
+		if strings.Contains(upper, "COUNT(") {
+			return &arSingleRow{cols: []string{"count"}, vals: []driver.Value{int64(2)}}, nil
+		}
+		for _, a := range args {
+			if s, ok := a.Value.(string); ok && s == "member-a" {
+				return &arSingleRow{cols: []string{"tenant_id", "user_id", "role"}, vals: []driver.Value{"tenant-a", "member-a", "member"}}, nil
+			}
+		}
+		return &arSingleRow{cols: []string{"tenant_id", "user_id", "role"}, vals: []driver.Value{"tenant-a", "owner-a", "owner"}}, nil
+	case strings.Contains(query, `"access_review_campaigns"`):
+		tag := "query:campaign"
+		if strings.Contains(upper, "FOR UPDATE") {
+			tag += ":for_update"
+		}
+		c.rec.events = append(c.rec.events, tag)
+		return &arSingleRow{
+			cols: []string{"id", "tenant_id", "status", "reviewer_id"},
+			vals: []driver.Value{"camp-1", "tenant-a", CampaignStatusOpen, "owner-a"},
+		}, nil
+	case strings.Contains(query, `"access_review_items"`):
+		if strings.Contains(upper, "COUNT(") {
+			return &arEmptyRows{cols: []string{"campaign_id", "decision", "has_risk", "count"}}, nil
+		}
+		tag := "query:item"
+		if strings.Contains(upper, "FOR UPDATE") {
+			tag += ":for_update"
+		}
+		c.rec.events = append(c.rec.events, tag)
+		return &arSingleRow{
+			cols: []string{"id", "tenant_id", "campaign_id", "subject_type", "subject_id", "decision"},
+			vals: []driver.Value{"item-1", "tenant-a", "camp-1", SubjectTenantMember, "member-a", DecisionPending},
+		}, nil
+	default:
+		return &arEmptyRows{cols: []string{"id"}}, nil
+	}
+}
+
+type arFakeTx struct{}
+
+func (*arFakeTx) Commit() error   { return nil }
+func (*arFakeTx) Rollback() error { return nil }
+
+type arSingleRow struct {
+	cols []string
+	vals []driver.Value
+	done bool
+}
+
+func (r *arSingleRow) Columns() []string { return r.cols }
+func (*arSingleRow) Close() error        { return nil }
+func (r *arSingleRow) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, r.vals)
+	return nil
+}
+
+type arEmptyRows struct{ cols []string }
+
+func (r *arEmptyRows) Columns() []string       { return r.cols }
+func (*arEmptyRows) Close() error              { return nil }
+func (*arEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+func TestCampaignSerializationLocksForUpdateAndMembershipLockBeforeActorRole(t *testing.T) {
+	rec := &arPGRecorder{}
+	sqlDB := sql.OpenDB(&arFakeConnector{rec: rec})
+	defer sqlDB.Close()
+	pgDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+	svc := NewService(pgDB, nil)
+	ctx := context.Background()
+	owner := principal("tenant-a", "owner-a", "session")
+
+	// 1. DecideItem revoking SubjectTenantMember acquires campaign lock, locks campaign & item FOR UPDATE,
+	//    and acquires membership:<tenantID> BEFORE querying actor's membership inside executeRevocationTx!
+	if _, err := svc.DecideItem(ctx, owner, "camp-1", "item-1", DecideItemInput{
+		Decision: "revoke", Reason: "offboard",
+	}); err != nil {
+		t.Fatalf("DecideItem fake pg: %v", err)
+	}
+	campLockIdx, campSelectIdx, itemSelectIdx, memLockIdx, actorMemIdx := -1, -1, -1, -1, -1
+	for i, ev := range rec.events {
+		switch {
+		case ev == "lock:access_review_campaign:tenant-a:camp-1" && campLockIdx < 0:
+			campLockIdx = i
+		case ev == "query:campaign:for_update" && campSelectIdx < 0:
+			campSelectIdx = i
+		case ev == "query:item:for_update" && itemSelectIdx < 0:
+			itemSelectIdx = i
+		case ev == "lock:membership:tenant-a" && memLockIdx < 0:
+			memLockIdx = i
+		case ev == "query:memberships" && memLockIdx >= 0 && actorMemIdx < 0:
+			actorMemIdx = i
+		}
+	}
+	if campLockIdx < 0 || campSelectIdx < campLockIdx || itemSelectIdx < campSelectIdx {
+		t.Fatalf("DecideItem must lock campaign advisory -> campaign FOR UPDATE -> item FOR UPDATE, events=%v", rec.events)
+	}
+	if memLockIdx < itemSelectIdx || actorMemIdx < memLockIdx {
+		t.Fatalf("SubjectTenantMember revocation must lock membership:tenant-a BEFORE reading actor role, events=%v", rec.events)
+	}
+
+	// 2. CompleteCampaign acquires campaign advisory lock + FOR UPDATE on campaign.
+	rec.events = nil
+	if _, err := svc.CompleteCampaign(ctx, owner, "camp-1"); err != nil {
+		t.Fatalf("CompleteCampaign fake pg: %v", err)
+	}
+	hasLock, hasForUpdate := false, false
+	for _, ev := range rec.events {
+		if ev == "lock:access_review_campaign:tenant-a:camp-1" {
+			hasLock = true
+		}
+		if hasLock && ev == "query:campaign:for_update" {
+			hasForUpdate = true
+		}
+	}
+	if !hasLock || !hasForUpdate {
+		t.Fatalf("CompleteCampaign must acquire campaign advisory lock then FOR UPDATE, events=%v", rec.events)
+	}
+
+	// 3. CancelCampaign acquires campaign advisory lock + FOR UPDATE on campaign.
+	rec.events = nil
+	if _, err := svc.CancelCampaign(ctx, owner, "camp-1"); err != nil {
+		t.Fatalf("CancelCampaign fake pg: %v", err)
+	}
+	hasLock, hasForUpdate = false, false
+	for _, ev := range rec.events {
+		if ev == "lock:access_review_campaign:tenant-a:camp-1" {
+			hasLock = true
+		}
+		if hasLock && ev == "query:campaign:for_update" {
+			hasForUpdate = true
+		}
+	}
+	if !hasLock || !hasForUpdate {
+		t.Fatalf("CancelCampaign must acquire campaign advisory lock then FOR UPDATE, events=%v", rec.events)
 	}
 }

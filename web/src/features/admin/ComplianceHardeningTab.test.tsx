@@ -135,4 +135,115 @@ describe("B8 ComplianceHardeningTab", () => {
     await waitFor(() => expect(egressFetches).toBeGreaterThanOrEqual(2));
     expect((hostsInput as HTMLTextAreaElement).value).toBe("dashscope.aliyuncs.com\napi.openai.com");
   });
+
+  it("preserves customRules on DLP save and dry-run test, syncs background customRules updates, and disables save while loading/errored", async () => {
+    const customRuleV1 = { name: "acct_rule", pattern: "ACCT-\\d{4}", action: "redact", replacement: "[ACCT]", enabled: true };
+    const customRuleV2 = { name: "ssn_rule", pattern: "SSN-\\d{4}", action: "block", enabled: true };
+    let dlpFetches = 0;
+    const baseImpl = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation((path: string, init?: { method?: string; body?: string }) => {
+      if (path === "/compliance/dlp-policies" && (!init || !init.method || init.method === "GET")) {
+        dlpFetches += 1;
+        return Promise.resolve({
+          items: [
+            {
+              id: "dlp-1",
+              tenantId: "tenant-a",
+              knowledgeBaseId: "",
+              enabled: true,
+              mode: "mask",
+              applyOnIngest: true,
+              applyOnQuery: true,
+              applyOnOutput: true,
+              builtinRules: [{ id: "cn_mobile", enabled: true, action: "mask" }],
+              customRules: dlpFetches === 1 ? [customRuleV1] : [customRuleV1, customRuleV2],
+              updatedBy: "owner-a",
+              createdAt: "2026-12-29T00:00:00Z",
+              updatedAt: "2026-12-29T00:00:00Z",
+            },
+          ],
+        });
+      }
+      if (path === "/compliance/dlp-policies" && init?.method === "PUT") {
+        return Promise.resolve({});
+      }
+      if (path === "/compliance/dlp/test") {
+        return Promise.resolve({ text: "ok", modified: true, blocked: false, total: 1, findings: [] });
+      }
+      return baseImpl(path);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <I18nextProvider i18n={i18n}>
+          <AntdApp>
+            <ComplianceHardeningTab active />
+          </AntdApp>
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(dlpFetches).toBe(1);
+      expect(screen.getAllByRole("switch")[0]).toBeChecked();
+    });
+
+    // Mark DLP form dirty by toggling the DLP enable switch, then refetch with updated customRules.
+    const switches = screen.getAllByRole("switch");
+    fireEvent.click(switches[0]);
+    expect(switches[0]).not.toBeChecked();
+    await client.invalidateQueries({ queryKey: ["compliance", "dlp-policies"] });
+    await waitFor(() => expect(dlpFetches).toBeGreaterThanOrEqual(2));
+    expect(switches[0]).not.toBeChecked();
+
+    // Dry-run test must forward synced customRules in policy payload.
+    const sampleArea = screen.getByPlaceholderText(i18n.t("admin.compliance.dlpTestPlaceholder"));
+    fireEvent.change(sampleArea, { target: { value: "ACCT-1234 SSN-5678" } });
+    const runTestBtn = screen.getByRole("button", { name: new RegExp(i18n.t("admin.compliance.dlpTestRun")) });
+    fireEvent.click(runTestBtn);
+
+    await waitFor(() => {
+      const testCall = apiMock.mock.calls.find(([p]) => p === "/compliance/dlp/test");
+      expect(testCall).toBeTruthy();
+      const body = JSON.parse(testCall![1].body);
+      expect(body.policy.customRules).toEqual([customRuleV1, customRuleV2]);
+    });
+
+    // Save DLP policy omits customRules (no UI editor) so server preserves concurrently added API rules atomically.
+    const saveButtons = screen.getAllByRole("button", { name: new RegExp(i18n.t("common.save")) });
+    fireEvent.click(saveButtons[0]);
+
+    await waitFor(() => {
+      const putCall = apiMock.mock.calls.find(
+        ([p, init]) => p === "/compliance/dlp-policies" && init?.method === "PUT",
+      );
+      expect(putCall).toBeTruthy();
+      const body = JSON.parse(putCall![1].body);
+      expect(body.enabled).toBe(false);
+      expect("customRules" in body).toBe(false);
+    });
+  });
+
+  it("disables DLP Save button while dlpPolicies query is loading or errored", async () => {
+    const baseImpl = apiMock.getMockImplementation()!;
+    let rejectDlp!: (err: Error) => void;
+    apiMock.mockImplementation((path: string) => {
+      if (path === "/compliance/dlp-policies") {
+        return new Promise((_, reject) => {
+          rejectDlp = reject;
+        });
+      }
+      return baseImpl(path);
+    });
+
+    renderWithProviders(<ComplianceHardeningTab active />);
+    const saveButtons = await screen.findAllByRole("button", { name: new RegExp(i18n.t("common.save")) });
+    expect(saveButtons[0]).toBeDisabled();
+
+    rejectDlp(new Error("dlp load failed"));
+    await waitFor(() => {
+      expect(saveButtons[0]).toBeDisabled();
+    });
+  });
 });

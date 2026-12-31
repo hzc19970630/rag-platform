@@ -360,3 +360,92 @@ func TestColumnarNumericCleaningAndKeywordParamBudget(t *testing.T) {
 		t.Fatalf("expected empty clause for maxTokens=0, got %q %v %q %v", w0, p0, o0, sp0)
 	}
 }
+
+func TestLookupColumnarWideTableCTEAndBudgetTrim(t *testing.T) {
+	question := "find alpha beta gamma delta epsilon zeta eta theta"
+
+	// 1. 60-column wide sheet computes LOWER(concat_ws(...)) exactly once in CTE,
+	//    keeping both lookup and count SQL well under maxTableSQLLength (8000).
+	wide60 := make([]string, 60)
+	for i := range wide60 {
+		wide60[i] = "wide_business_metric_column_" + strings.Repeat("x", 12) + "_" + string(rune('a'+(i%26))) + "_" + string(rune('0'+(i/26)))
+	}
+	plan60 := buildColumnarLookupPlan(wide60, question, "", nil, 8, 20)
+	if plan60.ColumnCount != 60 {
+		t.Fatalf("wide60 ColumnCount = %d, want 60", plan60.ColumnCount)
+	}
+	if plan60.SearchAlias != "__rag_search_text" {
+		t.Fatalf("wide60 SearchAlias = %q, want __rag_search_text", plan60.SearchAlias)
+	}
+	if strings.Count(plan60.LookupSQL, "concat_ws(") != 1 || strings.Count(plan60.CountSQL, "concat_ws(") != 1 {
+		t.Fatalf("concat_ws must be computed once in CTE:\nlookup=%s\ncount=%s", plan60.LookupSQL, plan60.CountSQL)
+	}
+	if !strings.HasPrefix(plan60.LookupSQL, "WITH __s AS (SELECT *, LOWER(concat_ws(' ', ") ||
+		!strings.Contains(plan60.LookupSQL, "AS __rag_search_text FROM t) SELECT * EXCLUDE (__rag_search_text) FROM __s WHERE ") ||
+		!strings.HasSuffix(plan60.LookupSQL, "DESC, __row_number LIMIT 20") {
+		t.Fatalf("unexpected CTE lookup SQL shape:\n%s", plan60.LookupSQL)
+	}
+	if !strings.HasPrefix(plan60.CountSQL, "WITH __s AS (SELECT *, LOWER(concat_ws(' ', ") ||
+		!strings.Contains(plan60.CountSQL, "SELECT COUNT(*) AS value FROM __s WHERE ") {
+		t.Fatalf("unexpected CTE count SQL shape:\n%s", plan60.CountSQL)
+	}
+	if len(plan60.LookupSQL) > maxTableSQLLength || len(plan60.CountSQL) > maxTableSQLLength {
+		t.Fatalf("wide60 SQL exceeded %d chars: lookup=%d count=%d", maxTableSQLLength, len(plan60.LookupSQL), len(plan60.CountSQL))
+	}
+
+	// 2. 150-column sheet caps concat_ws columns at 128.
+	wide150 := make([]string, 150)
+	for i := range wide150 {
+		wide150[i] = "c" + string(rune('a'+(i%26))) + "_" + strings.Repeat("k", 2) + string(rune('0'+(i/100))) + string(rune('0'+((i/10)%10))) + string(rune('0'+(i%10)))
+	}
+	plan150 := buildColumnarLookupPlan(wide150, question, "", nil, 8, 20)
+	if plan150.ColumnCount != maxColumnarConcatColumns {
+		t.Fatalf("wide150 ColumnCount = %d, want capped at %d", plan150.ColumnCount, maxColumnarConcatColumns)
+	}
+	if len(plan150.LookupSQL) > maxTableSQLLength || len(plan150.CountSQL) > maxTableSQLLength {
+		t.Fatalf("wide150 SQL exceeded %d chars: lookup=%d count=%d", maxTableSQLLength, len(plan150.LookupSQL), len(plan150.CountSQL))
+	}
+
+	// 3. Ultra-long column names budget-trim trailing columns so SQL stays <= maxTableSQLLength.
+	longCols := make([]string, 128)
+	for i := range longCols {
+		longCols[i] = strings.Repeat("longheader", 10) + "_" + string(rune('0'+(i/100))) + string(rune('0'+((i/10)%10))) + string(rune('0'+(i%10)))
+	}
+	planLong := buildColumnarLookupPlan(longCols, question, "", nil, 8, 20)
+	if planLong.ColumnCount <= 0 || planLong.ColumnCount >= 128 {
+		t.Fatalf("expected budget trim between 1 and 127 columns, got %d", planLong.ColumnCount)
+	}
+	if len(planLong.LookupSQL) > maxTableSQLLength || len(planLong.CountSQL) > maxTableSQLLength {
+		t.Fatalf("planLong SQL exceeded %d chars: lookup=%d count=%d", maxTableSQLLength, len(planLong.LookupSQL), len(planLong.CountSQL))
+	}
+
+	// 4. Colliding header column named "__rag_search_text" selects an unused alias.
+	colliding := []string{"__rag_search_text", "__rag_search_text_2", "customer"}
+	planCol := buildColumnarLookupPlan(colliding, "customer alpha", "", nil, 8, 10)
+	if planCol.SearchAlias != "__rag_search_text_3" {
+		t.Fatalf("SearchAlias = %q, want __rag_search_text_3", planCol.SearchAlias)
+	}
+	if !strings.Contains(planCol.LookupSQL, "AS __rag_search_text_3 FROM t)") {
+		t.Fatalf("expected collision-free alias in SQL:\n%s", planCol.LookupSQL)
+	}
+
+	// 5. End-to-end AskTable lookupColumnar emits single-concat_ws CTE SQL for both lookup and count.
+	service, reader := newTableSQLFixture(t, nil)
+	if _, err := service.AskTable(context.Background(), ownerPrincipal(), "kb-a", TableAskInput{
+		Question: "find 张三 订单",
+		AssetID:  "asset-orders",
+	}); err != nil {
+		t.Fatalf("AskTable lookupColumnar: %v", err)
+	}
+	if len(reader.calls) != 2 {
+		t.Fatalf("expected 2 columnar calls (lookup + count), got %d: %v", len(reader.calls), reader.calls)
+	}
+	for i, callSQL := range reader.calls {
+		if !strings.HasPrefix(callSQL, "WITH __s AS (SELECT *, LOWER(concat_ws(' ', ") {
+			t.Fatalf("call[%d] missing CTE prefix: %s", i, callSQL)
+		}
+		if strings.Count(callSQL, "concat_ws(") != 1 {
+			t.Fatalf("call[%d] must invoke concat_ws once: %s", i, callSQL)
+		}
+	}
+}

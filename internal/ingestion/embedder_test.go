@@ -144,3 +144,78 @@ func TestRemoteEmbedderStopsOnCanceledContext(t *testing.T) {
 		t.Fatalf("provider attempts = %d, want 0", got)
 	}
 }
+
+func TestRemoteEmbedderEmbedWithUsageDecodesProviderUsageAndFallsBackToEstimate(t *testing.T) {
+	t.Run("decodes provider usage prompt_tokens across batches", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			var payload struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(request.Body).Decode(&payload)
+			data := make([]map[string]any, 0, len(payload.Input))
+			for idx := range payload.Input {
+				data = append(data, map[string]any{"index": idx, "embedding": []float32{0.5, 0.5}})
+			}
+			_ = json.NewEncoder(writer).Encode(map[string]any{
+				"data":  data,
+				"usage": map[string]any{"prompt_tokens": 42, "total_tokens": 42},
+			})
+		}))
+		defer server.Close()
+		embedder, err := NewRemoteEmbedder(RemoteEmbedderOptions{
+			BaseURL: server.URL, Model: "text-embedding-3-small", Dimension: 2, BatchSize: 2, Timeout: 2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteEmbedder: %v", err)
+		}
+		vecs, tokens, err := embedder.EmbedWithUsage(context.Background(), []string{"a", "b", "c"})
+		if err != nil {
+			t.Fatalf("EmbedWithUsage: %v", err)
+		}
+		if len(vecs) != 3 || tokens != 84 { // 2 batches * 42 prompt_tokens
+			t.Fatalf("got len=%d tokens=%d, want len=3 tokens=84", len(vecs), tokens)
+		}
+	})
+
+	t.Run("falls back to estimateTextTokens when usage is omitted", func(t *testing.T) {
+		embedder, _ := newTestRemoteEmbedder(t, func(writer http.ResponseWriter, _ *http.Request, _ int) {
+			writeEmbeddingResponse(t, writer)
+		})
+		vecs, tokens, err := embedder.EmbedWithUsage(context.Background(), []string{"abcdefgh"}) // 8 runes / 2 = 4 tokens
+		if err != nil {
+			t.Fatalf("EmbedWithUsage fallback: %v", err)
+		}
+		if len(vecs) != 1 || tokens != 4 {
+			t.Fatalf("got len=%d tokens=%d, want len=1 tokens=4", len(vecs), tokens)
+		}
+	})
+
+	t.Run("returns partial tokens from completed earlier batches on error", func(t *testing.T) {
+		var calls int32
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if atomic.AddInt32(&calls, 1) > 1 {
+				writer.WriteHeader(http.StatusBadRequest)
+				_, _ = writer.Write([]byte(`{"error":"bad batch"}`))
+				return
+			}
+			_ = json.NewEncoder(writer).Encode(map[string]any{
+				"data":  []map[string]any{{"index": 0, "embedding": []float32{0.5, 0.5}}},
+				"usage": map[string]any{"prompt_tokens": 33, "total_tokens": 33},
+			})
+		}))
+		defer server.Close()
+		embedder, err := NewRemoteEmbedder(RemoteEmbedderOptions{
+			BaseURL: server.URL, Model: "text-embedding-3-small", Dimension: 2, BatchSize: 1, Timeout: 2 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteEmbedder: %v", err)
+		}
+		_, partialTokens, err := embedder.EmbedWithUsage(context.Background(), []string{"batch-1", "batch-2"})
+		if err == nil {
+			t.Fatal("expected second batch error")
+		}
+		if partialTokens != 33 {
+			t.Fatalf("expected partial tokens 33 from completed batch 1, got %d", partialTokens)
+		}
+	})
+}

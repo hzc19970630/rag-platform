@@ -6,13 +6,16 @@ package evidenceindex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/platform/vecutil"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
@@ -20,10 +23,28 @@ import (
 )
 
 type Writer struct {
-	db *gorm.DB
+	db                        *gorm.DB
+	hasKnowledgeBasesTable    atomic.Bool
+	hasEmbeddingMigrationsTab atomic.Bool
 }
 
 func New(db *gorm.DB) *Writer { return &Writer{db: db} }
+
+func (w *Writer) hasTable(tx *gorm.DB, cached *atomic.Bool, model any) bool {
+	if tx == nil {
+		return false
+	}
+	if cached != nil && cached.Load() {
+		return true
+	}
+	if tx.Migrator().HasTable(model) {
+		if cached != nil {
+			cached.Store(true)
+		}
+		return true
+	}
+	return false
+}
 
 var _ ports.EvidenceIndexWriter = (*Writer)(nil)
 
@@ -31,9 +52,25 @@ func (w *Writer) WriteEmbeddings(ctx context.Context, versionID, model string, r
 	if err := validateEmbeddingRecords(records); err != nil {
 		return err
 	}
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
+		return tenantdb.InTx(ctx, w.db, tenantID, func(tx *gorm.DB) error {
+			return w.writeChunkVectorsTx(tx, versionID, model, records, time.Now())
+		})
+	}
 	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return writeChunkVectorsTx(tx, versionID, model, records, time.Now())
+		return w.writeChunkVectorsTx(tx, versionID, model, records, time.Now())
 	})
+}
+
+// WriteEmbeddingsTx persists embeddings for versionID inside an existing
+// database transaction so callers can combine inbox lease fencing,
+// knowledge-base binding/migration fencing, and keyword-chunk status updates in
+// a single atomic transaction.
+func (w *Writer) WriteEmbeddingsTx(tx *gorm.DB, versionID, model string, records []ports.EmbeddingRecord) error {
+	if err := validateEmbeddingRecords(records); err != nil {
+		return err
+	}
+	return w.writeChunkVectorsTx(tx, versionID, model, records, time.Now())
 }
 
 // WriteChunkEmbeddingsTx updates vectors for a single-chunk or partial rewrite
@@ -43,7 +80,7 @@ func (w *Writer) WriteChunkEmbeddingsTx(tx *gorm.DB, model string, records []por
 	if err := validateEmbeddingRecords(records); err != nil {
 		return err
 	}
-	return writeChunkVectorsTx(tx, "", model, records, time.Now())
+	return w.writeChunkVectorsTx(tx, "", model, records, time.Now())
 }
 
 func validateEmbeddingRecords(records []ports.EmbeddingRecord) error {
@@ -60,20 +97,82 @@ func validateEmbeddingRecords(records []ports.EmbeddingRecord) error {
 
 const embeddingInsertBatchSize = 250
 
-func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.EmbeddingRecord, now time.Time) error {
+func (w *Writer) writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.EmbeddingRecord, now time.Time) error {
 	if versionID != "" {
+		// Read version scope before taking row locks so we preserve the strict
+		// lock order: task_inbox -> knowledge_bases -> document_versions.
+		var versionMeta struct {
+			TenantID        string
+			KnowledgeBaseID string
+			Status          string
+		}
+		if err := tx.Model(&models.DocumentVersion{}).
+			Select("tenant_id, knowledge_base_id, status").
+			Where("id = ?", versionID).
+			Take(&versionMeta).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrVersionSuperseded
+			}
+			return err
+		}
+		if versionMeta.Status == "" || versionMeta.Status == ports.StatusCancelled {
+			return apperror.ErrVersionSuperseded
+		}
+		hasKBTable := versionMeta.KnowledgeBaseID != "" && w.hasTable(tx, &w.hasKnowledgeBasesTable, &models.KnowledgeBase{})
+		hasMigTable := hasKBTable && w.hasTable(tx, &w.hasEmbeddingMigrationsTab, &models.EmbeddingMigration{})
+		if hasKBTable {
+			kbQuery := tx.Model(&models.KnowledgeBase{}).
+				Select("embedding_model, embedding_dimension").
+				Where("id = ? AND tenant_id = ?", versionMeta.KnowledgeBaseID, versionMeta.TenantID)
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				kbQuery = kbQuery.Clauses(clause.Locking{Strength: "SHARE"})
+			}
+			var kb struct {
+				EmbeddingModel     string
+				EmbeddingDimension int
+			}
+			if err := kbQuery.Take(&kb).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return apperror.ErrVersionSuperseded
+				}
+				return fmt.Errorf("lock knowledge base embedding binding: %w", err)
+			}
+			wantDim := len(records[0].Vector)
+			for _, rec := range records[1:] {
+				if len(rec.Vector) != wantDim {
+					return fmt.Errorf("embedding_binding_changed: mixed vector dimensions in batch (%d vs %d)", wantDim, len(rec.Vector))
+				}
+			}
+			if (kb.EmbeddingModel != "" && kb.EmbeddingModel != model) || (kb.EmbeddingDimension > 0 && kb.EmbeddingDimension != wantDim) {
+				return fmt.Errorf("embedding_binding_changed: knowledge base %s expects %s/%d, got %s/%d",
+					versionMeta.KnowledgeBaseID, kb.EmbeddingModel, kb.EmbeddingDimension, model, wantDim)
+			}
+			if hasMigTable {
+				var migrating int64
+				if err := tx.Table("embedding_migrations").
+					Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?",
+						versionMeta.TenantID, versionMeta.KnowledgeBaseID,
+						[]string{"pending", "building_index", "reembedding", "verifying", "ready", "cutover"}).
+					Count(&migrating).Error; err != nil {
+					return fmt.Errorf("check embedding migration: %w", err)
+				}
+				if migrating > 0 {
+					return fmt.Errorf("embedding_migration_in_progress: knowledge base %s has an active embedding migration", versionMeta.KnowledgeBaseID)
+				}
+			}
+		}
 		// Fence the write: a replacement may have cancelled the version
 		// after the worker read it. Locking the row keeps a concurrent
 		// supersede from committing until this transaction does.
 		query := tx
-		if tx.Dialector.Name() == "postgres" {
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
-		var status string
-		if err := query.Model(&models.DocumentVersion{}).Select("status").Where("id = ?", versionID).Scan(&status).Error; err != nil {
+		var verStatus string
+		if err := query.Model(&models.DocumentVersion{}).Select("status").Where("id = ?", versionID).Scan(&verStatus).Error; err != nil {
 			return err
 		}
-		if status == "" || status == ports.StatusCancelled {
+		if verStatus == "" || verStatus == ports.StatusCancelled {
 			return apperror.ErrVersionSuperseded
 		}
 	}
@@ -217,9 +316,20 @@ func upsertChunkEmbeddingsTx(tx *gorm.DB, model string, records []VariantRecord,
 
 func (w *Writer) IndexVersion(ctx context.Context, versionID string) error {
 	var count int64
-	if err := w.db.WithContext(ctx).Table("chunks").
-		Where("document_version_id = ? AND parent_id IS NOT NULL AND status IN ?", versionID, []string{ports.StatusEmbedded, status.EvidenceReady}).
-		Count(&count).Error; err != nil {
+	run := func(db *gorm.DB) error {
+		return db.Table("chunks").
+			Where("document_version_id = ? AND parent_id IS NOT NULL AND status IN ?", versionID, []string{ports.StatusEmbedded, status.EvidenceReady}).
+			Count(&count).Error
+	}
+	var err error
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
+		err = tenantdb.InTx(ctx, w.db, tenantID, func(tx *gorm.DB) error {
+			return run(tenantdb.MustScoped(tx, tenantID))
+		})
+	} else {
+		err = run(w.db.WithContext(ctx))
+	}
+	if err != nil {
 		return err
 	}
 	if count == 0 {
@@ -237,6 +347,12 @@ func (w *Writer) IndexChunks(context.Context, string, []ports.ChunkDocument) err
 // DeleteVersion is a no-op for PostgreSQL: chunks and their BM25 rows are
 // deleted by the pipeline itself. External index adapters must implement it.
 func (w *Writer) DeleteVersion(context.Context, string) error { return nil }
+
+// UpdateFolderPathPrefix is a no-op for PostgreSQL because retrieval joins
+// folders directly rather than storing denormalized folder_path on chunks.
+func (w *Writer) UpdateFolderPathPrefix(context.Context, string, string, string, string) error {
+	return nil
+}
 
 // VariantRecord is one target-space vector written by a managed migration. The
 // chunk row already exists; only the variant row is new.
@@ -259,6 +375,16 @@ func (w *Writer) WriteVariants(ctx context.Context, model string, records []Vari
 		if len(record.Vector) == 0 || len(record.Vector) != record.Dimension {
 			return fmt.Errorf("chunk %s has an invalid variant vector", record.ChunkID)
 		}
+	}
+	tenantID, _ := tenantdb.TenantFrom(ctx)
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		tenantID = strings.TrimSpace(records[0].TenantID)
+	}
+	if tenantID != "" {
+		return tenantdb.InTx(ctx, w.db, tenantID, func(tx *gorm.DB) error {
+			return upsertChunkEmbeddingsTx(tx, model, records, time.Now())
+		})
 	}
 	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return upsertChunkEmbeddingsTx(tx, model, records, time.Now())

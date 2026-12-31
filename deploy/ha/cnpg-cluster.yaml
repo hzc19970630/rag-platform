@@ -32,7 +32,7 @@ spec:
   # Replace with your internal air-gapped registry digest in production.
   # Standard PG 17 + pgvector + pg_trgm works seamlessly with SEARCH_BACKEND=postgres_fts
   # or SEARCH_BACKEND=opensearch and guarantees unattended zero-REINDEX failover.
-  imageName: ghcr.io/tensorchord/cloudnative-pgvector:17.2-v0.8.0
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.6-system-trixie@sha256:6ae4a22c14bdc66e5feaafd38d12c3956fabf9ce9582189e6aa4ee767d981d1b
 
   primaryUpdateStrategy: unsupervised
   primaryUpdateMethod: switchover

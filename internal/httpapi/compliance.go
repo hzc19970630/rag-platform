@@ -302,11 +302,14 @@ func toDLPPolicySpec(in httpapi.DLPPolicyUpsertRequest) dlp.PolicySpec {
 	for _, r := range in.BuiltinRules {
 		builtins = append(builtins, dlp.BuiltinRuleConfig{ID: r.ID, Enabled: r.Enabled, Action: r.Action})
 	}
-	customs := make([]dlp.CustomRuleConfig, 0, len(in.CustomRules))
-	for _, r := range in.CustomRules {
-		customs = append(customs, dlp.CustomRuleConfig{
-			Name: r.Name, Pattern: r.Pattern, Action: r.Action, Replacement: r.Replacement, Enabled: r.Enabled,
-		})
+	var customs []dlp.CustomRuleConfig
+	if in.CustomRules != nil {
+		customs = make([]dlp.CustomRuleConfig, 0, len(*in.CustomRules))
+		for _, r := range *in.CustomRules {
+			customs = append(customs, dlp.CustomRuleConfig{
+				Name: r.Name, Pattern: r.Pattern, Action: r.Action, Replacement: r.Replacement, Enabled: r.Enabled,
+			})
+		}
 	}
 	return dlp.PolicySpec{
 		Enabled:       in.Enabled,

@@ -202,13 +202,26 @@ type embeddingResponse struct {
 		Index     int       `json:"index"`
 		Embedding []float32 `json:"embedding"`
 	} `json:"data"`
+	Usage *struct {
+		PromptTokens int `json:"prompt_tokens"`
+		TotalTokens  int `json:"total_tokens"`
+	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
 
 func (e *RemoteEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vectors, _, err := e.EmbedWithUsage(ctx, texts)
+	return vectors, err
+}
+
+// EmbedWithUsage produces embeddings and reports the total prompt tokens billed
+// across all batches, using the provider's `usage` object when present and
+// falling back to estimateTextTokens otherwise.
+func (e *RemoteEmbedder) EmbedWithUsage(ctx context.Context, texts []string) ([][]float32, int, error) {
 	result := make([][]float32, 0, len(texts))
+	totalTokens := 0
 	for start := 0; start < len(texts); {
 		end := start
 		tokens := 0
@@ -225,21 +238,25 @@ func (e *RemoteEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 		}
 		if e.limiter != nil {
 			if err := e.limiter.WaitN(ctx, tokens); err != nil {
-				return nil, err
+				return nil, totalTokens, err
 			}
 		}
-		var batch [][]float32
+		var (
+			batch       [][]float32
+			batchTokens int
+		)
 		if err := e.guard.Do(ctx, func(attemptCtx context.Context) error {
 			var err error
-			batch, err = e.embedBatchWithRetry(attemptCtx, texts[start:end])
+			batch, batchTokens, err = e.embedBatchWithRetry(attemptCtx, texts[start:end])
 			return err
 		}); err != nil {
-			return nil, err
+			return nil, totalTokens, err
 		}
 		result = append(result, batch...)
+		totalTokens += batchTokens
 		start = end
 	}
-	return result, nil
+	return result, totalTokens, nil
 }
 
 func (e *RemoteEmbedder) estimateTextTokens(text string) int {
@@ -281,15 +298,15 @@ func (e *embedStatusError) Error() string {
 	return fmt.Sprintf("embedding provider returned %d: %s", e.Status, e.Body)
 }
 
-func (e *RemoteEmbedder) embedBatchWithRetry(ctx context.Context, batch []string) ([][]float32, error) {
+func (e *RemoteEmbedder) embedBatchWithRetry(ctx context.Context, batch []string) ([][]float32, int, error) {
 	var lastErr error
 	for attempt := 1; attempt <= embedMaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		vectors, err := e.embedBatch(ctx, batch)
+		vectors, tokens, err := e.embedBatch(ctx, batch)
 		if err == nil {
-			return vectors, nil
+			return vectors, tokens, nil
 		}
 		lastErr = err
 		if attempt == embedMaxAttempts || !retryableEmbedError(err) {
@@ -311,11 +328,11 @@ func (e *RemoteEmbedder) embedBatchWithRetry(ctx context.Context, batch []string
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return nil, lastErr
+	return nil, 0, lastErr
 }
 
 func retryableEmbedError(err error) bool {
@@ -330,14 +347,14 @@ func retryableEmbedError(err error) bool {
 	return false
 }
 
-func (e *RemoteEmbedder) embedBatch(ctx context.Context, batch []string) ([][]float32, error) {
+func (e *RemoteEmbedder) embedBatch(ctx context.Context, batch []string) ([][]float32, int, error) {
 	body, err := json.Marshal(embeddingRequest{Model: e.model, Input: batch})
 	if err != nil {
-		return nil, fmt.Errorf("marshal embedding request: %w", err)
+		return nil, 0, fmt.Errorf("marshal embedding request: %w", err)
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("build embedding request: %w", err)
+		return nil, 0, fmt.Errorf("build embedding request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	if e.apiKey != "" {
@@ -346,38 +363,51 @@ func (e *RemoteEmbedder) embedBatch(ctx context.Context, batch []string) ([][]fl
 
 	response, err := e.client.Do(request)
 	if err != nil {
-		return nil, &embeddingTransportError{err: err}
+		return nil, 0, &embeddingTransportError{err: err}
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 32<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read embedding response: %w", err)
+		return nil, 0, fmt.Errorf("read embedding response: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"))
-		return nil, &embedStatusError{Status: response.StatusCode, Body: strings.TrimSpace(string(raw)), RetryAfter: retryAfter}
+		return nil, 0, &embedStatusError{Status: response.StatusCode, Body: strings.TrimSpace(string(raw)), RetryAfter: retryAfter}
 	}
 
 	var decoded embeddingResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return nil, fmt.Errorf("decode embedding response: %w", err)
+		return nil, 0, fmt.Errorf("decode embedding response: %w", err)
 	}
 	if decoded.Error != nil && decoded.Error.Message != "" {
-		return nil, fmt.Errorf("embedding provider error: %s", decoded.Error.Message)
+		return nil, 0, fmt.Errorf("embedding provider error: %s", decoded.Error.Message)
 	}
 	if len(decoded.Data) != len(batch) {
-		return nil, fmt.Errorf("embedding provider returned %d vectors for %d inputs", len(decoded.Data), len(batch))
+		return nil, 0, fmt.Errorf("embedding provider returned %d vectors for %d inputs", len(decoded.Data), len(batch))
 	}
 
 	vectors := make([][]float32, len(batch))
 	for _, item := range decoded.Data {
 		if item.Index < 0 || item.Index >= len(vectors) {
-			return nil, fmt.Errorf("embedding provider returned out-of-range index %d", item.Index)
+			return nil, 0, fmt.Errorf("embedding provider returned out-of-range index %d", item.Index)
 		}
 		if len(item.Embedding) != e.dimension {
-			return nil, fmt.Errorf("embedding dimension mismatch: configured %d, provider returned %d", e.dimension, len(item.Embedding))
+			return nil, 0, fmt.Errorf("embedding dimension mismatch: configured %d, provider returned %d", e.dimension, len(item.Embedding))
 		}
 		vectors[item.Index] = item.Embedding
 	}
-	return vectors, nil
+	usedTokens := 0
+	if decoded.Usage != nil {
+		if decoded.Usage.PromptTokens > 0 {
+			usedTokens = decoded.Usage.PromptTokens
+		} else if decoded.Usage.TotalTokens > 0 {
+			usedTokens = decoded.Usage.TotalTokens
+		}
+	}
+	if usedTokens <= 0 {
+		for _, text := range batch {
+			usedTokens += e.estimateTextTokens(text)
+		}
+	}
+	return vectors, usedTokens, nil
 }

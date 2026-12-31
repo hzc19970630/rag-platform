@@ -39,6 +39,7 @@ type activeCancelEntry struct {
 	tenantID       string
 	userID         string
 	conversationID string
+	requestID      string
 	cancel         context.CancelFunc
 	explicitCancel *atomic.Bool
 }
@@ -65,6 +66,7 @@ func (s *Service) registerActiveCancel(parent context.Context, tenantID, userID,
 		tenantID:       tenantID,
 		userID:         userID,
 		conversationID: conversationID,
+		requestID:      requestID,
 		cancel:         cancel,
 		explicitCancel: flag,
 	}
@@ -75,6 +77,11 @@ func (s *Service) registerActiveCancel(parent context.Context, tenantID, userID,
 	}
 	s.activeCancels[key] = append(s.activeCancels[key], entry)
 	s.cancelMu.Unlock()
+
+	if s.hasCancelMarker(parent, tenantID, requestID) {
+		entry.explicitCancel.Store(true)
+		cancel()
+	}
 
 	unregister := func() {
 		s.cancelMu.Lock()

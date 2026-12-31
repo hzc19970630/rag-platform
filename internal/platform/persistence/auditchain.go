@@ -150,10 +150,16 @@ func (s *AuditChainSigner) lookupHMACKey(kid string) ([]byte, bool) {
 }
 
 func (s *AuditChainSigner) Profile() cryptoagile.Profile {
-	if s == nil || s.profile == "" {
+	if s == nil {
 		return cryptoagile.ProfileStandard
 	}
-	return s.profile
+	s.mu.RLock()
+	p := s.profile
+	s.mu.RUnlock()
+	if p == "" {
+		return cryptoagile.ProfileStandard
+	}
+	return p
 }
 
 func (s *AuditChainSigner) DigestAlgorithm() string {
@@ -175,11 +181,15 @@ func (s *AuditChainSigner) Algorithm() string {
 	}
 	s.mu.RLock()
 	hasKey := len(s.hmacKey) > 0
+	p := s.profile
 	s.mu.RUnlock()
-	if hasKey {
-		return cryptoagile.HMACAlgorithm(s.Profile())
+	if p == "" {
+		p = cryptoagile.ProfileStandard
 	}
-	return cryptoagile.DigestAlgorithm(s.Profile())
+	if hasKey {
+		return cryptoagile.HMACAlgorithm(p)
+	}
+	return cryptoagile.DigestAlgorithm(p)
 }
 
 func (s *AuditChainSigner) KeyID() string {
@@ -238,21 +248,47 @@ func IsKeyedAuditHashAlg(alg string) bool {
 }
 
 func (s *AuditChainSigner) SM2SigningEnabled() bool {
-	return s != nil && s.Profile().IsSM() && s.sm2Signer != nil && s.sm2Signer.CanSign()
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	p := s.profile
+	signer := s.sm2Signer
+	s.mu.RUnlock()
+	if p == "" {
+		p = cryptoagile.ProfileStandard
+	}
+	return p.IsSM() && signer != nil && signer.CanSign()
 }
 
 func (s *AuditChainSigner) SM2KeyID() string {
-	if !s.SM2SigningEnabled() {
+	if s == nil {
 		return ""
 	}
-	return s.sm2Signer.KeyID()
+	s.mu.RLock()
+	p := s.profile
+	signer := s.sm2Signer
+	s.mu.RUnlock()
+	if p == "" {
+		p = cryptoagile.ProfileStandard
+	}
+	if !p.IsSM() || signer == nil || !signer.CanSign() {
+		return ""
+	}
+	return signer.KeyID()
 }
 
 func (s *AuditChainSigner) SM2PublicKeyFingerprint() string {
-	if s == nil || s.sm2Signer == nil {
+	if s == nil {
 		return ""
 	}
-	return s.sm2Signer.PublicKeyFingerprint()
+	s.mu.RLock()
+	signer := s.sm2Signer
+	s.mu.RUnlock()
+	if signer == nil {
+		return ""
+	}
+	return signer.PublicKeyFingerprint()
 }
 
 // CanonicalAuditPayload encodes every security-relevant field of an audit row
@@ -288,9 +324,22 @@ func CanonicalAuditPayload(entry models.AuditLog) []byte {
 // Sign computes the entry hash and algorithm metadata for entry.
 func (s *AuditChainSigner) Sign(entry models.AuditLog) (hash, alg, kid string) {
 	payload := CanonicalAuditPayload(entry)
-	profile := s.Profile()
-	if s != nil && len(s.hmacKey) > 0 {
-		return cryptoagile.MACHex(profile, s.hmacKey, payload), cryptoagile.HMACAlgorithm(profile), s.hmacKID
+	profile := cryptoagile.ProfileStandard
+	var (
+		hmacKey []byte
+		hmacKID string
+	)
+	if s != nil {
+		s.mu.RLock()
+		if s.profile != "" {
+			profile = s.profile
+		}
+		hmacKey = s.hmacKey
+		hmacKID = s.hmacKID
+		s.mu.RUnlock()
+	}
+	if len(hmacKey) > 0 {
+		return cryptoagile.MACHex(profile, hmacKey, payload), cryptoagile.HMACAlgorithm(profile), hmacKID
 	}
 	return cryptoagile.DigestHex(profile, payload), cryptoagile.DigestAlgorithm(profile), ""
 }
@@ -301,20 +350,37 @@ func (s *AuditChainSigner) Sign(entry models.AuditLog) (hash, alg, kid string) {
 //   - Under sm with HMAC key: HMAC-SM3 ("hmac-sm3"), otherwise SM3 ("sm3")
 //   - Under standard: HMAC-SHA256 when HMAC key is set, otherwise SHA-256.
 func (s *AuditChainSigner) SignExportPayloadStrict(data []byte) (sig, alg, kid string, err error) {
-	profile := s.Profile()
-	if s.SM2SigningEnabled() {
-		signFn := s.sm2Signer.SignHex
-		if s.sm2SignFunc != nil {
-			signFn = s.sm2SignFunc
+	profile := cryptoagile.ProfileStandard
+	var (
+		sm2Signer   *cryptoagile.SM2Signer
+		sm2SignFunc func([]byte) (string, error)
+		hmacKey     []byte
+		hmacKID     string
+	)
+	if s != nil {
+		s.mu.RLock()
+		if s.profile != "" {
+			profile = s.profile
+		}
+		sm2Signer = s.sm2Signer
+		sm2SignFunc = s.sm2SignFunc
+		hmacKey = s.hmacKey
+		hmacKID = s.hmacKID
+		s.mu.RUnlock()
+	}
+	if profile.IsSM() && sm2Signer != nil && sm2Signer.CanSign() {
+		signFn := sm2Signer.SignHex
+		if sm2SignFunc != nil {
+			signFn = sm2SignFunc
 		}
 		sigHex, signErr := signFn(data)
 		if signErr != nil {
 			return "", "", "", fmt.Errorf("sm2 sign export payload: %w", signErr)
 		}
-		return sigHex, AuditSignAlgSM2SM3, s.sm2Signer.KeyID(), nil
+		return sigHex, AuditSignAlgSM2SM3, sm2Signer.KeyID(), nil
 	}
-	if s != nil && len(s.hmacKey) > 0 {
-		return cryptoagile.MACHex(profile, s.hmacKey, data), cryptoagile.HMACAlgorithm(profile), s.hmacKID, nil
+	if len(hmacKey) > 0 {
+		return cryptoagile.MACHex(profile, hmacKey, data), cryptoagile.HMACAlgorithm(profile), hmacKID, nil
 	}
 	return cryptoagile.DigestHex(profile, data), cryptoagile.DigestAlgorithm(profile), "", nil
 }
@@ -335,23 +401,39 @@ func (s *AuditChainSigner) SignExportPayload(data []byte) (sig, alg, kid string)
 // SignChainHead produces an optional SM2-with-SM3 attestation over a tenant's
 // audit chain head ("rag-audit-head-v1|<tenantId>|<lastSeq>|<lastHash>").
 func (s *AuditChainSigner) SignChainHead(tenantID string, lastSeq int64, lastHash string) (sig, alg, kid string) {
-	if !s.SM2SigningEnabled() || lastSeq <= 0 || strings.TrimSpace(lastHash) == "" {
+	if s == nil || lastSeq <= 0 || strings.TrimSpace(lastHash) == "" {
+		return "", "", ""
+	}
+	s.mu.RLock()
+	p := s.profile
+	signer := s.sm2Signer
+	s.mu.RUnlock()
+	if p == "" {
+		p = cryptoagile.ProfileStandard
+	}
+	if !p.IsSM() || signer == nil || !signer.CanSign() {
 		return "", "", ""
 	}
 	msg := canonicalChainHeadPayload(tenantID, lastSeq, lastHash)
-	sigHex, err := s.sm2Signer.SignHex(msg)
+	sigHex, err := signer.SignHex(msg)
 	if err != nil {
 		return "", "", ""
 	}
-	return sigHex, AuditSignAlgSM2SM3, s.sm2Signer.KeyID()
+	return sigHex, AuditSignAlgSM2SM3, signer.KeyID()
 }
 
 // VerifyChainHead checks an SM2 chain-head attestation produced by SignChainHead.
 func (s *AuditChainSigner) VerifyChainHead(tenantID string, lastSeq int64, lastHash, sigHex, kid string) bool {
-	if s == nil || s.sm2Signer == nil || strings.TrimSpace(sigHex) == "" {
+	if s == nil || strings.TrimSpace(sigHex) == "" {
 		return false
 	}
-	return s.sm2Signer.VerifyHex(canonicalChainHeadPayload(tenantID, lastSeq, lastHash), sigHex, kid)
+	s.mu.RLock()
+	signer := s.sm2Signer
+	s.mu.RUnlock()
+	if signer == nil {
+		return false
+	}
+	return signer.VerifyHex(canonicalChainHeadPayload(tenantID, lastSeq, lastHash), sigHex, kid)
 }
 
 func canonicalChainHeadPayload(tenantID string, lastSeq int64, lastHash string) []byte {
@@ -642,7 +724,7 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) (retErr error) {
 		}
 		err := pool.QueryRowContext(ctx, query, tenantID).Scan(&lastSeq, &lastHash)
 		if err != nil {
-			if isMissingAuditChainTable(err) {
+			if isMissingAuditChainTable(err, isPG) {
 				if usedSavepoint {
 					_, _ = pool.ExecContext(ctx, "ROLLBACK TO SAVEPOINT audit_chain_head_probe")
 					_, _ = pool.ExecContext(ctx, "RELEASE SAVEPOINT audit_chain_head_probe")
@@ -714,10 +796,24 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) (retErr error) {
 	return nil
 }
 
-func isMissingAuditChainTable(err error) bool {
+func isMissingAuditChainTable(err error, isPG bool) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such table") || strings.Contains(msg, "does not exist")
+	if !strings.Contains(msg, "audit_chain_heads") {
+		return false
+	}
+	if isPG {
+		var state interface{ SQLState() string }
+		if errors.As(err, &state) {
+			return state.SQLState() == "42P01"
+		}
+		if strings.Contains(msg, "of relation") || strings.Contains(msg, "for relation") || strings.Contains(msg, "on relation") {
+			return false
+		}
+		return strings.Contains(msg, `relation "audit_chain_heads" does not exist`) ||
+			strings.Contains(msg, `.audit_chain_heads" does not exist`)
+	}
+	return strings.Contains(msg, "no such table")
 }

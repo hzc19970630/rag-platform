@@ -48,6 +48,7 @@ class SuiteParsingTests(unittest.TestCase):
 
     def test_explicit_suites_keep_their_order(self) -> None:
         self.assertEqual(eval_suite.parse_suites("m7, m3"), ["m7", "m3"])
+        self.assertEqual(eval_suite.parse_suites("realistic, m7"), ["realistic", "m7"])
 
     def test_unknown_suite_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -78,6 +79,29 @@ class CommandTests(unittest.TestCase):
         for option in ("--api-key", "--actor-key", "--embedding-model", "--embedding-dimension", "--recall-samples"):
             self.assertIn(option, command)
         self.assertEqual(command[command.index("--recall-samples") + 1], "3")
+
+    def test_realistic_command_targets_realistic_eval_set_and_report_name(self) -> None:
+        arguments = namespace(
+            auth="api-key",
+            api_key="rk_owner_secret",
+            actor_key=["viewer-a=rk_viewer_secret"],
+            embedding_model="text-embedding-3-large",
+            embedding_dimension=1024,
+            report_dir="tests/eval/ci",
+            redact_base_url=True,
+        )
+        command = eval_suite.build_command("realistic", arguments)
+        self.assertIn("scripts/m3_eval.py", command[1].replace("\\", "/"))
+        self.assertIn("--eval-set", command)
+        self.assertTrue(
+            command[command.index("--eval-set") + 1]
+            .replace("\\", "/")
+            .endswith("tests/eval/realistic/eval_set.json")
+        )
+        self.assertIn("--report-name", command)
+        self.assertEqual(command[command.index("--report-name") + 1], "realistic_eval_report.json")
+        for option in ("--actor-key", "--embedding-model", "--embedding-dimension", "--redact-base-url"):
+            self.assertIn(option, command)
 
     def test_m7_command_does_not_carry_m3_only_options(self) -> None:
         arguments = namespace(
@@ -123,6 +147,21 @@ class ScopeTests(unittest.TestCase):
     def test_rag_top_k_requires_the_m7_suite(self) -> None:
         with self.assertRaises(ValueError):
             eval_suite.validate_scope(namespace(rag_top_k=5), ["m3"])
+        with self.assertRaises(ValueError):
+            eval_suite.validate_scope(namespace(rag_top_k=5), ["realistic"])
+
+    def test_realistic_suite_accepts_m3_family_options(self) -> None:
+        eval_suite.validate_scope(
+            namespace(
+                auth="api-key",
+                api_key="rk_owner",
+                actor_key=["viewer-a=rk_viewer"],
+                embedding_model="bge-m3",
+                embedding_dimension=1024,
+                recall_samples=2,
+            ),
+            ["realistic"],
+        )
 
     def test_dev_mode_rejects_api_key_options(self) -> None:
         with self.assertRaises(ValueError):

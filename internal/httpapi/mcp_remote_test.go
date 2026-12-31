@@ -10,15 +10,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	contract "github.com/hzc19970630/rag-platform/contracts/httpapi"
+	"github.com/hzc19970630/rag-platform/contracts/tasks"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
+	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/knowledgebase"
@@ -26,7 +30,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
+	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
+	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -750,7 +756,7 @@ func TestRemoteMCPUnknownSessionFailsClosedReusesAuthAndTracksAsyncTailGauge(t *
 		deps: MCPRemoteDeps{Conversation: convSvc, Metrics: metricsReg},
 	}
 	baseline := activeAnswerTails.Load()
-	res, err := asyncBackend.waitAsyncAnswer(context.Background(), authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "conv-tail", "req-tail")
+	res, err := asyncBackend.waitAsyncAnswer(context.Background(), authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "conv-tail", "req-tail", 0)
 	if err != nil || res.Content != "answer" || res.Status != "COMPLETED" {
 		t.Fatalf("waitAsyncAnswer = (%+v, %v)", res, err)
 	}
@@ -838,4 +844,341 @@ func TestAttachMCPRequestMetaZeroTTLDeterministicAndLegacySSECap(t *testing.T) {
 	if _, ok := loadMCPRequestMeta(zeroNonce); ok {
 		t.Fatal("releaseMeta() did not remove zero-TTL entry")
 	}
+}
+
+type noopMCPAnswerPublisher struct {
+	mu        sync.Mutex
+	published []tasks.Answer
+}
+
+func (p *noopMCPAnswerPublisher) PublishAnswer(_ context.Context, task tasks.Answer) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.published = append(p.published, task)
+	return nil
+}
+
+func (p *noopMCPAnswerPublisher) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.published)
+}
+
+func (p *noopMCPAnswerPublisher) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.published = nil
+}
+
+func (p *noopMCPAnswerPublisher) at(idx int) (tasks.Answer, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if idx < 0 || idx >= len(p.published) {
+		return tasks.Answer{}, false
+	}
+	return p.published[idx], true
+}
+
+func TestMCPAskPropagatesUpstreamErrorsAcrossAllThreePaths(t *testing.T) {
+	// 0. Direct unit check of mcpAskResultFromAnswer (citation mapping + error classification + sanitization).
+	rawSecret := "postgres://user:secret@host/db sk-live-secret"
+	for _, tc := range []struct {
+		name       string
+		status     string
+		errCode    string
+		wantErr    bool
+		wantStatus int
+		wantCode   string
+	}{
+		{"completed", conversation.AnswerCompleted, "", false, 0, ""},
+		{"refused", conversation.AnswerRefused, conversation.CodeUngroundedAnswer, false, 0, ""},
+		{"timeout", conversation.AnswerTimedOut, conversation.CodeTimeout, true, http.StatusGatewayTimeout, "gateway_timeout"},
+		{"cancelled", conversation.AnswerCancelled, conversation.CodeCancelled, true, http.StatusRequestTimeout, "request_cancelled"},
+		{"failed_model", conversation.AnswerFailed, conversation.CodeModelError, true, http.StatusBadGateway, "bad_gateway"},
+		{"failed_generic", conversation.AnswerFailed, "internal_bug", true, http.StatusInternalServerError, "internal_error"},
+	} {
+		t.Run("helper_"+tc.name, func(t *testing.T) {
+			res, err := mcpAskResultFromAnswer("sess-1", "req-1", conversation.AnswerResult{
+				RequestID:    "req-1",
+				Content:      "text",
+				Status:       tc.status,
+				ErrorCode:    tc.errCode,
+				ErrorMessage: rawSecret,
+				Citations: []conversation.CitationView{
+					{Index: 1, ChunkID: "c1", DocumentID: "d1", KnowledgeBaseID: "kb-a", Quote: "q1", Score: 0.9},
+				},
+			})
+			cits, _ := res.Citations.([]contract.Citation)
+			if len(cits) != 1 || cits[0].ChunkID != "c1" {
+				t.Fatalf("citations not mapped via views.Citations: %#v", res.Citations)
+			}
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("expected nil error for %s, got %v", tc.status, err)
+				}
+				return
+			}
+			var se *mcpserver.StatusError
+			if !errors.As(err, &se) {
+				t.Fatalf("expected *mcpserver.StatusError, got %T (%v)", err, err)
+			}
+			if se.Status != tc.wantStatus || se.Code != tc.wantCode {
+				t.Fatalf("StatusError = (%d, %q), want (%d, %q)", se.Status, se.Code, tc.wantStatus, tc.wantCode)
+			}
+			if strings.Contains(se.Message, "secret") || strings.Contains(se.Message, "postgres://") {
+				t.Fatalf("StatusError leaked raw ErrorMessage: %q", se.Message)
+			}
+		})
+	}
+
+	// Build a real in-process conversation service fixture to exercise all 3 MCP Ask paths.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sqlite handle: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(
+		&models.Membership{}, &models.AuthorizationRevision{}, &models.AuditLog{},
+		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
+		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
+		&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.AnswerJob{},
+	); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	now := time.Now().UTC()
+	_ = db.Create(&models.Membership{TenantID: "tenant-a", UserID: "owner-a", Role: "owner", CreatedAt: now, UpdatedAt: now}).Error
+	_ = db.Create(&models.KnowledgeBase{ID: "kb-a", TenantID: "tenant-a", OwnerID: "owner-a", Name: "KB A", RetrievalConfig: "{}", IndexingStrategy: "{}", CreatedAt: now, UpdatedAt: now}).Error
+	_ = db.Create(&models.Document{ID: "doc-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a", Filename: "doc.md", LatestVersionID: "ver-1", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now}).Error
+	_ = db.Create(&models.DocumentVersion{ID: "ver-1", DocumentID: "doc-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Version: 1, Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now}).Error
+	_ = db.Create(&models.Chunk{ID: "chunk-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-1", Ordinal: 0, Content: "Policy value is 42.", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now}).Error
+
+	authzSvc, err := authz.NewService(authz.NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("authz.NewService: %v", err)
+	}
+	retrievalSvc := retrieval.NewService(retrieval.Options{
+		DB:    db,
+		Authz: authzSvc,
+		Keyword: &remoteTestKeywordSearcher{hits: []retrieval.Hit{{
+			ChunkID: "chunk-1", DocumentID: "doc-1", DocumentVersionID: "ver-1", KnowledgeBaseID: "kb-a",
+			Content: "Policy value is 42.", Score: 0.95, Rank: 1,
+		}}},
+		Defaults: retrieval.Params{TopK: 5, EmbeddingTopK: 5, KeywordTopK: 5, ContextTokenLimit: 2000, RRFK: 60, ExpansionScoreFactor: 0.5},
+	})
+	promptReg, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+
+	chatter := &openAITestStreamingChatter{text: "Policy value is 42 [1]."}
+	principal := authz.Principal{TenantID: "tenant-a", SubjectID: "owner-a", CredentialType: "dev"}
+	authCtx := context.WithValue(context.Background(), mcpCallPrincipalCtxKey{}, principal)
+
+	// Path 1: Sync Ask (timeout -> 504, model_error -> 502 sanitized, cancelled -> 408, refused -> nil error, completed -> mapped citations).
+	syncSvc := conversation.NewService(conversation.Options{
+		Stores: conversation.NewPostgresStores(db), Authz: authzSvc, Retrieval: retrievalSvc,
+		Chat: chatter, Prompts: promptReg, Timeout: 5 * time.Second,
+	})
+	syncBackend := &inProcessMCPBackend{
+		deps: MCPRemoteDeps{Conversation: syncSvc},
+		cfg:  config.Config{Answer: config.AnswerConfig{PollIntervalMS: 5, TailTimeoutSec: 2}},
+	}
+	t.Run("path1_sync_ask", func(t *testing.T) {
+		chatter.err = nil
+		chatter.text = "Policy value is 42 [1]."
+		okRes, err := syncBackend.Ask(authCtx, mcpserver.AskParams{KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-sync-ok"})
+		okCits, _ := okRes.Citations.([]contract.Citation)
+		if err != nil || okRes.Status != conversation.AnswerCompleted || len(okCits) != 1 || okCits[0].ChunkID != "chunk-1" {
+			t.Fatalf("sync ok = %+v err=%v", okRes, err)
+		}
+
+		chatter.err = context.DeadlineExceeded
+		_, err = syncBackend.Ask(authCtx, mcpserver.AskParams{KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-sync-to"})
+		var se *mcpserver.StatusError
+		if !errors.As(err, &se) || se.Status != http.StatusGatewayTimeout || se.Code != "gateway_timeout" {
+			t.Fatalf("sync timeout err = %v, want 504 gateway_timeout", err)
+		}
+
+		chatter.err = errors.New("boom: " + rawSecret)
+		_, err = syncBackend.Ask(authCtx, mcpserver.AskParams{KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-sync-model"})
+		if !errors.As(err, &se) || se.Status != http.StatusBadGateway || se.Code != "bad_gateway" || strings.Contains(se.Message, "secret") {
+			t.Fatalf("sync model error = %v, want sanitized 502 bad_gateway", err)
+		}
+
+		cancelCtx, cancelAsk := context.WithCancel(authCtx)
+		chatter.onCall = func() { cancelAsk() }
+		chatter.err = context.Canceled
+		_, err = syncBackend.Ask(cancelCtx, mcpserver.AskParams{KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-sync-cancel"})
+		chatter.onCall = nil
+		if !errors.As(err, &se) || se.Status != http.StatusRequestTimeout || se.Code != "request_cancelled" {
+			t.Fatalf("sync cancel error = %v, want 408 request_cancelled", err)
+		}
+
+		chatter.err = nil
+		chatter.text = "No citations here."
+		refusedRes, err := syncBackend.Ask(authCtx, mcpserver.AskParams{KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-sync-refused"})
+		if err != nil || refusedRes.Status != conversation.AnswerRefused {
+			t.Fatalf("sync refused = %+v err=%v, want REFUSED with nil error", refusedRes, err)
+		}
+	})
+
+	// Path 2: Async idempotent retry (prepared.Existing != nil) propagates stored error status.
+	pub := &noopMCPAnswerPublisher{}
+	asyncSvc := conversation.NewService(conversation.Options{
+		Stores: conversation.NewPostgresStores(db), Authz: authzSvc, Retrieval: retrievalSvc,
+		Chat: chatter, Prompts: promptReg, Timeout: 5 * time.Second,
+		AsyncEnabled: true, AnswerPublisher: pub,
+	})
+	asyncBackend := &inProcessMCPBackend{
+		deps: MCPRemoteDeps{Conversation: asyncSvc},
+		cfg:  config.Config{Answer: config.AnswerConfig{PollIntervalMS: 5, TailTimeoutSec: 2}},
+	}
+	t.Run("path2_idempotent_existing_failure", func(t *testing.T) {
+		conv, err := asyncSvc.CreateConversation(authCtx, principal, conversation.CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "mcp-idem"})
+		if err != nil {
+			t.Fatalf("CreateConversation: %v", err)
+		}
+		if err := db.Create(&models.Message{
+			ID: "msg-idem-fail", ConversationID: conv.ID, TenantID: "tenant-a", UserID: "owner-a",
+			RequestID: "mcp-idem-req", Role: conversation.MessageRoleAssistant,
+			Content: "fallback", Status: conversation.AnswerTimedOut, ErrorCode: conversation.CodeTimeout,
+			CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed existing failed answer: %v", err)
+		}
+		_, err = asyncBackend.Ask(authCtx, mcpserver.AskParams{
+			SessionID: conv.ID, KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-idem-req",
+		})
+		var se *mcpserver.StatusError
+		if !errors.As(err, &se) || se.Status != http.StatusGatewayTimeout || se.Code != "gateway_timeout" {
+			t.Fatalf("idempotent existing timeout err = %v, want 504 gateway_timeout", err)
+		}
+	})
+
+	// Path 3: waitAsyncAnswer across EventError (sanitized), EventComplete failures, and EventAnswer citations.
+	t.Run("path3_wait_async_answer", func(t *testing.T) {
+		conv, err := asyncSvc.CreateConversation(authCtx, principal, conversation.CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "mcp-async"})
+		if err != nil {
+			t.Fatalf("CreateConversation: %v", err)
+		}
+		for _, reqID := range []string{"mcp-wait-err", "mcp-wait-to", "mcp-wait-ok"} {
+			if err := db.Create(&models.Message{
+				ID: "msg-" + reqID, ConversationID: conv.ID, TenantID: "tenant-a", UserID: "owner-a",
+				RequestID: reqID, Role: conversation.MessageRoleUser, Content: "Policy?",
+				Status: conversation.MessageStatusCompleted, CreatedAt: now, UpdatedAt: now,
+			}).Error; err != nil {
+				t.Fatalf("seed user message %s: %v", reqID, err)
+			}
+		}
+
+		// 3a. EventError frame must return sanitized StatusError without leaking raw payload message.
+		if err := db.Create(&models.StreamEvent{
+			RequestID: "mcp-wait-err", TenantID: "tenant-a", UserID: "owner-a",
+			Sequence: 1, EventType: conversation.EventError,
+			Payload: `{"code":"model_error","message":"` + rawSecret + `"}`,
+		}).Error; err != nil {
+			t.Fatalf("seed EventError: %v", err)
+		}
+		_, err = asyncBackend.waitAsyncAnswer(authCtx, principal, conv.ID, "mcp-wait-err", 0)
+		var se *mcpserver.StatusError
+		if !errors.As(err, &se) || se.Status != http.StatusBadGateway || se.Code != "bad_gateway" {
+			t.Fatalf("waitAsyncAnswer EventError = %v, want 502 bad_gateway", err)
+		}
+		if strings.Contains(se.Message, "secret") || strings.Contains(se.Message, "postgres://") {
+			t.Fatalf("waitAsyncAnswer EventError leaked raw message: %q", se.Message)
+		}
+
+		// 3b. EventComplete with TIMEOUT -> 504 gateway_timeout.
+		if err := db.Create(&models.StreamEvent{
+			RequestID: "mcp-wait-to", TenantID: "tenant-a", UserID: "owner-a",
+			Sequence: 1, EventType: conversation.EventComplete,
+			Payload: `{"status":"TIMEOUT","code":"timeout"}`,
+		}).Error; err != nil {
+			t.Fatalf("seed EventComplete(TIMEOUT): %v", err)
+		}
+		_, err = asyncBackend.waitAsyncAnswer(authCtx, principal, conv.ID, "mcp-wait-to", 0)
+		if !errors.As(err, &se) || se.Status != http.StatusGatewayTimeout || se.Code != "gateway_timeout" {
+			t.Fatalf("waitAsyncAnswer TIMEOUT = %v, want 504 gateway_timeout", err)
+		}
+
+		// 3c. EventAnswer + EventComplete(COMPLETED) -> maps citations cleanly.
+		for _, ev := range []models.StreamEvent{
+			{
+				RequestID: "mcp-wait-ok", TenantID: "tenant-a", UserID: "owner-a",
+				Sequence: 1, EventType: conversation.EventAnswer,
+				Payload: `{"content":"Policy is 42 [1].","status":"COMPLETED","citations":[{"index":1,"chunkId":"chunk-1","documentId":"doc-1","knowledgeBaseId":"kb-a","quote":"Policy is 42","score":0.95}]}`,
+			},
+			{
+				RequestID: "mcp-wait-ok", TenantID: "tenant-a", UserID: "owner-a",
+				Sequence: 2, EventType: conversation.EventComplete,
+				Payload: `{"status":"COMPLETED"}`,
+			},
+		} {
+			if err := db.Create(&ev).Error; err != nil {
+				t.Fatalf("seed EventAnswer/Complete: %v", err)
+			}
+		}
+		okRes, err := asyncBackend.waitAsyncAnswer(authCtx, principal, conv.ID, "mcp-wait-ok", 0)
+		waitCits, _ := okRes.Citations.([]contract.Citation)
+		if err != nil || okRes.Status != conversation.AnswerCompleted || len(waitCits) != 1 || waitCits[0].ChunkID != "chunk-1" {
+			t.Fatalf("waitAsyncAnswer completed = %+v err=%v", okRes, err)
+		}
+	})
+
+	// Path 4: Retrying a previously FAILED async job skips Attempt 1's stale
+	// EventError/EventComplete via PreparedAnswer.StartAfterSequence and completes Attempt 2.
+	t.Run("path4_requeue_failed_async_job_skips_attempt1_errors", func(t *testing.T) {
+		conv, err := asyncSvc.CreateConversation(authCtx, principal, conversation.CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "mcp-requeue"})
+		if err != nil {
+			t.Fatalf("CreateConversation: %v", err)
+		}
+		pub.reset()
+		chatter.err = nil
+		chatter.text = "Policy value is 42 [1]."
+
+		// Attempt 1: PrepareAnswer creates job + events 1..3, then fails atomically (events 4..5).
+		prep1, err := asyncSvc.PrepareAnswer(authCtx, principal, conversation.AskInput{
+			ConversationID: conv.ID, Query: "Policy?", RequestID: "mcp-requeue-req",
+		})
+		task0, ok0 := pub.at(0)
+		if err != nil || prep1.StartAfterSequence != 0 || !ok0 || pub.count() != 1 {
+			t.Fatalf("Attempt 1 PrepareAnswer = (%+v, %v), published=%d", prep1, err, pub.count())
+		}
+		if err := asyncSvc.FailAnswerJob(authCtx, task0.JobID, conversation.CodeWorkerLost, "attempt 1 crashed"); err != nil {
+			t.Fatalf("FailAnswerJob(Attempt 1): %v", err)
+		}
+
+		// Attempt 2: Run worker asynchronously once MCP Ask requeues the job,
+		// and verify MCP Ask skips Attempt 1's EventError/EventComplete!
+		workerDone := make(chan error, 1)
+		go func() {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if task1, ok := pub.at(1); ok {
+					workerDone <- asyncSvc.RunAnswer(context.Background(), task1)
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			workerDone <- errors.New("timed out waiting for requeued task")
+		}()
+
+		res2, err := asyncBackend.Ask(authCtx, mcpserver.AskParams{
+			SessionID: conv.ID, KnowledgeBaseID: "kb-a", Question: "Policy?", RequestID: "mcp-requeue-req",
+		})
+		if runErr := <-workerDone; runErr != nil {
+			t.Fatalf("Attempt 2 RunAnswer: %v", runErr)
+		}
+		if err != nil {
+			t.Fatalf("Attempt 2 MCP Ask failed on stale Attempt 1 events: %v (res=%+v)", err, res2)
+		}
+		cits2, _ := res2.Citations.([]contract.Citation)
+		if res2.Status != conversation.AnswerCompleted || res2.Content != "Policy value is 42 [1]." || len(cits2) != 1 {
+			t.Fatalf("unexpected Attempt 2 MCP Ask result: %+v", res2)
+		}
+	})
 }

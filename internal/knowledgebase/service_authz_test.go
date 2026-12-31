@@ -357,3 +357,97 @@ func TestKnowledgeBaseMembers(t *testing.T) {
 		}
 	})
 }
+
+type spyUploadAborter struct {
+	db              *gorm.DB
+	collectCalls    int
+	abortCalls      int
+	kbPresentOnCall bool
+	abortErr        error
+}
+
+func (s *spyUploadAborter) CollectKnowledgeBaseUploadsTx(_ context.Context, _ *gorm.DB, _, kbID string) (func(context.Context) error, error) {
+	s.collectCalls++
+	return func(context.Context) error {
+		s.abortCalls++
+		var count int64
+		s.db.Model(&models.KnowledgeBase{}).Where("id = ?", kbID).Count(&count)
+		s.kbPresentOnCall = count > 0
+		return s.abortErr
+	}, nil
+}
+
+type spySearchIndexCleaner struct {
+	db              *gorm.DB
+	calls           [][2]string
+	kbPresentOnCall bool
+	err             error
+}
+
+func (s *spySearchIndexCleaner) DeleteKnowledgeBase(_ context.Context, tenantID, kbID string) error {
+	s.calls = append(s.calls, [2]string{tenantID, kbID})
+	var count int64
+	s.db.Model(&models.KnowledgeBase{}).Where("id = ?", kbID).Count(&count)
+	s.kbPresentOnCall = count > 0
+	return s.err
+}
+
+func TestDeleteKnowledgeBaseAbortsUploadsAndCleansSearchIndexPostCommit(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Successful delete runs abort closure AND SearchIndexCleaner strictly AFTER commit.
+	service, db := newKBFixture(t)
+	aborter := &spyUploadAborter{db: db}
+	cleaner := &spySearchIndexCleaner{db: db}
+	service.SetUploadAborter(aborter)
+	service.SetSearchIndexCleaner(cleaner)
+
+	if err := service.Delete(ctx, ownerA(), "kb-a"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if aborter.collectCalls != 1 || aborter.abortCalls != 1 {
+		t.Fatalf("aborter calls = collect:%d abort:%d, want 1/1", aborter.collectCalls, aborter.abortCalls)
+	}
+	if aborter.kbPresentOnCall {
+		t.Fatal("upload abort closure executed BEFORE transaction committed")
+	}
+	if len(cleaner.calls) != 1 || cleaner.calls[0] != [2]string{"tenant-a", "kb-a"} {
+		t.Fatalf("search cleaner calls = %+v", cleaner.calls)
+	}
+	if cleaner.kbPresentOnCall {
+		t.Fatal("search index cleaner executed BEFORE transaction committed")
+	}
+
+	// 2. Post-commit abort & search cleaner errors are best-effort (logged, do not fail Delete).
+	service2, db2 := newKBFixture(t)
+	aborter2 := &spyUploadAborter{db: db2, abortErr: errors.New("s3 down")}
+	cleaner2 := &spySearchIndexCleaner{db: db2, err: errors.New("opensearch down")}
+	service2.SetUploadAborter(aborter2)
+	service2.SetSearchIndexCleaner(cleaner2)
+	if err := service2.Delete(ctx, ownerA(), "kb-a"); err != nil {
+		t.Fatalf("post-commit cleanup failures must not fail Delete: %v", err)
+	}
+	if aborter2.abortCalls != 1 || len(cleaner2.calls) != 1 {
+		t.Fatalf("expected post-commit cleanup attempts even on error: abort=%d search=%d", aborter2.abortCalls, len(cleaner2.calls))
+	}
+
+	// 3. Rolled-back delete (missing KB inside tx) must NOT run abort closure or search cleaner.
+	service3, db3 := newKBFixture(t)
+	aborter3 := &spyUploadAborter{db: db3}
+	cleaner3 := &spySearchIndexCleaner{db: db3}
+	service3.SetUploadAborter(aborter3)
+	service3.SetSearchIndexCleaner(cleaner3)
+	if err := db3.Callback().Delete().Before("gorm:delete").Register("test:fail_kb_delete", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "knowledge_bases" {
+			_ = tx.AddError(errors.New("simulated delete rollback"))
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	if err := service3.Delete(ctx, ownerA(), "kb-a"); err == nil {
+		t.Fatal("expected Delete to fail on simulated DB rollback")
+	}
+	if aborter3.abortCalls != 0 || len(cleaner3.calls) != 0 {
+		t.Fatalf("rolled-back Delete must not invoke post-commit callbacks: abort=%d search=%d", aborter3.abortCalls, len(cleaner3.calls))
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
@@ -21,14 +22,20 @@ import (
 // maxVectorLimit bounds an accidental oversample configuration. It is a
 // safety valve, not a tuning target: the probe never needs more than a few
 // hundred rows per query.
-const maxVectorLimit = 2000
+const (
+	maxVectorLimit      = 2000
+	defaultHNSWEFSearch = 40
+	// maxHNSWEFSearch is pgvector's hard upper bound for hnsw.ef_search (1..1000).
+	maxHNSWEFSearch = 1000
+)
 
 // Searcher runs cosine recall against the chunks HNSW index. The index is
 // partial on embedding_dimension, so the query filters on the same column and
 // the dimension must be inlined as a type modifier.
 type Searcher struct {
-	db      *gorm.DB
-	metrics metrics.Recorder
+	db                       *gorm.DB
+	metrics                  metrics.Recorder
+	iterativeScanUnsupported atomic.Bool
 }
 
 // NewSearcherWithMetrics shares the process metrics registry with the vector
@@ -51,32 +58,67 @@ WITH ann AS (
       AND e.dimension = %d
     ORDER BY e.embedding::halfvec(%d) <=> ?::halfvec(%d) ASC
     LIMIT ?
+),
+matched AS (
+    SELECT c.id AS chunk_id,
+           COALESCE(c.current_revision, 1) AS chunk_revision,
+           dv.document_id AS document_id,
+           c.document_version_id AS document_version_id,
+           c.knowledge_base_id AS knowledge_base_id,
+           COALESCE(c.parent_id, '') AS parent_id,
+           c.ordinal AS ordinal,
+           c.content AS content,
+           c.content_hash AS content_hash,
+           c.heading_path AS heading_path,
+           c.page_number AS page_number,
+           c.source_path AS source_path,
+           ann.score AS score,
+           (SELECT count(*) FROM ann) AS ann_rows
+    FROM ann
+    JOIN chunks c ON c.id = ann.chunk_id
+    JOIN document_versions dv ON dv.id = c.document_version_id
+    JOIN documents d ON d.id = dv.document_id
+    WHERE c.status = ?
+      AND c.parent_id IS NOT NULL
+      AND d.latest_version_id = c.document_version_id
+      AND d.status = ?
+      AND d.deleted_at IS NULL
+    ORDER BY ann.score DESC
+    LIMIT ?
 )
-SELECT c.id AS chunk_id,
-       COALESCE(c.current_revision, 1) AS chunk_revision,
-       dv.document_id AS document_id,
-       c.document_version_id AS document_version_id,
-       c.knowledge_base_id AS knowledge_base_id,
-       COALESCE(c.parent_id, '') AS parent_id,
-       c.ordinal AS ordinal,
-       c.content AS content,
-       c.content_hash AS content_hash,
-       c.heading_path AS heading_path,
-       c.page_number AS page_number,
-       c.source_path AS source_path,
-       ann.score AS score,
+SELECT chunk_id,
+       chunk_revision,
+       document_id,
+       document_version_id,
+       knowledge_base_id,
+       parent_id,
+       ordinal,
+       content,
+       content_hash,
+       heading_path,
+       page_number,
+       source_path,
+       score,
+       ann_rows
+FROM matched
+UNION ALL
+SELECT '' AS chunk_id,
+       0 AS chunk_revision,
+       '' AS document_id,
+       '' AS document_version_id,
+       '' AS knowledge_base_id,
+       '' AS parent_id,
+       0 AS ordinal,
+       '' AS content,
+       '' AS content_hash,
+       '' AS heading_path,
+       0 AS page_number,
+       '' AS source_path,
+       CAST(0.0 AS DOUBLE PRECISION) AS score,
        (SELECT count(*) FROM ann) AS ann_rows
-FROM ann
-JOIN chunks c ON c.id = ann.chunk_id
-JOIN document_versions dv ON dv.id = c.document_version_id
-JOIN documents d ON d.id = dv.document_id
-WHERE c.status = ?
-  AND c.parent_id IS NOT NULL
-  AND d.latest_version_id = c.document_version_id
-  AND d.status = ?
-  AND d.deleted_at IS NULL
-ORDER BY ann.score DESC
-LIMIT ?`
+WHERE NOT EXISTS (SELECT 1 FROM matched)
+  AND (SELECT count(*) FROM ann) > 0
+ORDER BY score DESC`
 
 const vectorTagFilter = "\n  AND (SELECT count(*) FROM document_tags dt WHERE dt.document_id = dv.document_id AND dt.tenant_id = ? AND dt.tag_id IN (?)) = ?\n"
 
@@ -139,37 +181,53 @@ func isUnrecognizedConfigParam(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "unrecognized configuration parameter")
 }
 
-func setIterativeScan(tx *gorm.DB) error {
+func (s *Searcher) setIterativeScan(tx *gorm.DB) (bool, error) {
+	if s != nil && s.iterativeScanUnsupported.Load() {
+		return false, nil
+	}
 	isPG := tx.Dialector != nil && tx.Dialector.Name() == "postgres"
 	if !isPG {
 		if err := tx.Exec(vectorIterativeScanStatement).Error; err != nil {
-			return fmt.Errorf("set hnsw.iterative_scan: %w", err)
+			return false, fmt.Errorf("set hnsw.iterative_scan: %w", err)
 		}
-		return nil
+		return true, nil
 	}
 	// pgvector 0.7.x supports halfvec HNSW indexes (minPgvectorVersion=0.7.0)
 	// while hnsw.iterative_scan arrived in 0.8.0. Use a SAVEPOINT so an
 	// unrecognized GUC on 0.7.x degrades gracefully without aborting the tx.
 	if err := tx.Exec("SAVEPOINT vector_iterative_scan").Error; err != nil {
 		if execErr := tx.Exec(vectorIterativeScanStatement).Error; execErr != nil {
-			return fmt.Errorf("set hnsw.iterative_scan: %w", execErr)
+			return false, fmt.Errorf("set hnsw.iterative_scan: %w", execErr)
 		}
-		return nil
+		return true, nil
 	}
 	if err := tx.Exec(vectorIterativeScanStatement).Error; err != nil {
 		if isUnrecognizedConfigParam(err) {
+			if s != nil {
+				s.iterativeScanUnsupported.Store(true)
+			}
 			_ = tx.Exec("ROLLBACK TO SAVEPOINT vector_iterative_scan").Error
 			_ = tx.Exec("RELEASE SAVEPOINT vector_iterative_scan").Error
 			warnIterativeScanUnsupportedOnce.Do(func() {
 				slog.Warn("vector_iterative_scan_unsupported", "error", err, "hint", "upgrade pgvector to >= 0.8.0 for hnsw.iterative_scan")
 			})
-			return nil
+			return false, nil
 		}
 		_ = tx.Exec("ROLLBACK TO SAVEPOINT vector_iterative_scan").Error
-		return fmt.Errorf("set hnsw.iterative_scan: %w", err)
+		return false, fmt.Errorf("set hnsw.iterative_scan: %w", err)
 	}
 	_ = tx.Exec("RELEASE SAVEPOINT vector_iterative_scan").Error
-	return nil
+	return true, nil
+}
+
+func clampHNSWEFSearch(value int) int {
+	if value < defaultHNSWEFSearch {
+		return defaultHNSWEFSearch
+	}
+	if value > maxHNSWEFSearch {
+		return maxHNSWEFSearch
+	}
+	return value
 }
 
 func dedupeVectorStrings(values []string) []string {
@@ -272,40 +330,62 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 		}
 	}
 
-	runScan := func(tx *gorm.DB, q string, a []any, iterative bool) ([]ports.Hit, int, int, error) {
-		if efSearch > 0 {
-			// efSearch is a validated non-negative int, so inlining is safe.
-			if err := tx.Exec(fmt.Sprintf(vectorEFSearchStatement, efSearch)).Error; err != nil {
-				return nil, 0, 0, fmt.Errorf("set hnsw.ef_search: %w", err)
+	runScan := func(tx *gorm.DB, q string, a []any, iterative bool, scanLimit int) ([]ports.Hit, int, int, bool, error) {
+		iterativeActive := false
+		iterativeDegraded := false
+		if iterative {
+			supported, err := s.setIterativeScan(tx)
+			if err != nil {
+				return nil, 0, 0, false, err
+			}
+			iterativeActive = supported
+			iterativeDegraded = !supported
+		}
+		effectiveEF := efSearch
+		if effectiveEF > maxHNSWEFSearch {
+			effectiveEF = maxHNSWEFSearch
+		}
+		if !iterativeActive && (iterativeDegraded || hasSelectiveFilter || scanLimit > defaultHNSWEFSearch) {
+			boosted := clampHNSWEFSearch(scanLimit)
+			if boosted > effectiveEF {
+				effectiveEF = boosted
 			}
 		}
-		if iterative {
-			if err := setIterativeScan(tx); err != nil {
-				return nil, 0, 0, err
+		if effectiveEF > 0 {
+			// effectiveEF is a validated bounded int, so inlining is safe.
+			if err := tx.Exec(fmt.Sprintf(vectorEFSearchStatement, effectiveEF)).Error; err != nil {
+				return nil, 0, 0, false, fmt.Errorf("set hnsw.ef_search: %w", err)
 			}
 		}
 		rows, err := tx.Raw(q, a...).Rows()
 		if err != nil {
-			return nil, 0, 0, fmt.Errorf("vector recall: %w", err)
+			return nil, 0, 0, false, fmt.Errorf("vector recall: %w", err)
 		}
 		defer rows.Close()
 
 		var out []ports.Hit
 		annRows := 0
 		rawRows := 0
+		thresholdPruned := false
 		rank := 0
 		for rows.Next() {
-			rawRows++
 			var hit ports.Hit
 			var scannedAnnRows int
 			if err := rows.Scan(&hit.ChunkID, &hit.ChunkRevision, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath, &hit.Score, &scannedAnnRows); err != nil {
-				return nil, 0, 0, fmt.Errorf("scan vector hit: %w", err)
+				return nil, 0, 0, false, fmt.Errorf("scan vector hit: %w", err)
 			}
 			if scannedAnnRows > annRows {
 				annRows = scannedAnnRows
 			}
+			// Sentinel row emitted only when matched is empty and ann > 0 so we
+			// can distinguish an empty KB from a saturated stale-candidate CTE.
+			if hit.ChunkID == "" {
+				continue
+			}
+			rawRows++
 			// Similarity is 1 - cosine distance, so the threshold is a 0-1 floor.
 			if hit.Score < request.Threshold {
+				thresholdPruned = true
 				continue
 			}
 			rank++
@@ -317,17 +397,18 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, false, err
 		}
-		return out, annRows, rawRows, nil
+		return out, annRows, rawRows, thresholdPruned, nil
 	}
 
 	var hits []ports.Hit
 	var annRows int
 	var rawRows int
+	var thresholdPruned bool
 	err := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
 		var scanErr error
-		hits, annRows, rawRows, scanErr = runScan(tx, query, args, useIterativeScan)
+		hits, annRows, rawRows, thresholdPruned, scanErr = runScan(tx, query, args, useIterativeScan, limit)
 		return scanErr
 	})
 	if err != nil {
@@ -335,17 +416,17 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	}
 
 	// If an unfiltered CTE scan saturated its ANN LIMIT yet still underfilled
-	// TopK (or returned zero outer rows because all CTE candidates were
-	// superseded/soft-deleted), run one joined iterative scan in a separate
-	// transaction so a fallback error cannot poison the primary transaction.
-	// When rawRows > 0 && annRows < limit, the ANN scan already exhausted the
-	// index and any shortfall came solely from score thresholding, so skip.
-	if !hasSelectiveFilter && useIterativeScan && len(hits) < request.TopK && (annRows >= limit || rawRows == 0) {
+	// TopK before score thresholding (including zero outer rows because all CTE
+	// candidates were superseded/soft-deleted, detected via the sentinel row's
+	// ann_rows), run one joined iterative scan in a separate transaction so a
+	// fallback error cannot poison the primary transaction. Empty KBs (annRows
+	// == 0) and threshold-pruned scans skip the fallback cleanly.
+	if !hasSelectiveFilter && useIterativeScan && rawRows < request.TopK && !thresholdPruned && annRows >= limit {
 		fallbackQuery, fallbackArgs := buildFilteredQuery(limit)
 		var fallbackHits []ports.Hit
 		fbErr := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
 			var scanErr error
-			fallbackHits, _, _, scanErr = runScan(tx, fallbackQuery, fallbackArgs, true)
+			fallbackHits, _, _, _, scanErr = runScan(tx, fallbackQuery, fallbackArgs, true, limit)
 			return scanErr
 		})
 		if fbErr != nil {

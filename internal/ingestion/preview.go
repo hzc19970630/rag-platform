@@ -279,8 +279,8 @@ func (s *Service) ListDocuments(ctx context.Context, principal authz.Principal, 
 		if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, folder.ID, "read"); err != nil {
 			return DocumentPage{}, err
 		}
-		query = query.Where("folder_id IN (SELECT id FROM folders WHERE tenant_id = ? AND knowledge_base_id = ? AND path LIKE ?)",
-			principal.TenantID, knowledgeBaseID, folder.Path+"%")
+		query = query.Where("folder_id IN (SELECT id FROM folders WHERE tenant_id = ? AND knowledge_base_id = ? AND path LIKE ? ESCAPE '!')",
+			principal.TenantID, knowledgeBaseID, escapeLikeValue(folder.Path)+"%")
 	}
 	if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
 		return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil

@@ -162,10 +162,23 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 	timeout := s.tableSQL.Timeout
 	planCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	reqID := newTableSQLBudgetRequestID(principal.RequestID)
+	budgetReserved := false
+	usageRecorded := false
 	if s.tableSQL.Governance != nil {
-		if _, err := s.tableSQL.Governance.CheckBudget(planCtx, principal.TenantID, knowledgeBaseID, "table_qa", principal.RequestID, principal.SubjectID); err != nil {
+		checkRes, err := s.tableSQL.Governance.CheckBudget(planCtx, principal.TenantID, knowledgeBaseID, "table_qa", reqID, principal.SubjectID)
+		if err != nil {
 			return TableAskSQLResult{}, err
 		}
+		if strings.TrimSpace(checkRes.ReservationID) != "" {
+			reqID = checkRes.ReservationID
+		}
+		budgetReserved = true
+		defer func() {
+			if budgetReserved && !usageRecorded {
+				releaseGovernanceBudget(context.WithoutCancel(ctx), s.tableSQL.Governance, principal.TenantID, knowledgeBaseID, reqID)
+			}
+		}()
 	}
 	candidates := []string{""}
 	primaryModel := ""
@@ -179,7 +192,7 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 		primaryModel = plan.Primary
 		preFlightFrom = plan.PreFlightFrom
 		if plan.PreFlightFrom != "" && len(candidates) > 0 {
-			s.tableSQL.Governance.RecordFallbackAudit(planCtx, principal.TenantID, knowledgeBaseID, "chat", plan.PreFlightFrom, candidates[0], plan.PreFlightReason, principal.RequestID, principal.SubjectID)
+			s.tableSQL.Governance.RecordFallbackAudit(planCtx, principal.TenantID, knowledgeBaseID, "chat", plan.PreFlightFrom, candidates[0], plan.PreFlightReason, reqID, principal.SubjectID)
 		}
 	} else if s.tableSQL.Models != nil {
 		resolved, err := s.tableSQL.Models.ChatModel(planCtx, principal.TenantID, knowledgeBaseID)
@@ -216,14 +229,14 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 			break
 		}
 		if s.tableSQL.Governance != nil {
-			s.tableSQL.Governance.RecordFallbackAudit(planCtx, principal.TenantID, knowledgeBaseID, "chat", candidate, candidates[idx+1], reason, principal.RequestID, principal.SubjectID)
+			s.tableSQL.Governance.RecordFallbackAudit(planCtx, principal.TenantID, knowledgeBaseID, "chat", candidate, candidates[idx+1], reason, reqID, principal.SubjectID)
 		}
 	}
 	if err != nil {
 		return s.tableAskSQLFallback(ctx, principal, knowledgeBaseID, input, asset, "model_error")
 	}
 	if s.tableSQL.Governance != nil {
-		_ = s.tableSQL.Governance.RecordUsage(planCtx, modelregistry.UsageRecordInput{
+		if recordErr := s.tableSQL.Governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
 			TenantID:         principal.TenantID,
 			KnowledgeBaseID:  knowledgeBaseID,
 			Operation:        "table_qa",
@@ -232,9 +245,11 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 			CompletionTokens: response.CompletionTokens,
 			FallbackUsed:     (primaryModel != "" && usedModel != primaryModel) || preFlightFrom != "",
 			PrimaryModel:     primaryModel,
-			RequestID:        principal.RequestID,
+			RequestID:        reqID,
 			ActorID:          principal.SubjectID,
-		})
+		}); recordErr == nil && strings.TrimSpace(usedModel) != "" {
+			usageRecorded = true
+		}
 	}
 	plan, err := parseTableAskSQLPlan(response.Text, header, s.tableSQL.MaxRows)
 	if err != nil {
@@ -392,4 +407,12 @@ func columnByLower(header []string) map[string]string {
 func whitelistedColumn(columns map[string]string, requested string) (string, bool) {
 	column, ok := columns[strings.ToLower(strings.TrimSpace(requested))]
 	return column, ok
+}
+
+func newTableSQLBudgetRequestID(parentRequestID string) string {
+	unique := newBudgetRequestID("table_sql")
+	if base := strings.TrimSpace(parentRequestID); base != "" {
+		return base + ":" + unique
+	}
+	return unique
 }

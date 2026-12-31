@@ -24,8 +24,17 @@ func (p projectionStage) Start(tx *gorm.DB, now time.Time) error {
 	if err := tenantdb.SetContext(tx, p.run.TenantID); err != nil {
 		return err
 	}
+	// Enforce global projection lock order:
+	// task_inbox -> projection_runs -> projection_units -> projection_stage_runs.
+	if _, err := lockProjectionRun(tx, p.run.TenantID, p.run.ID); err != nil {
+		return err
+	}
 	var stage models.ProjectionStageRun
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&stage, "idempotency_key = ?", p.task.IdempotencyKey).Error; err != nil {
+	stageQuery := tx
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		stageQuery = stageQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := stageQuery.First(&stage, "idempotency_key = ?", p.task.IdempotencyKey).Error; err != nil {
 		return err
 	}
 	if stage.ProjectionRunID != p.run.ID || stage.Stage != p.task.Stage || stage.ProjectionType != p.run.ProjectionType {
@@ -54,6 +63,18 @@ func (p projectionStage) SucceedMany(tx *gorm.DB, now time.Time) ([]models.Outbo
 		}
 		return []models.OutboxEvent{*event}, nil
 	}
+	if err := tenantdb.SetContext(tx, p.run.TenantID); err != nil {
+		return nil, err
+	}
+	// Enforce global projection lock order:
+	// task_inbox -> projection_runs -> projection_units -> projection_stage_runs.
+	if _, err := lockProjectionRun(tx, p.run.TenantID, p.run.ID); err != nil {
+		return nil, err
+	}
+	events, err := p.fanOutUnits(tx, now)
+	if err != nil {
+		return nil, err
+	}
 	if p.task.Stage == StageCollect {
 		if err := markStageRun(tx, p.run.TenantID, p.task.IdempotencyKey, StageSucceeded, "", "", now); err != nil {
 			return nil, err
@@ -62,7 +83,7 @@ func (p projectionStage) SucceedMany(tx *gorm.DB, now time.Time) ([]models.Outbo
 			return nil, err
 		}
 	}
-	return p.fanOutUnits(tx, now)
+	return events, nil
 }
 
 func (p projectionStage) fanOutUnits(tx *gorm.DB, now time.Time) ([]models.OutboxEvent, error) {
@@ -132,16 +153,17 @@ func (p projectionStage) Fail(tx *gorm.DB, code, message string, now time.Time) 
 	if err := tenantdb.SetContext(tx, p.run.TenantID); err != nil {
 		return err
 	}
-	if err := tx.Model(&models.ProjectionStageRun{}).Where("idempotency_key = ?", p.task.IdempotencyKey).Updates(map[string]any{
-		"status": StageFailed, "error_code": code, "error_message": message, "updated_at": now,
-	}).Error; err != nil {
-		return err
-	}
-	return tenantdb.MustScoped(tx, p.run.TenantID).Model(&models.ProjectionRun{}).
+	// Maintain global lock order: task_inbox -> projection_runs -> projection_stage_runs.
+	if err := tenantdb.MustScoped(tx, p.run.TenantID).Model(&models.ProjectionRun{}).
 		Where("id = ? AND status NOT IN ?", p.run.ID, []string{ProjectionCancelled, ProjectionSuperseded}).
 		Updates(map[string]any{
 			"status": failedStatusFor(p.run.ProjectionType), "error_code": code, "error_message": message, "updated_at": now,
-		}).Error
+		}).Error; err != nil {
+		return err
+	}
+	return tx.Model(&models.ProjectionStageRun{}).Where("idempotency_key = ?", p.task.IdempotencyKey).Updates(map[string]any{
+		"status": StageFailed, "error_code": code, "error_message": message, "updated_at": now,
+	}).Error
 }
 
 // projectionUnitStage adapts one extraction unit to the shared runtime. The
@@ -163,8 +185,17 @@ func (p projectionUnitStage) Start(tx *gorm.DB, now time.Time) error {
 	if err := tenantdb.SetContext(tx, p.run.TenantID); err != nil {
 		return err
 	}
+	// Enforce global projection lock order:
+	// task_inbox -> projection_runs -> projection_units.
+	if _, err := lockProjectionRun(tx, p.run.TenantID, p.run.ID); err != nil {
+		return err
+	}
 	var unit models.ProjectionUnit
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&unit, "id = ?", p.task.UnitID).Error; err != nil {
+	unitQuery := tx
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		unitQuery = unitQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := unitQuery.First(&unit, "id = ?", p.task.UnitID).Error; err != nil {
 		return err
 	}
 	if unit.ProjectionRunID != p.run.ID {
@@ -257,7 +288,11 @@ func (p projectionUnitStage) Fail(tx *gorm.DB, code, message string, now time.Ti
 
 func lockProjectionRun(tx *gorm.DB, tenantID, runID string) (*models.ProjectionRun, error) {
 	var run models.ProjectionRun
-	if err := tenantdb.MustScoped(tx, tenantID).Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, "id = ?", runID).Error; err != nil {
+	query := tenantdb.MustScoped(tx, tenantID)
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := query.First(&run, "id = ?", runID).Error; err != nil {
 		return nil, err
 	}
 	return &run, nil

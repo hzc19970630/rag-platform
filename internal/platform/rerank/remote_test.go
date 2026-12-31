@@ -253,10 +253,259 @@ func TestRemoteRerankerIncludesHeadingPathAndDisablesReturnDocuments(t *testing.
 	if len(received.Documents) != 2 {
 		t.Fatalf("documents count = %d, want 2", len(received.Documents))
 	}
-	if received.Documents[0].Text != "Architecture > Storage\nUses PostgreSQL and S3." {
-		t.Fatalf("document[0].text = %q, want heading + newline + content", received.Documents[0].Text)
+	if received.Documents[0] != "Architecture > Storage\nUses PostgreSQL and S3." {
+		t.Fatalf("document[0] = %q, want heading + newline + content", received.Documents[0])
 	}
-	if received.Documents[1].Text != "Plain chunk without heading." {
-		t.Fatalf("document[1].text = %q, want plain content", received.Documents[1].Text)
+	if received.Documents[1] != "Plain chunk without heading." {
+		t.Fatalf("document[1] = %q, want plain content", received.Documents[1])
 	}
+}
+
+func TestRemoteRerankerMultiProtocolEndpointsEncodersDecodersAndAutoLatch(t *testing.T) {
+	t.Run("endpoint and health URL resolution avoids double /rerank and resolves DashScope", func(t *testing.T) {
+		if got := resolveRerankEndpoint("https://api.jina.ai/v1/rerank", ProtocolStandard); got != "https://api.jina.ai/v1/rerank" {
+			t.Fatalf("already-suffixed /rerank was double-appended: %q", got)
+		}
+		if got := resolveRerankEndpoint("https://api.vllm.local/v1/", ProtocolStandard); got != "https://api.vllm.local/v1/rerank" {
+			t.Fatalf("base URL missing /rerank: %q", got)
+		}
+		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/api/v1", ProtocolDashScope); got != "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank" {
+			t.Fatalf("dashscope endpoint = %q", got)
+		}
+		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", ProtocolDashScope); got != "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank" {
+			t.Fatalf("full dashscope URL was double-appended: %q", got)
+		}
+		if got := resolveRerankHealthURL("https://api.jina.ai/v1/rerank", ""); got != "https://api.jina.ai/v1/health" {
+			t.Fatalf("safe health URL for /rerank = %q", got)
+		}
+		if got := resolveRerankHealthURL("https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", ""); got != "https://dashscope.aliyuncs.com/api/v1/health" {
+			t.Fatalf("safe health URL for dashscope = %q", got)
+		}
+	})
+
+	t.Run("cohere_v2 omits return_documents and extracts meta tokens", func(t *testing.T) {
+		var gotPath string
+		var rawBody map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&rawBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"index": 0, "relevance_score": 0.0},
+					{"index": 1, "relevance_score": 0.75},
+				},
+				"meta": map[string]any{"tokens": map[string]any{"input_tokens": 55, "output_tokens": 0}},
+			})
+		}))
+		defer server.Close()
+
+		// Auto-detected via /v2/rerank suffix without double-appending /rerank.
+		rr, err := NewRemoteReranker(RemoteRerankerOptions{
+			BaseURL: server.URL + "/v2/rerank", Model: "rerank-v3.5", Timeout: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteReranker: %v", err)
+		}
+		scored, tokens, err := rr.RerankWithUsage(context.Background(), "", "query", []ports.Candidate{
+			{ChunkID: "c1", Content: "first"},
+			{ChunkID: "c2", Content: "second"},
+		})
+		if err != nil {
+			t.Fatalf("RerankWithUsage cohere_v2: %v", err)
+		}
+		if gotPath != "/v2/rerank" {
+			t.Fatalf("path = %q, want /v2/rerank", gotPath)
+		}
+		if _, present := rawBody["return_documents"]; present {
+			t.Fatalf("cohere_v2 must omit return_documents, got %#v", rawBody)
+		}
+		if tokens != 55 {
+			t.Fatalf("tokens = %d, want 55", tokens)
+		}
+		if len(scored) != 2 || scored[0].ChunkID != "c2" || scored[1].RerankScore == nil || *scored[1].RerankScore != 0.0 {
+			t.Fatalf("0.0 score must be preserved: %+v", scored)
+		}
+	})
+
+	t.Run("dashscope encodes input/parameters and decodes output.results + usage", func(t *testing.T) {
+		var gotPath string
+		var rawBody map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&rawBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"output": map[string]any{
+					"results": []map[string]any{
+						{"index": 1, "relevance_score": 0.93},
+						{"index": 0, "relevance_score": 0.12},
+					},
+				},
+				"usage": map[string]any{"total_tokens": 118},
+			})
+		}))
+		defer server.Close()
+
+		rr, err := NewRemoteReranker(RemoteRerankerOptions{
+			BaseURL: server.URL + "/api/v1", Model: "gte-rerank", Protocol: ProtocolDashScope, Timeout: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteReranker dashscope: %v", err)
+		}
+		scored, tokens, err := rr.RerankWithUsage(context.Background(), "", "query", []ports.Candidate{
+			{ChunkID: "c1", Content: "first"},
+			{ChunkID: "c2", Content: "second"},
+		})
+		if err != nil {
+			t.Fatalf("dashscope rerank: %v", err)
+		}
+		if gotPath != "/api/v1/services/rerank/text-rerank/text-rerank" {
+			t.Fatalf("dashscope path = %q", gotPath)
+		}
+		if _, hasInput := rawBody["input"]; !hasInput {
+			t.Fatalf("dashscope payload missing input: %#v", rawBody)
+		}
+		if _, hasParams := rawBody["parameters"]; !hasParams {
+			t.Fatalf("dashscope payload missing parameters: %#v", rawBody)
+		}
+		if tokens != 118 || scored[0].ChunkID != "c2" || *scored[0].RerankScore != 0.93 {
+			t.Fatalf("unexpected dashscope result: tokens=%d scored=%+v", tokens, scored)
+		}
+	})
+
+	t.Run("auto 422 missing texts retries TEI format and latches for subsequent calls", func(t *testing.T) {
+		var requests int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&requests, 1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, hasTexts := body["texts"]; !hasTexts {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`Failed to deserialize the JSON body: missing field 'texts'`))
+				return
+			}
+			if body["truncate"] != true {
+				t.Errorf("TEI payload must set truncate=true, got %#v", body)
+			}
+			// Top-level JSON array response with `score` field (including 0.0).
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"index": 0, "score": 0.0},
+				{"index": 1, "score": 0.88},
+			})
+		}))
+		defer server.Close()
+
+		guard := resilience.New(resilience.Config{FailureThreshold: 1, Cooldown: time.Minute, MaxAttempts: 1})
+		rr, err := NewRemoteReranker(RemoteRerankerOptions{
+			BaseURL: server.URL, Model: "bge-reranker-v2-m3", Protocol: ProtocolAuto, Timeout: time.Second, Guard: guard,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteReranker auto TEI: %v", err)
+		}
+		cands := []ports.Candidate{{ChunkID: "c1", Content: "a"}, {ChunkID: "c2", Content: "b"}}
+		scored1, err := rr.Rerank(context.Background(), "q", cands)
+		if err != nil {
+			t.Fatalf("first auto TEI call failed: %v", err)
+		}
+		if atomic.LoadInt32(&requests) != 2 || scored1[0].ChunkID != "c2" || *scored1[1].RerankScore != 0.0 {
+			t.Fatalf("first TEI auto-detect unexpected: reqs=%d scored=%+v", requests, scored1)
+		}
+		// Second call MUST use latched TEI directly (only 1 additional HTTP request, total 3).
+		scored2, err := rr.Rerank(context.Background(), "q", cands)
+		if err != nil {
+			t.Fatalf("second latched TEI call failed: %v", err)
+		}
+		if atomic.LoadInt32(&requests) != 3 || scored2[0].ChunkID != "c2" {
+			t.Fatalf("latched TEI call should take 1 request (total 3), got reqs=%d", requests)
+		}
+	})
+
+	t.Run("universal decoder supports data envelope with score field and rejects invalid protocol", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data":  []map[string]any{{"index": 0, "score": 0.64}},
+				"usage": map[string]any{"prompt_tokens": 33},
+			})
+		}))
+		defer server.Close()
+
+		rr, err := NewRemoteReranker(RemoteRerankerOptions{
+			BaseURL: server.URL, Model: "proxy-rerank", Protocol: ProtocolCohereV1, Timeout: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteReranker cohere_v1: %v", err)
+		}
+		scored, tokens, err := rr.RerankWithUsage(context.Background(), "", "q", []ports.Candidate{{ChunkID: "c1", Content: "a"}})
+		if err != nil || tokens != 33 || len(scored) != 1 || *scored[0].RerankScore != 0.64 {
+			t.Fatalf("data envelope decode = (%+v, %d, %v)", scored, tokens, err)
+		}
+		if _, err := NewRemoteReranker(RemoteRerankerOptions{BaseURL: server.URL, Model: "m", Protocol: "bogus"}); err == nil {
+			t.Fatal("expected error for unsupported protocol")
+		}
+	})
+
+	t.Run("C3 does not latch TEI on generic 422 mentioning texts or failed TEI retry", func(t *testing.T) {
+		// 1. Non-missing-field 422 mentioning "texts" (e.g. validation error) must NOT retry or latch TEI.
+		var calls1 int32
+		srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls1, 1)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"error":"input texts exceed token limit"}`))
+		}))
+		defer srv1.Close()
+		rr1, err := NewRemoteReranker(RemoteRerankerOptions{
+			BaseURL: srv1.URL, Model: "m1", Protocol: ProtocolAuto, Timeout: time.Second,
+			Guard: resilience.New(resilience.Config{FailureThreshold: 10, Cooldown: time.Minute, MaxAttempts: 1}),
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteReranker srv1: %v", err)
+		}
+		if _, err := rr1.Rerank(context.Background(), "q", []ports.Candidate{{ChunkID: "c1", Content: "a"}}); err == nil {
+			t.Fatal("expected 422 error")
+		}
+		if atomic.LoadInt32(&calls1) != 1 || rr1.activeProtocol() != ProtocolStandard {
+			t.Fatalf("generic 422 must not retry or latch TEI: calls=%d proto=%q", calls1, rr1.activeProtocol())
+		}
+
+		// 2. Missing-field 422 whose TEI retry ALSO fails (or returns invalid JSON) must NOT permanently latch TEI.
+		var calls2 int32
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := atomic.AddInt32(&calls2, 1)
+			if n == 1 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`missing field 'texts'`))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`server error`))
+		}))
+		defer srv2.Close()
+		rr2, err := NewRemoteReranker(RemoteRerankerOptions{
+			BaseURL: srv2.URL, Model: "m2", Protocol: ProtocolAuto, Timeout: time.Second,
+			Guard: resilience.New(resilience.Config{FailureThreshold: 10, Cooldown: time.Minute, MaxAttempts: 1}),
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteReranker srv2: %v", err)
+		}
+		if _, err := rr2.Rerank(context.Background(), "q", []ports.Candidate{{ChunkID: "c1", Content: "a"}}); err == nil {
+			t.Fatal("expected failed TEI retry error")
+		}
+		if atomic.LoadInt32(&calls2) != 2 || rr2.activeProtocol() != ProtocolStandard {
+			t.Fatalf("failed TEI retry must not permanently latch TEI: calls=%d proto=%q", calls2, rr2.activeProtocol())
+		}
+	})
+
+	t.Run("H3 DashScope compatible-api auto-detects standard and endpoint handles partial and compatible-mode paths", func(t *testing.T) {
+		if got := detectRerankProtocol("https://dashscope.aliyuncs.com/compatible-api/v1/rerank", ProtocolAuto); got != ProtocolStandard {
+			t.Fatalf("compatible-api path must detect standard, got %q", got)
+		}
+		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank", ProtocolDashScope); got != "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank" {
+			t.Fatalf("partial /services/rerank/text-rerank endpoint = %q", got)
+		}
+		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/compatible-mode/v1", ProtocolDashScope); got != "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank" {
+			t.Fatalf("compatible-mode dashscope endpoint = %q", got)
+		}
+		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", ProtocolDashScope); got != "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank" {
+			t.Fatalf("complete dashscope endpoint = %q", got)
+		}
+	})
 }

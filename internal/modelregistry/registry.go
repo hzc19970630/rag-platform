@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -50,6 +51,8 @@ type Model struct {
 	Dimension    int
 	Capabilities []model.Capability
 	Probe        func(context.Context) error
+	// SupportsVision declares whether this deployment chat model accepts image parts.
+	SupportsVision bool
 	// Optional USD cost hints per 1M tokens so deployment-catalog models can
 	// participate in cost tracking and budget enforcement alongside tenant models.
 	InputCostPerMillionUSD  float64
@@ -118,6 +121,10 @@ type Options struct {
 	// BudgetStore optionally backs multi-replica budget reservations and RPM
 	// quotas (e.g., via NewRedisBudgetStore). Nil uses in-process maps.
 	BudgetStore BudgetReservationStore
+	// BudgetStoreFailClosed rejects calls under a hard budget cap with
+	// ErrBudgetStoreUnavailable when the configured BudgetStore is unreachable
+	// instead of degrading to process-local reservations. Defaults to false.
+	BudgetStoreFailClosed bool
 }
 
 // Registry is safe for concurrent use by the API and worker processes.
@@ -134,19 +141,23 @@ type Registry struct {
 	cipher                SecretCipher
 	probeProvider         func(context.Context, ProviderRoute) error
 	metrics               metrics.Recorder
+	budgetStoreFailClosed bool
 
-	mu                 sync.Mutex
-	models             map[string]Model
-	defaults           map[model.Capability]string
-	health             map[string]healthEntry
-	providerHealth     map[string]healthEntry
-	probeInFlight      map[string]*probeCall
-	usage              map[string]usageWindow
-	warnedBudgets      map[string]time.Time
-	budgetLocks        [budgetLockShards]sync.Mutex
-	budgetReservations map[string][]budgetReservation
-	budgetStore        BudgetReservationStore
-	knownTables        sync.Map
+	budgetStoreBackoffUntil atomic.Int64
+
+	mu                     sync.Mutex
+	models                 map[string]Model
+	defaults               map[model.Capability]string
+	health                 map[string]healthEntry
+	providerHealth         map[string]healthEntry
+	probeInFlight          map[string]*probeCall
+	usage                  map[string]usageWindow
+	warnedBudgets          map[string]time.Time
+	budgetPolicyFlagsCache map[string]budgetPolicyFlagsCacheEntry
+	budgetLocks            [budgetLockShards]sync.Mutex
+	budgetReservations     map[string][]budgetReservation
+	budgetStore            BudgetReservationStore
+	knownTables            sync.Map
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
@@ -175,6 +186,16 @@ type budgetReservation struct {
 	tokens    int64
 	costUSD   float64
 	expiresAt time.Time
+}
+
+type budgetPolicyFlags struct {
+	hasCostPolicy bool
+	hasHardCap    bool
+}
+
+type budgetPolicyFlagsCacheEntry struct {
+	flags     budgetPolicyFlags
+	checkedAt time.Time
 }
 
 type healthEntry struct {
@@ -210,26 +231,28 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		offlineEngine = "auto"
 	}
 	registry := &Registry{
-		db:                    db,
-		deploymentVisionModel: strings.TrimSpace(options.DeploymentVisionModel),
-		offlineOCRMode:        offlineMode,
-		offlineOCREngine:      offlineEngine,
-		requestsPerMinute:     options.RequestsPerMinute,
-		healthTTL:             options.HealthTTL,
-		now:                   options.Now,
-		validateEgressURL:     options.ValidateEgressURL,
-		cipher:                options.Cipher,
-		probeProvider:         options.ProbeProvider,
-		metrics:               recorder,
-		models:                make(map[string]Model, len(options.Models)),
-		defaults:              make(map[model.Capability]string, len(options.Defaults)),
-		health:                make(map[string]healthEntry),
-		providerHealth:        make(map[string]healthEntry),
-		probeInFlight:         make(map[string]*probeCall),
-		usage:                 make(map[string]usageWindow),
-		warnedBudgets:         make(map[string]time.Time),
-		budgetReservations:    make(map[string][]budgetReservation),
-		budgetStore:           options.BudgetStore,
+		db:                     db,
+		deploymentVisionModel:  strings.TrimSpace(options.DeploymentVisionModel),
+		offlineOCRMode:         offlineMode,
+		offlineOCREngine:       offlineEngine,
+		requestsPerMinute:      options.RequestsPerMinute,
+		healthTTL:              options.HealthTTL,
+		now:                    options.Now,
+		validateEgressURL:      options.ValidateEgressURL,
+		cipher:                 options.Cipher,
+		probeProvider:          options.ProbeProvider,
+		metrics:                recorder,
+		budgetStoreFailClosed:  options.BudgetStoreFailClosed,
+		models:                 make(map[string]Model, len(options.Models)),
+		defaults:               make(map[model.Capability]string, len(options.Defaults)),
+		health:                 make(map[string]healthEntry),
+		providerHealth:         make(map[string]healthEntry),
+		probeInFlight:          make(map[string]*probeCall),
+		usage:                  make(map[string]usageWindow),
+		warnedBudgets:          make(map[string]time.Time),
+		budgetPolicyFlagsCache: make(map[string]budgetPolicyFlagsCacheEntry),
+		budgetReservations:     make(map[string][]budgetReservation),
+		budgetStore:            options.BudgetStore,
 	}
 	for _, entry := range options.Models {
 		entry.Name = strings.TrimSpace(entry.Name)
@@ -324,6 +347,9 @@ func (r *Registry) ResolveForKnowledgeBase(ctx context.Context, tenantID, knowle
 	resolution, err := r.resolveFor(ctx, tenantID, capability, requested)
 	if err != nil {
 		return Resolution{}, err
+	}
+	if capability == model.CapabilityRerank && (resolution.Effective.Model == "none" || resolution.Effective.Model == "lexical-overlap") {
+		return resolution, nil
 	}
 	if err := r.consumeQuota(ctx, tenantID, capability); err != nil {
 		return Resolution{}, err
@@ -842,6 +868,7 @@ func (r *Registry) SetBudgetStore(store BudgetReservationStore) {
 	r.mu.Lock()
 	r.budgetStore = store
 	r.mu.Unlock()
+	r.budgetStoreBackoffUntil.Store(0)
 }
 
 func (r *Registry) activeBudgetStore() BudgetReservationStore {
@@ -857,14 +884,22 @@ func (r *Registry) consumeQuota(ctx context.Context, tenantID string, capability
 	}
 	now := r.now()
 	if store := r.activeBudgetStore(); store != nil {
-		admitted, err := store.ConsumeRPM(ctx, tenantID, string(capability), r.requestsPerMinute, now)
-		if err == nil {
-			if !admitted {
-				return fmt.Errorf("%w: the model request budget of %d per minute has been consumed", apperror.ErrQuotaExceeded, r.requestsPerMinute)
+		if !r.budgetStoreInBackoff(now) {
+			storeCtx, cancel := budgetStoreCallContext(ctx)
+			admitted, err := store.ConsumeRPM(storeCtx, tenantID, string(capability), r.requestsPerMinute, now)
+			cancel()
+			if err == nil {
+				r.noteBudgetStoreSuccess()
+				if !admitted {
+					return fmt.Errorf("%w: the model request budget of %d per minute has been consumed", apperror.ErrQuotaExceeded, r.requestsPerMinute)
+				}
+				return nil
 			}
-			return nil
+			r.noteBudgetStoreFailure(now, "rpm")
+			slog.Warn("model_rpm_store_fallback", "tenant_id", tenantID, "capability", string(capability), "error", err)
+		} else if r.metrics != nil {
+			r.metrics.Inc("model_budget_store_fallback_total", metrics.Labels("operation", "rpm_backoff"))
 		}
-		slog.Warn("model_rpm_store_fallback", "tenant_id", tenantID, "capability", string(capability), "error", err)
 	}
 	key := tenantID + "|" + string(capability)
 	r.mu.Lock()

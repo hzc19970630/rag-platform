@@ -172,10 +172,13 @@ func (c ChatConfig) Validate(appEnv string) error {
 // lexical keeps the offline deterministic reranker reachable for evaluation;
 // remote calls an OpenAI-compatible /rerank endpoint.
 type RerankConfig struct {
-	Source     string
-	BaseURL    string
-	APIKey     string
-	Model      string
+	Source  string
+	BaseURL string
+	APIKey  string
+	Model   string
+	// Protocol selects the remote rerank wire dialect: ""/"auto", "standard",
+	// "cohere_v2", "cohere_v1", "tei", or "dashscope" (env: RERANK_PROTOCOL).
+	Protocol   string
 	TimeoutSec int
 	// HealthURL is the provider liveness endpoint used by the model catalog.
 	// Empty derives it from BaseURL (/health); a non-empty value must be a URL.
@@ -187,6 +190,11 @@ type RerankConfig struct {
 func (r RerankConfig) Validate() error {
 	if err := validateModelList("RERANK_MODELS", r.Models); err != nil {
 		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Protocol)) {
+	case "", "auto", "standard", "cohere_v2", "cohere_v1", "tei", "dashscope":
+	default:
+		return fmt.Errorf("RERANK_PROTOCOL must be auto, standard, cohere_v2, cohere_v1, tei or dashscope, got %q", r.Protocol)
 	}
 	switch r.Source {
 	case "none", "lexical":

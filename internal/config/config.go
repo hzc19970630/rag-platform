@@ -427,6 +427,7 @@ func LoadFrom(lookup Lookup) Config {
 			BaseURL:    value(lookup, "RERANK_BASE_URL", value(lookup, "LLM_BASE_URL", "")),
 			APIKey:     value(lookup, "RERANK_API_KEY", value(lookup, "LLM_API_KEY", "")),
 			Model:      value(lookup, "LLM_RERANK_MODEL", ""),
+			Protocol:   strings.ToLower(strings.TrimSpace(value(lookup, "RERANK_PROTOCOL", ""))),
 			TimeoutSec: int(reader.positive("RERANK_TIMEOUT_SECONDS", reader.positive("LLM_REQUEST_TIMEOUT_SECONDS", 60))),
 			HealthURL:  value(lookup, "RERANK_HEALTH_URL", ""),
 			Models:     listValue(lookup, "RERANK_MODELS", nil),
@@ -815,8 +816,10 @@ func (c Config) validateComponentSubsystems(component string) error {
 			c.Embedding.Validate(c.AppEnv),
 			c.Chat.Validate(c.AppEnv),
 			c.Answer.Validate(),
+			c.Rerank.Validate(),
 			c.Chunk.Validate(),
 			c.Projection.Validate(),
+			c.Auth.validateSigningKeysForEnv(c.AppEnv),
 			c.Auth.validateLDAP(c.AppEnv),
 		} {
 			if err != nil {

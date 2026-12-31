@@ -429,27 +429,58 @@ func (s *Service) ExpireUploadSessions(ctx context.Context, now time.Time, limit
 	return expired, nil
 }
 
-// AbortKnowledgeBaseUploadsTx aborts every active multipart upload belonging to
-// a knowledge base that is about to be deleted. The rows stay in the caller's
-// transaction until the delete cascades; without this the storage upload would
-// outlive the only record of its upload id.
-func (s *Service) AbortKnowledgeBaseUploadsTx(ctx context.Context, tx *gorm.DB, tenantID, knowledgeBaseID string) error {
+// CollectKnowledgeBaseUploadsTx collects active multipart uploads belonging to
+// a knowledge base inside the caller's delete transaction and returns a
+// post-commit cleanup closure so external storage AbortMultipart HTTP calls
+// never hold PostgreSQL locks or abort live uploads on transaction rollback.
+func (s *Service) CollectKnowledgeBaseUploadsTx(ctx context.Context, tx *gorm.DB, tenantID, knowledgeBaseID string) (func(context.Context) error, error) {
 	if !s.uploadsEnabled() {
-		return nil
+		return nil, nil
 	}
 	var sessions []models.UploadSession
 	if err := tenantdb.MustScoped(tx.WithContext(ctx), tenantID).
+		Select("object_key", "multipart_upload_id").
 		Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID, activeUploadStatuses()).
 		Find(&sessions).Error; err != nil {
-		return fmt.Errorf("list active upload sessions: %w", err)
+		return nil, fmt.Errorf("list active upload sessions: %w", err)
 	}
-	var failures []error
+	type abortTarget struct {
+		objectKey string
+		uploadID  string
+	}
+	targets := make([]abortTarget, 0, len(sessions))
 	for _, session := range sessions {
-		if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil {
-			failures = append(failures, err)
+		if session.MultipartUploadID == "" {
+			continue
 		}
+		targets = append(targets, abortTarget{
+			objectKey: session.ObjectKey,
+			uploadID:  session.MultipartUploadID,
+		})
 	}
-	return errors.Join(failures...)
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	return func(abortCtx context.Context) error {
+		var failures []error
+		for _, item := range targets {
+			if err := s.uploads.Multipart.AbortMultipart(abortCtx, item.objectKey, item.uploadID); err != nil && !s.isIgnorableAbortError(abortCtx, item.objectKey, err) {
+				failures = append(failures, err)
+			}
+		}
+		return errors.Join(failures...)
+	}, nil
+}
+
+// AbortKnowledgeBaseUploadsTx aborts every active multipart upload belonging to
+// a knowledge base. Callers holding a DB transaction should prefer
+// CollectKnowledgeBaseUploadsTx and run the returned closure strictly after commit.
+func (s *Service) AbortKnowledgeBaseUploadsTx(ctx context.Context, tx *gorm.DB, tenantID, knowledgeBaseID string) error {
+	abortFn, err := s.CollectKnowledgeBaseUploadsTx(ctx, tx, tenantID, knowledgeBaseID)
+	if err != nil || abortFn == nil {
+		return err
+	}
+	return abortFn(ctx)
 }
 
 // UploadSessionStats reports active sessions and their reserved bytes across

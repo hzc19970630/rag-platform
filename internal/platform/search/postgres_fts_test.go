@@ -51,14 +51,29 @@ func TestExtractFTSTermsPartitionsLatinCJKAndBlocksInjection(t *testing.T) {
 	}
 
 	// Mixed unspaced Latin + CJK splits cleanly on script boundary and emits
-	// >=3-rune pg_trgm-indexable trigrams (never 2-char bigrams for >=3 rune runs).
+	// whole run, 2-char bigrams, and >=4-rune trigrams.
 	latin, cjkTerms = extractFTSTerms("PostgreSQL数据库性能")
 	if !reflect.DeepEqual(latin, []string{"postgresql"}) {
 		t.Fatalf("mixed latin = %v, want [postgresql]", latin)
 	}
-	wantCJK := []string{"数据库性能", "数据库", "据库性", "库性能"}
+	wantCJK := []string{"数据库性能", "数据", "据库", "库性", "性能", "数据库", "据库性", "库性能"}
 	if !reflect.DeepEqual(cjkTerms, wantCJK) {
 		t.Fatalf("mixed cjk = %v, want %v", cjkTerms, wantCJK)
+	}
+
+	// Natural Chinese splits on single-char stopwords ("的") and drops 2-char stopwords ("如何").
+	latin, cjkTerms = extractFTSTerms("如何查询今年的预算审批")
+	if len(latin) != 0 {
+		t.Fatalf("unexpected latin = %v", latin)
+	}
+	wantNatural := []string{"如何查询今年", "预算审批", "何查", "查询", "询今", "今年", "预算", "算审", "审批", "如何查", "何查询", "查询今", "询今年", "预算审", "算审批"}
+	if !reflect.DeepEqual(cjkTerms, wantNatural) {
+		t.Fatalf("natural chinese cjk = %v, want %v", cjkTerms, wantNatural)
+	}
+	for _, term := range cjkTerms {
+		if term == "如何" || term == "的" {
+			t.Fatalf("stopword %q leaked into cjkTerms: %v", term, cjkTerms)
+		}
 	}
 
 	// Strictly 2-char CJK query keeps the 2-char segment so short queries like "预算" still match.
@@ -105,43 +120,54 @@ func TestBuildFTSScoreAndMatchShapes(t *testing.T) {
 		t.Fatalf("unexpected latin args: score=%v match=%v", scoreArgs, matchArgs)
 	}
 
-	// CJK-only with >=3-rune term excludes 2-char patterns from WHERE so pg_trgm GIN index stays enabled,
-	// while still allowing scoring weights across all passed terms.
+	// Portable (SQLite) mode includes bounded runs, trigrams, and bigrams in LIKE
+	// while keeping weighted [0,1] scoring (2.0 for >=3-rune when shorts exist, 1.0 for 2-char).
 	scoreExpr, scoreArgs, matchExpr, matchArgs = buildFTSScoreAndMatch("c.content", nil, []string{"数据库", "数据", "据库"})
 	if !strings.Contains(scoreExpr, "THEN 2.0 ELSE 0.0") || !strings.Contains(scoreExpr, "THEN 1.0 ELSE 0.0") || !strings.Contains(scoreExpr, "/ 4.0") {
 		t.Fatalf("unexpected cjk scoreExpr: %s", scoreExpr)
 	}
-	if strings.Count(matchExpr, `lower(c.content) LIKE ? ESCAPE '\'`) != 1 {
-		t.Fatalf("expected only >=3-rune term in WHERE matchExpr, got: %s", matchExpr)
+	if strings.Count(matchExpr, `lower(c.content) LIKE ? ESCAPE '\'`) != 3 {
+		t.Fatalf("expected all 3 bounded CJK LIKE predicates in portable matchExpr, got: %s", matchExpr)
 	}
-	wantScorePatterns := []any{"%数据库%", "%数据%", "%据库%"}
-	wantMatchPatterns := []any{"%数据库%"}
-	if !reflect.DeepEqual(scoreArgs, wantScorePatterns) || !reflect.DeepEqual(matchArgs, wantMatchPatterns) {
+	wantPatterns := []any{"%数据库%", "%数据%", "%据库%"}
+	if !reflect.DeepEqual(scoreArgs, wantPatterns) || !reflect.DeepEqual(matchArgs, wantPatterns) {
 		t.Fatalf("unexpected cjk args: score=%v match=%v", scoreArgs, matchArgs)
 	}
 
-	// 3+ char CJK query ("向量检索阈值") emits ONLY >=3-rune LIKE clauses in WHERE (all pg_trgm-indexable).
-	_, trigramCJK := extractFTSTerms("向量检索阈值")
-	_, _, trigramMatchExpr, trigramMatchArgs := buildFTSScoreAndMatch("c.content", nil, trigramCJK)
-	if len(trigramMatchArgs) != 5 {
-		t.Fatalf("expected 5 >=3-rune match patterns for 向量检索阈值, got %v (expr=%s)", trigramMatchArgs, trigramMatchExpr)
+	// PostgreSQL GIN bigram mode emits rag_cjk_bigrams(c.content) && ARRAY[?,?,...]::text[]
+	// with explicit scalar placeholders while keeping weighted LIKE scoring.
+	_, cjkNatural := extractFTSTerms("今年的预算审批")
+	pgScoreExpr, _, pgMatchExpr, pgMatchArgs := buildFTSScoreAndMatchForDialect("c.content", nil, cjkNatural, true)
+	if !strings.Contains(pgScoreExpr, `lower(c.content) LIKE ? ESCAPE '\'`) {
+		t.Fatalf("expected weighted LIKE scoring on PG, got: %s", pgScoreExpr)
 	}
-	for _, arg := range trigramMatchArgs {
-		s, _ := arg.(string)
-		trimmed := strings.Trim(s, "%")
-		if len([]rune(trimmed)) < 3 {
-			t.Fatalf("2-char pattern %q leaked into pg_trgm WHERE clause: %s", s, trigramMatchExpr)
-		}
+	if pgMatchExpr != "rag_cjk_bigrams(c.content) && ARRAY[?,?,?,?]::text[]" {
+		t.Fatalf("unexpected PG bigram matchExpr: %s", pgMatchExpr)
+	}
+	wantPGBigrams := []any{"今年", "预算", "算审", "审批"}
+	if !reflect.DeepEqual(pgMatchArgs, wantPGBigrams) {
+		t.Fatalf("unexpected PG bigram args: %v, want %v", pgMatchArgs, wantPGBigrams)
 	}
 
-	// Strictly 2-char CJK query ("预算") falls back to 2-char LIKE in WHERE so short queries still match.
+	// Strictly 1-char CJK query (0 bigrams) on PostgreSQL falls back to LIKE.
+	_, oneCharCJK := extractFTSTerms("税")
+	_, _, oneCharPGMatch, oneCharPGArgs := buildFTSScoreAndMatchForDialect("c.content", nil, oneCharCJK, true)
+	if oneCharPGMatch != `lower(c.content) LIKE ? ESCAPE '\'` || !reflect.DeepEqual(oneCharPGArgs, []any{"%税%"}) {
+		t.Fatalf("unexpected 1-char PG fallback: expr=%s args=%v", oneCharPGMatch, oneCharPGArgs)
+	}
+
+	// Strictly 2-char CJK query ("预算") uses GIN bigram array on PG and LIKE on SQLite.
 	_, twoCharCJK := extractFTSTerms("预算")
 	_, _, twoCharMatchExpr, twoCharMatchArgs := buildFTSScoreAndMatch("c.content", nil, twoCharCJK)
 	if twoCharMatchExpr != `lower(c.content) LIKE ? ESCAPE '\'` || !reflect.DeepEqual(twoCharMatchArgs, []any{"%预算%"}) {
-		t.Fatalf("unexpected 2-char fallback match: expr=%s args=%v", twoCharMatchExpr, twoCharMatchArgs)
+		t.Fatalf("unexpected 2-char portable match: expr=%s args=%v", twoCharMatchExpr, twoCharMatchArgs)
+	}
+	_, _, twoCharPGExpr, twoCharPGArgs := buildFTSScoreAndMatchForDialect("c.content", nil, twoCharCJK, true)
+	if twoCharPGExpr != "rag_cjk_bigrams(c.content) && ARRAY[?]::text[]" || !reflect.DeepEqual(twoCharPGArgs, []any{"预算"}) {
+		t.Fatalf("unexpected 2-char PG bigram match: expr=%s args=%v", twoCharPGExpr, twoCharPGArgs)
 	}
 
-	// Mixed combines both expressions.
+	// Mixed combines both expressions (portable and PG GIN).
 	scoreExpr, scoreArgs, matchExpr, matchArgs = buildFTSScoreAndMatch("c.content", []string{"pg17"}, []string{"检索"})
 	if !strings.Contains(scoreExpr, "ts_rank_cd") || !strings.Contains(scoreExpr, `lower(c.content) LIKE ? ESCAPE '\'`) {
 		t.Fatalf("mixed scoreExpr missing branch: %s", scoreExpr)
@@ -151,6 +177,13 @@ func TestBuildFTSScoreAndMatchShapes(t *testing.T) {
 	}
 	if len(scoreArgs) != 2 || len(matchArgs) != 2 {
 		t.Fatalf("unexpected mixed arg counts: %d, %d", len(scoreArgs), len(matchArgs))
+	}
+	_, _, pgMixedMatch, pgMixedArgs := buildFTSScoreAndMatchForDialect("c.content", []string{"pg17"}, []string{"检索"}, true)
+	if pgMixedMatch != "to_tsvector('simple', c.content) @@ to_tsquery('simple', ?) OR rag_cjk_bigrams(c.content) && ARRAY[?]::text[]" {
+		t.Fatalf("unexpected PG mixed matchExpr: %s", pgMixedMatch)
+	}
+	if !reflect.DeepEqual(pgMixedArgs, []any{"pg17", "检索"}) {
+		t.Fatalf("unexpected PG mixed args: %v", pgMixedArgs)
 	}
 }
 
@@ -281,6 +314,7 @@ func TestPostgresFTSSearcherSQLScopingACLTagsAndThreshold(t *testing.T) {
 		"d.deleted_at IS NULL",
 		"to_tsvector('simple', c.content) @@ to_tsquery('simple',",
 		"ts_rank_cd(to_tsvector('simple', c.content), to_tsquery('simple',",
+		"rag_cjk_bigrams(c.content) && ARRAY[",
 		`lower(c.content) LIKE`,
 		`ESCAPE '\'`,
 		"d.folder_id IN",
@@ -330,6 +364,7 @@ func TestPostgresFTSSearcherKnowledgeKeywordRecall(t *testing.T) {
 		"kb.acl_version = k.acl_version",
 		"p.status =",
 		"p.published_version_id = k.wiki_page_version_id",
+		"rag_cjk_bigrams(k.content) && ARRAY[",
 		`lower(k.content) LIKE`,
 		`ESCAPE '\'`,
 	} {
@@ -570,13 +605,14 @@ func TestPostgresFTSSearcherLivePostgres17(t *testing.T) {
 		}
 	}
 
-	// Execute migrations 0063 & 0064 up -> idempotent -> down -> up.
+	// Execute migrations 0063, 0064 & 0069 up -> idempotent -> down -> up.
 	for _, mig := range []struct {
 		upFile   string
 		downFile string
 	}{
 		{"0063_postgres_fts_indexes.sql", "0063_postgres_fts_indexes.down.sql"},
 		{"0064_postgres_fts_cjk_trgm.sql", "0064_postgres_fts_cjk_trgm.down.sql"},
+		{"0069_postgres_fts_cjk_bigrams.sql", "0069_postgres_fts_cjk_bigrams.down.sql"},
 	} {
 		upSQL, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", "postgres", mig.upFile))
 		if err != nil {
@@ -595,8 +631,10 @@ func TestPostgresFTSSearcherLivePostgres17(t *testing.T) {
 			{mig.downFile + ":down", string(downSQL)},
 			{mig.upFile + ":up-2", string(upSQL)},
 		} {
-			if err := db.Exec(script.sql).Error; err != nil {
-				t.Fatalf("migration %s failed: %v", script.name, err)
+			for idx, stmt := range splitSQLStatements(script.sql) {
+				if err := db.Exec(stmt).Error; err != nil {
+					t.Fatalf("migration %s statement %d failed: %v\nSQL: %s", script.name, idx+1, err, stmt)
+				}
 			}
 		}
 	}
@@ -671,6 +709,22 @@ func TestPostgresFTSSearcherLivePostgres17(t *testing.T) {
 		plan = strings.Join(planLines, "\n")
 		if !strings.Contains(plan, "knowledge_index_content_trgm_idx") {
 			t.Fatalf("expected planner to use knowledge_index_content_trgm_idx, got:\n%s", plan)
+		}
+		planLines = nil
+		if err := tx.Raw(`EXPLAIN SELECT id FROM chunks WHERE parent_id IS NOT NULL AND rag_cjk_bigrams(content) && ARRAY['预算','审批']::text[]`).Pluck("QUERY PLAN", &planLines).Error; err != nil {
+			return err
+		}
+		plan = strings.Join(planLines, "\n")
+		if !strings.Contains(plan, "chunks_cjk_bigrams_gin_idx") {
+			t.Fatalf("expected planner to use chunks_cjk_bigrams_gin_idx, got:\n%s", plan)
+		}
+		planLines = nil
+		if err := tx.Raw(`EXPLAIN SELECT id FROM knowledge_index_records WHERE status = 'ACTIVE' AND rag_cjk_bigrams(content) && ARRAY['检索']::text[]`).Pluck("QUERY PLAN", &planLines).Error; err != nil {
+			return err
+		}
+		plan = strings.Join(planLines, "\n")
+		if !strings.Contains(plan, "knowledge_index_records_cjk_bigrams_gin_idx") {
+			t.Fatalf("expected planner to use knowledge_index_records_cjk_bigrams_gin_idx, got:\n%s", plan)
 		}
 		return nil
 	}); err != nil {
@@ -869,16 +923,15 @@ func TestPostgresFTSSearcherSQLiteCJKAndWildcardEscaping(t *testing.T) {
 	}
 
 	// Mixed query combining a standalone 2-char CJK word ("预算") with a >=3-rune
-	// CJK word ("不存在架构") must recall chunks matching "预算" via bounded fallback
-	// while keeping the primary pg_trgm query free of 2-char LIKE patterns.
+	// CJK word ("不存在词条") must recall chunks matching "预算" in a single query.
 	mixedHits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
-		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "预算 不存在架构", TopK: 5,
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "预算 不存在词条", TopK: 5,
 	})
 	if err != nil {
 		t.Fatalf("mixed standalone 2-char + 3-char CJK query failed: %v", err)
 	}
 	if len(mixedHits) != 1 || mixedHits[0].ChunkID != "c-partial" || mixedHits[0].Score <= 0 {
-		t.Fatalf("mixed query = %+v, want [c-partial] via standalone 2-char fallback", mixedHits)
+		t.Fatalf("mixed query = %+v, want [c-partial]", mixedHits)
 	}
 	// Verify standaloneShortCJKTerms ignores substrings of >=3-rune terms.
 	if got := standaloneShortCJKTerms([]string{"数据库", "数据", "据库"}); len(got) != 0 {
@@ -886,5 +939,287 @@ func TestPostgresFTSSearcherSQLiteCJKAndWildcardEscaping(t *testing.T) {
 	}
 	if got := standaloneShortCJKTerms([]string{"预算", "知识库架构", "知识库"}); !reflect.DeepEqual(got, []string{"预算"}) {
 		t.Fatalf("standaloneShortCJKTerms = %v, want [预算]", got)
+	}
+
+	// Natural Chinese sentence with stopword "的": "今年的预算审批" must match
+	// "年度预算与财务审批流程" via 2-char bigrams "预算" and "审批".
+	if err := db.Exec(`INSERT INTO chunks VALUES
+		('c-budget', 't1', 'kb1', 'dv1', 'p1', 3, '年度预算与财务审批流程说明', 'hb', '财务', 3, 'finance.md', 'EVIDENCE_READY', 1)`).Error; err != nil {
+		t.Fatalf("insert budget chunk: %v", err)
+	}
+	naturalHits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "今年的预算审批", TopK: 5,
+	})
+	if err != nil {
+		t.Fatalf("natural chinese SearchKeyword: %v", err)
+	}
+	foundBudget := false
+	for _, h := range naturalHits {
+		if h.ChunkID == "c-budget" && h.Score > 0 {
+			foundBudget = true
+			break
+		}
+	}
+	if !foundBudget {
+		t.Fatalf("natural Chinese query '今年的预算审批' failed to match '年度预算与财务审批流程说明', got %+v", naturalHits)
+	}
+
+	// Long query with many >=4-char runs and trigrams must preserve trailing 2-char "预算".
+	longQuery := "分布式微内核事务引擎监控诊断告警治理体系性能优化实施方案与架构评审规范 预算"
+	longHits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: longQuery, TopK: 5,
+	})
+	if err != nil {
+		t.Fatalf("long query SearchKeyword: %v", err)
+	}
+	foundLongBudget := false
+	for _, h := range longHits {
+		if h.ChunkID == "c-budget" || h.ChunkID == "c-partial" {
+			foundLongBudget = true
+			break
+		}
+	}
+	if !foundLongBudget {
+		t.Fatalf("long query starved standalone 2-char term '预算', got %+v", longHits)
+	}
+}
+
+func TestPostgresFTSLongQueryPreservesBigramsAndEliminatesSecondQueryOnPG(t *testing.T) {
+	// Balanced slot allocation ensures 2-char standalone/bigram terms are never
+	// starved behind long runs and trigrams.
+	longQuery := "分布式微内核事务引擎监控诊断告警治理体系性能优化实施方案与架构评审规范 预算"
+	_, cjkTerms := extractFTSTerms(longQuery)
+	bounded := boundFTSCJKTerms(cjkTerms, maxPostgresFTSCJKTerms)
+	if len(bounded) > maxPostgresFTSCJKTerms {
+		t.Fatalf("boundFTSCJKTerms exceeded cap %d: got %d", maxPostgresFTSCJKTerms, len(bounded))
+	}
+	hasBudget := false
+	shortCount := 0
+	for _, term := range bounded {
+		if term == "预算" {
+			hasBudget = true
+		}
+		if len([]rune(term)) <= 2 {
+			shortCount++
+		}
+	}
+	if !hasBudget {
+		t.Fatalf("boundFTSCJKTerms dropped standalone 2-char term '预算': %v", bounded)
+	}
+	if shortCount == 0 {
+		t.Fatalf("boundFTSCJKTerms starved all <=2-char terms: %v", bounded)
+	}
+
+	// PostgreSQL bigram array is capped at 32 spread bigrams and preserves "预算".
+	bigrams := extractCJKBigramArray(cjkTerms, maxPostgresFTSBigramArray)
+	if len(bigrams) == 0 || len(bigrams) > maxPostgresFTSBigramArray {
+		t.Fatalf("extractCJKBigramArray len = %d, want (0, %d]", len(bigrams), maxPostgresFTSBigramArray)
+	}
+	hasBudgetBigram := false
+	for _, bg := range bigrams {
+		if bg == "预算" {
+			hasBudgetBigram = true
+			break
+		}
+	}
+	if !hasBudgetBigram {
+		t.Fatalf("extractCJKBigramArray dropped '预算': %v", bigrams)
+	}
+
+	// On PostgreSQL, a mixed query with 0 rows returned executes ONLY 1 SQL query
+	// (no 2nd full-KB fallback query) and uses rag_cjk_bigrams(...) && ARRAY[...].
+	chunkCols := []string{
+		"chunk_id", "chunk_revision", "document_id", "document_version_id",
+		"knowledge_base_id", "parent_id", "ordinal", "content", "content_hash",
+		"heading_path", "page_number", "source_path", "score",
+	}
+	db, spy := openMockPostgresDB(t, chunkCols, nil)
+	searcher := NewPostgresFTSSearcher(db)
+	hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "预算 知识库架构", TopK: 5,
+	})
+	if err != nil {
+		t.Fatalf("SearchKeyword on mock PG: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("expected 0 hits from empty mock PG, got %+v", hits)
+	}
+	queries := spy.queries()
+	if len(queries) != 1 {
+		t.Fatalf("expected single GIN-indexed query on PostgreSQL (no 2nd fallback query), got %d queries", len(queries))
+	}
+	if !strings.Contains(queries[0].sql, "rag_cjk_bigrams(c.content) && ARRAY[") {
+		t.Fatalf("expected rag_cjk_bigrams GIN predicate in PG SQL:\n%s", queries[0].sql)
+	}
+}
+
+// splitSQLStatements splits a PostgreSQL migration script into individual
+// top-level statements while preserving single/double quotes, comments, and
+// dollar-quoted function bodies ($$...$$ or $tag$...$tag$) so
+// CREATE/DROP INDEX CONCURRENTLY executes outside an implicit multi-statement tx.
+func splitSQLStatements(script string) []string {
+	var (
+		stmts   []string
+		buf     strings.Builder
+		n       = len(script)
+		inSQuot bool
+		inDQuot bool
+		inLine  bool
+		inBlock bool
+		dlrTag  string
+	)
+	for i := 0; i < n; i++ {
+		ch := script[i]
+		if inLine {
+			if ch == '\n' {
+				inLine = false
+				buf.WriteByte(ch)
+			}
+			continue
+		}
+		if inBlock {
+			if ch == '*' && i+1 < n && script[i+1] == '/' {
+				inBlock = false
+				i++
+			}
+			continue
+		}
+		if dlrTag != "" {
+			if ch == '$' && strings.HasPrefix(script[i:], dlrTag) {
+				buf.WriteString(dlrTag)
+				i += len(dlrTag) - 1
+				dlrTag = ""
+				continue
+			}
+			buf.WriteByte(ch)
+			continue
+		}
+		if inSQuot {
+			buf.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < n && script[i+1] == '\'' {
+					buf.WriteByte(script[i+1])
+					i++
+				} else {
+					inSQuot = false
+				}
+			}
+			continue
+		}
+		if inDQuot {
+			buf.WriteByte(ch)
+			if ch == '"' {
+				if i+1 < n && script[i+1] == '"' {
+					buf.WriteByte(script[i+1])
+					i++
+				} else {
+					inDQuot = false
+				}
+			}
+			continue
+		}
+		if ch == '-' && i+1 < n && script[i+1] == '-' {
+			inLine = true
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < n && script[i+1] == '*' {
+			inBlock = true
+			i++
+			continue
+		}
+		if ch == '\'' {
+			inSQuot = true
+			buf.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inDQuot = true
+			buf.WriteByte(ch)
+			continue
+		}
+		if ch == '$' {
+			end := i + 1
+			for end < n && (script[end] == '_' || (script[end] >= 'a' && script[end] <= 'z') || (script[end] >= 'A' && script[end] <= 'Z') || (script[end] >= '0' && script[end] <= '9')) {
+				end++
+			}
+			if end < n && script[end] == '$' {
+				dlrTag = script[i : end+1]
+				buf.WriteString(dlrTag)
+				i = end
+				continue
+			}
+		}
+		if ch == ';' {
+			if stmt := strings.TrimSpace(buf.String()); stmt != "" {
+				stmts = append(stmts, stmt)
+			}
+			buf.Reset()
+			continue
+		}
+		buf.WriteByte(ch)
+	}
+	if stmt := strings.TrimSpace(buf.String()); stmt != "" {
+		stmts = append(stmts, stmt)
+	}
+	return stmts
+}
+
+func TestSplitCJKStopwordsPreservesEnterpriseTermsAndShortFallback(t *testing.T) {
+	// Common Chinese enterprise terms containing single-char BM25 stopwords
+	// ("个", "上", "会", "人") must NOT be shattered into 0/1-char fragments,
+	// and 2-char words containing particles ("标的", "了解") must retain their
+	// original 2-char form so they stay on the GIN bigram index.
+	cases := []struct {
+		query      string
+		wantBigram string
+	}{
+		{"个人", "个人"},
+		{"上线", "上线"},
+		{"会议", "会议"},
+		{"人工", "人工"},
+		{"人工智能", "人工"},
+		{"上海分公司", "上海"},
+		{"标的", "标的"},
+		{"了解", "了解"},
+		{"今年的预算审批", "预算"},
+	}
+	for _, tc := range cases {
+		_, cjkTerms := extractFTSTerms(tc.query)
+		if len(cjkTerms) == 0 {
+			t.Fatalf("query %q produced 0 CJK terms", tc.query)
+		}
+		_, _, pgMatch, pgArgs := buildFTSScoreAndMatchForDialect("c.content", nil, cjkTerms, true)
+		if !strings.HasPrefix(pgMatch, "rag_cjk_bigrams(c.content) && ARRAY[") {
+			t.Fatalf("query %q degraded off GIN bigram index: match=%s", tc.query, pgMatch)
+		}
+		found := false
+		for _, arg := range pgArgs {
+			if arg == tc.wantBigram {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("query %q missing expected bigram %q in PG args %v", tc.query, tc.wantBigram, pgArgs)
+		}
+	}
+}
+
+func TestBuildFTSScoreAndMatchForDialectScoresAllGINBigramsNonZero(t *testing.T) {
+	longQuery := "企业知识库检索系统架构设计安全审计合规审批流程与财务报销规范管理手册指南"
+	_, cjkTerms := extractFTSTerms(longQuery)
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialect("c.content", nil, cjkTerms, true)
+	if len(matchArgs) <= maxPostgresFTSCJKTerms {
+		t.Fatalf("expected > %d GIN bigrams for long query, got %d (%v)", maxPostgresFTSCJKTerms, len(matchArgs), matchArgs)
+	}
+	if !strings.Contains(scoreExpr, "rag_cjk_bigrams(c.content) && ARRAY[") {
+		t.Fatalf("PG scoreExpr must include GIN bigram base score so every WHERE-matched row scores > 0:\n%s", scoreExpr)
+	}
+	if got := strings.Count(scoreExpr, "?"); got != len(scoreArgs) {
+		t.Fatalf("scoreExpr placeholder count (%d) != len(scoreArgs) (%d)", got, len(scoreArgs))
+	}
+	if got := strings.Count(matchExpr, "?"); got != len(matchArgs) {
+		t.Fatalf("matchExpr placeholder count (%d) != len(matchArgs) (%d)", got, len(matchArgs))
 	}
 }

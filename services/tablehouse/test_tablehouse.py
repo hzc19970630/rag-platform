@@ -1214,6 +1214,258 @@ class TablehouseStatelessTests(unittest.TestCase):
             worker.APP_ENV = prev_env
             worker.AUTH_TOKEN = prev_token
 
+    def test_p1_7_sandbox_hardening_and_lock_configuration(self):
+        import duckdb as _duckdb
+
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["dept", "amount"],
+            "column_types": ["string", "float"],
+            "row_start": 2,
+            "rows": [["Eng", "$1,234.50"], ["Sales", "(250.00)"]],
+            "parsed_rows": 2,
+            "sheet_done": True,
+        })
+
+        # 1. Recursive _expr_has_real_column closes constant-projection join bypasses.
+        const_expr_bypasses = [
+            # Both sides CASE_EXPR (regression: DuckDB emits type="CASE_EXPR", not "CASE").
+            "WITH c1 AS (SELECT CASE WHEN dept = dept THEN 'k' ELSE 'k' END AS k FROM t), c2 AS (SELECT CASE WHEN dept = dept THEN 'k' ELSE 'k' END AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # Comparison / IS NULL / NOT / AND / OR / BETWEEN / boolean CAST.
+            "WITH c1 AS (SELECT (dept = dept) AS k FROM t), c2 AS (SELECT (dept = dept) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT (dept IS NOT NULL) AS k FROM t), c2 AS (SELECT (dept IS NOT NULL) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT (NOT (dept = 'x')) AS k FROM t), c2 AS (SELECT (NOT (dept = 'x')) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT (dept BETWEEN 'A' AND 'Z') AS k FROM t), c2 AS (SELECT (dept BETWEEN 'A' AND 'Z') AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT CAST(dept IS NOT NULL AS BOOLEAN) AS k FROM t), c2 AS (SELECT CAST(dept IS NOT NULL AS BOOLEAN) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT TRY_CAST(dept AS BOOLEAN) AS k FROM t), c2 AS (SELECT TRY_CAST(dept AS BOOLEAN) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # Short-circuit COALESCE / ifnull / if / nullif.
+            "WITH c1 AS (SELECT COALESCE('k', dept) AS k FROM t), c2 AS (SELECT COALESCE('k', dept) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT ifnull('k', dept) AS k FROM t), c2 AS (SELECT ifnull('k', dept) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT if(dept = dept, 1, 1) AS k FROM t), c2 AS (SELECT if(dept = dept, 1, 1) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT nullif(dept, dept) AS k FROM t), c2 AS (SELECT nullif(dept, dept) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # Degenerate arithmetic: *0, x-x, 0/x, x/x, x//x, x%1, mod(x,-1), pow(x,0), pow(1,x).
+            "WITH c1 AS (SELECT TRY_CAST(amount AS DOUBLE) * 0 AS k FROM t), c2 AS (SELECT TRY_CAST(amount AS DOUBLE) * 0 AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT TRY_CAST(amount AS DOUBLE) - TRY_CAST(amount AS DOUBLE) AS k FROM t), c2 AS (SELECT TRY_CAST(amount AS DOUBLE) - TRY_CAST(amount AS DOUBLE) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT 0 / NULLIF(TRY_CAST(amount AS DOUBLE), 0) AS k FROM t), c2 AS (SELECT 0 / NULLIF(TRY_CAST(amount AS DOUBLE), 0) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT TRY_CAST(amount AS DOUBLE) / TRY_CAST(amount AS DOUBLE) AS k FROM t), c2 AS (SELECT TRY_CAST(amount AS DOUBLE) / TRY_CAST(amount AS DOUBLE) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT TRY_CAST(amount AS INT) // TRY_CAST(amount AS INT) AS k FROM t), c2 AS (SELECT TRY_CAST(amount AS INT) // TRY_CAST(amount AS INT) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT TRY_CAST(amount AS INT) % 1 AS k FROM t), c2 AS (SELECT TRY_CAST(amount AS INT) % 1 AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT mod(TRY_CAST(amount AS INT), -1) AS k FROM t), c2 AS (SELECT mod(TRY_CAST(amount AS INT), -1) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT power(TRY_CAST(amount AS DOUBLE), 0) AS k FROM t), c2 AS (SELECT power(TRY_CAST(amount AS DOUBLE), 0) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT pow(1, TRY_CAST(amount AS DOUBLE)) AS k FROM t), c2 AS (SELECT pow(1, TRY_CAST(amount AS DOUBLE)) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # Cast / unary-negated zero/negative length in left/right/substr.
+            "WITH c1 AS (SELECT left(dept, CAST(-1 AS INT)) AS k FROM t), c2 AS (SELECT right(dept, -0) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT substr(dept, 1, CAST(0 AS BIGINT)) AS k FROM t), c2 AS (SELECT substring(dept, 1, -2) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # Boolean/sign/LIKE functions.
+            "WITH c1 AS (SELECT isnan(TRY_CAST(amount AS DOUBLE)) AS k FROM t), c2 AS (SELECT isnan(TRY_CAST(amount AS DOUBLE)) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT sign(TRY_CAST(amount AS DOUBLE)) AS k FROM t), c2 AS (SELECT sign(TRY_CAST(amount AS DOUBLE)) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT starts_with(dept, 'E') AS k FROM t), c2 AS (SELECT starts_with(dept, 'E') AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT (dept ILIKE '%e%') AS k FROM t), c2 AS (SELECT (dept ILIKE '%e%') AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # Constant window functions: ntile(1), unpartitioned aggregate windows.
+            "WITH c1 AS (SELECT ntile(1) OVER () AS k FROM t), c2 AS (SELECT ntile(1) OVER () AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT count(*) OVER () AS k FROM t), c2 AS (SELECT count(*) OVER () AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT max(dept) OVER () AS k FROM t), c2 AS (SELECT max(dept) OVER () AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # 2. Cross-side JOIN predicate enforcement (same-side 3-way join & unqualified join).
+            "WITH c1 AS (SELECT dept FROM t), c2 AS (SELECT dept FROM t) SELECT a.dept FROM t AS a JOIN c1 AS b ON a.dept = b.dept JOIN c2 AS c ON a.dept = b.dept",
+            "WITH c1 AS (SELECT dept AS d1 FROM t), c2 AS (SELECT dept AS d2 FROM t) SELECT d1 FROM c1 JOIN c2 ON d1 = d2",
+            "WITH c1 AS (SELECT dept AS d1 FROM t), c2 AS (SELECT dept AS d2 FROM t) SELECT d1 FROM c1 JOIN c2 ON c1.d1 = d2",
+            # 3. Unaliased CTE / derived-table projections & STAR propagation & SET_OPERATION positional aliases.
+            'WITH c1 AS (SELECT 1, dept FROM t), c2 AS (SELECT 1, dept FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1."1" = c2."1"',
+            'WITH c1 AS (SELECT 1, dept FROM t), c2 AS (SELECT * FROM c1), c3 AS (SELECT * FROM c1) SELECT count(*) FROM c2 JOIN c3 ON c2."1" = c3."1"',
+            'WITH c1 AS (SELECT concat(dept, dept), dept FROM t), c2 AS (SELECT concat("concat(dept, dept)", "concat(dept, dept)") FROM c1) SELECT * FROM c2',
+            'WITH c1 AS (SELECT concat(dept, dept), dept FROM t), c2 AS (SELECT * FROM c1), c3 AS (SELECT concat("concat(dept, dept)", "concat(dept, dept)") FROM c2) SELECT * FROM c3',
+            "WITH c1 AS (SELECT dept AS k FROM t UNION ALL SELECT 'const' FROM t), c2 AS (SELECT dept AS k FROM t UNION ALL SELECT 'const' FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT dept AS k FROM t UNION ALL SELECT 'const' AS ignored FROM t), c2 AS (SELECT dept AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # 4. Base table `t` columns injected into known_cols_map catch correlated subqueries.
+            "WITH outer_c AS (SELECT dept AS outer_d FROM t) SELECT outer_d FROM outer_c WHERE EXISTS (SELECT 1 FROM t WHERE dept = outer_d)",
+            "WITH c1 AS (SELECT dept AS d FROM t), c2 AS (SELECT * FROM c1) SELECT amount FROM t WHERE EXISTS (SELECT 1 FROM c2 WHERE c2.d = amount)",
+            "WITH outer_c AS (SELECT dept AS outer_d FROM t) SELECT outer_d FROM outer_c WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t) s WHERE s.dept = outer_d)",
+            # 5. regexp_replace zero-width, global 'g' amplification, \g< backrefs, non-const flags.
+            "SELECT regexp_replace(dept, '^', '1234567890123456', 'g') FROM t",
+            "SELECT regexp_replace(dept, 'a*', 'XXXX', 'g') FROM t",
+            "SELECT regexp_replace(dept, 'a|b|c|d|e', 'XXXXX', 'g') FROM t",
+            "SELECT regexp_replace(dept, '(.)', '\\1', 'g') FROM t",
+            "SELECT regexp_replace(dept, '(.*)', '\\g<1>\\g<1>') FROM t",
+            "SELECT regexp_replace(dept, '[invalid', 'x', 'g') FROM t",
+            "SELECT regexp_replace(dept, 'a', 'b', dept) FROM t",
+            # 6. concat_ws oversized constant separator & amplified non-constant separator.
+            "SELECT concat_ws('12345678901234567', dept, amount) FROM t",
+            "SELECT concat_ws(concat(dept, dept), dept, amount) FROM t",
+            "SELECT concat_ws(dept, 'a', 'b', 'c', 'd') FROM t",
+        ]
+        for sql in const_expr_bypasses:
+            with self.assertRaises(worker.RequestError, msg=f"P1-7 sandbox must reject: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+
+        # Legitimate queries MUST continue to pass:
+        # - Clean named column alongside unaliased const column in CTE.
+        ok_clean_col = worker._run_sql({
+            **self.target,
+            "sql": "WITH c1 AS (SELECT 1, dept FROM t), c2 AS (SELECT 1, dept FROM t) SELECT c1.dept FROM c1 JOIN c2 ON c1.dept = c2.dept ORDER BY c1.dept",
+        })
+        self.assertEqual(ok_clean_col["rows"], [["Eng"], ["Sales"]])
+
+        # - COALESCE(NULL, dept), row_number() OVER (), partitioned window, reversed JOIN ON.
+        ok_legit_joins = [
+            "WITH c1 AS (SELECT COALESCE(NULL, dept) AS k FROM t), c2 AS (SELECT COALESCE(dept, 'x') AS k FROM t) SELECT c1.k FROM c1 JOIN c2 ON c2.k = c1.k ORDER BY c1.k",
+            "WITH c1 AS (SELECT row_number() OVER () AS rn, dept FROM t), c2 AS (SELECT row_number() OVER () AS rn, dept FROM t) SELECT c1.dept FROM c1 JOIN c2 ON c1.rn = c2.rn ORDER BY c1.dept",
+            "WITH c1 AS (SELECT sum(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS s, dept FROM t), c2 AS (SELECT dept FROM t) SELECT c1.dept FROM c1 JOIN c2 ON c1.dept = c2.dept ORDER BY c1.dept",
+            "SELECT regexp_replace(dept, 'Eng', 'R&D', 'g') FROM t ORDER BY dept",
+        ]
+        for sql in ok_legit_joins:
+            res = worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(len(res["rows"]), 2, sql)
+
+        # - Go's numericSQL REGEXP_REPLACE cleaning (currency/parens -> negative double).
+        num_res = worker._run_sql({
+            **self.target,
+            "sql": (
+                "SELECT dept, TRY_CAST(REGEXP_REPLACE(REGEXP_REPLACE(CAST(\"amount\" AS VARCHAR), "
+                "'[$,，¥￥€£%元 \\t\\r\\n]+', '', 'g'), '^\\(([0-9]+(?:\\.[0-9]+)?)\\)$', '-\\1') AS DOUBLE) AS val "
+                "FROM t ORDER BY dept"
+            ),
+        })
+        self.assertEqual(num_res["rows"], [["Eng", 1234.5], ["Sales", -250.0]])
+
+        # - Wide table with 128 columns passes concat_ws(' ', c1..c128) (129 total args, 128 value args),
+        #   while 129 value args (130 total) is rejected.
+        wide129_target = {**self.target, "sheet": "Wide129"}
+        wide129_cols = [f"k{i}" for i in range(1, 130)]
+        worker._materialize_batch({
+            **wide129_target,
+            "header": wide129_cols,
+            "row_start": 2,
+            "rows": [[f"v{i}" for i in range(1, 130)]],
+            "parsed_rows": 1,
+            "sheet_done": True,
+        })
+        cols_128 = ", ".join(f'"{c}"' for c in wide129_cols[:128])
+        cte_128_sql = (
+            f"WITH __s AS (SELECT *, LOWER(concat_ws(' ', {cols_128})) AS __rag_search_text FROM t) "
+            f"SELECT \"k1\" FROM __s WHERE __rag_search_text LIKE ? ESCAPE '!' ORDER BY __row_number LIMIT 10"
+        )
+        wide128_res = worker._run_sql({**wide129_target, "sql": cte_128_sql, "params": ["%v128%"]})
+        self.assertEqual(wide128_res["rows"], [["v1"]])
+
+        cols_129 = ", ".join(f'"{c}"' for c in wide129_cols)
+        with self.assertRaises(worker.RequestError) as ctx_129:
+            worker._run_sql({
+                **wide129_target,
+                "sql": f"SELECT LOWER(concat_ws(' ', {cols_129})) FROM t",
+            })
+        self.assertEqual(ctx_129.exception.status, 400)
+
+        # 7. DuckDB SET lock_configuration=true blocks post-setup configuration mutation on all 3 connections.
+        worker._reset_parser_connection()
+        parser_conn = worker._get_parser_connection()
+        self.assertTrue(parser_conn.execute("SELECT current_setting('lock_configuration')").fetchone()[0])
+        with self.assertRaises(_duckdb.InvalidInputException):
+            parser_conn.execute("SET memory_limit='1GB'")
+        with self.assertRaises(_duckdb.PermissionException):
+            parser_conn.execute("SELECT * FROM read_csv('/etc/hosts')")
+
+        prefix = worker._prefix(self.target)
+        manifest = worker._read_manifest(prefix, self.target["sheet"])
+        dataset = worker._sheet_dataset(prefix, self.target["sheet"], manifest)
+        sql_conn = worker._sql_connection(manifest, dataset)
+        try:
+            self.assertTrue(sql_conn.execute("SELECT current_setting('lock_configuration')").fetchone()[0])
+            with self.assertRaises(_duckdb.InvalidInputException):
+                sql_conn.execute("SET memory_limit='1GB'")
+            with self.assertRaises(_duckdb.InvalidInputException):
+                sql_conn.execute("SET enable_external_access=true")
+        finally:
+            sql_conn.close()
+
+        # Verify _query executes cleanly with lock_configuration=true.
+        q_locked = worker._query({**self.target, "limit": 5})
+        self.assertEqual(q_locked["matchedRows"], 2)
+
+    def test_p1_7_adversarial_review_fixes(self):
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["dept", "amount"],
+            "column_types": ["string", "float"],
+            "row_start": 2,
+            "rows": [["Eng", "100"], ["Sales", "200"]],
+            "parsed_rows": 2,
+            "sheet_done": True,
+        })
+
+        blocked_queries = [
+            # Critical #1: Nested WITH inside CTEs, derived tables, subqueries, and set-op branches.
+            "WITH c1 AS (WITH c2 AS (SELECT 1 AS k FROM t) SELECT * FROM c2), c3 AS (SELECT 1 AS k FROM t) SELECT count(*) FROM c1 JOIN c3 ON c1.k = c3.k",
+            "SELECT * FROM (WITH inner_c AS (SELECT 1 AS k FROM t) SELECT * FROM inner_c) s",
+            "SELECT dept FROM t WHERE EXISTS (WITH inner_c AS (SELECT dept FROM t) SELECT 1 FROM inner_c)",
+            "(WITH c1 AS (SELECT dept FROM t) SELECT dept FROM c1) UNION ALL SELECT dept FROM t",
+            # Critical #2: BASE_TABLE.column_name_alias and STAR COLUMNS()/expr/rename stripping taint.
+            "WITH c1 AS (SELECT 'k' AS k, dept FROM t) SELECT count(*) FROM c1 AS a(x, y) JOIN c1 AS b(x, y) ON a.x = b.x",
+            "SELECT COLUMNS('.*') FROM t",
+            "WITH c1 AS (SELECT 'k' AS k, dept FROM t), c2 AS (SELECT COLUMNS('k') FROM c1) SELECT * FROM c2",
+            # Critical #3: Correlated subqueries inside derived tables & unqualified refs with unknown schema.
+            "WITH outer_c AS (SELECT dept AS outer_d FROM t) SELECT outer_d FROM outer_c WHERE EXISTS (SELECT 1 FROM (SELECT 1 FROM t WHERE dept = outer_d) s)",
+            "WITH outer_c AS (SELECT dept AS outer_d FROM t) SELECT outer_d FROM outer_c WHERE EXISTS (SELECT 1 FROM (SELECT 1 FROM t WHERE t.dept = outer_c.outer_d) s)",
+            "WITH u AS (SELECT 1, dept FROM t), outer_c AS (SELECT dept AS outer_d FROM t) SELECT outer_d FROM outer_c WHERE EXISTS (SELECT 1 FROM u WHERE outer_d = 'Eng')",
+            # High #5: Strict allowlist for join keys + TRY_CAST + IS NOT DISTINCT FROM + PIVOT + VALUES.
+            "WITH c1 AS (SELECT TRY_CAST(dept AS INT) AS k FROM t), c2 AS (SELECT TRY_CAST(dept AS INT) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT COALESCE(TRY_CAST(dept AS INT), 1) AS k FROM t), c2 AS (SELECT COALESCE(TRY_CAST(dept AS INT), 1) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT regexp_replace(dept, '.*', 'x') AS k FROM t), c2 AS (SELECT regexp_replace(dept, '.*', 'x') AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT split_part(dept, '!', 2) AS k FROM t), c2 AS (SELECT split_part(dept, '!', 2) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT row_number() OVER (PARTITION BY dept) AS k FROM t), c2 AS (SELECT row_number() OVER (PARTITION BY dept) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT sum(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS k FROM t), c2 AS (SELECT sum(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON TRY_CAST(a.dept AS INT) = TRY_CAST(b.dept AS INT)",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON CAST(a.dept AS BOOLEAN) = CAST(b.dept AS BOOLEAN)",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON a.dept IS NOT DISTINCT FROM b.dept",
+            "SELECT * FROM t PIVOT (count(*) FOR dept IN ('Eng'))",
+            "SELECT * FROM (UNPIVOT t ON dept, amount)",
+            "SELECT * FROM (VALUES (1), (2)) AS v(x)",
+            # High #6: concat/concat_ws wrapper bypass & nested concat/concat_ws/|| depth > 1.
+            "SELECT concat(dept, lower(dept), upper(dept), trim(dept)) FROM t",
+            "SELECT concat_ws(' ', dept, lower(dept), upper(dept)) FROM t",
+            "SELECT dept || lower(dept) || upper(dept) FROM t",
+            "SELECT concat(concat(dept, amount), 'x') FROM t",
+            "SELECT concat_ws(' ', concat(dept, amount), 'x') FROM t",
+            "SELECT concat(dept, amount) || 'x' FROM t",
+            # Medium #11: Global regexp_replace zero-width assertions (\b, \B, \A, \Z, lookarounds, ^, $).
+            "SELECT regexp_replace(dept, '\\b', 'X', 'g') FROM t",
+            "SELECT regexp_replace(dept, '\\B', 'X', 'g') FROM t",
+            "SELECT regexp_replace(dept, '\\A', 'X', 'g') FROM t",
+            "SELECT regexp_replace(dept, '(?=E)', 'X', 'g') FROM t",
+            "SELECT regexp_replace(dept, '(?m)^', 'X', 'g') FROM t",
+            "SELECT regexp_replace(dept, '$', 'X', 'g') FROM t",
+        ]
+        for sql in blocked_queries:
+            with self.assertRaises(worker.RequestError, msg=f"adversarial fix must reject: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+
+        # Qualified column ref against unknown-schema CTE inside uncorrelated subquery still passes.
+        ok_qual = worker._run_sql({
+            **self.target,
+            "sql": "WITH u AS (SELECT 1, dept FROM t) SELECT dept FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.dept = 'Eng') ORDER BY dept",
+        })
+        self.assertEqual(ok_qual["rows"], [["Eng"], ["Sales"]])
+
+        # Medium #12: Go lookupColumnar CTE with SELECT * EXCLUDE (__rag_search_text) passes
+        # AST validation and omits __rag_search_text from the returned columns/rows.
+        excl_res = worker._run_sql({
+            **self.target,
+            "sql": (
+                "WITH __s AS (SELECT *, LOWER(concat_ws(' ', \"dept\", \"amount\")) AS __rag_search_text FROM t) "
+                "SELECT * EXCLUDE (__rag_search_text) FROM __s "
+                "WHERE (__rag_search_text LIKE ? ESCAPE '!') "
+                "ORDER BY (CASE WHEN __rag_search_text LIKE ? ESCAPE '!' THEN 1 ELSE 0 END) DESC, __row_number LIMIT 20"
+            ),
+            "params": ["%eng%", "%eng%"],
+        })
+        col_names = [c["name"] for c in excl_res["columns"]]
+        self.assertNotIn("__rag_search_text", col_names)
+        self.assertEqual(col_names, ["dept", "amount", "__row_number"])
+        self.assertEqual(excl_res["rows"], [["Eng", "100", 2]])
+
 
 if __name__ == "__main__":
     unittest.main()

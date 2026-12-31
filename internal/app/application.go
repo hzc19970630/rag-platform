@@ -34,6 +34,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/docreader"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
+	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	pgprojectioncache "github.com/hzc19970630/rag-platform/internal/platform/projectioncache"
@@ -502,6 +503,9 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	if err != nil {
 		return nil, err
 	}
+	if mw, ok := searchDeps.index.(*evidenceindex.MultiWriter); ok {
+		mw.SetMaintenanceDB(maintenance)
+	}
 	if searchDeps.openSearch != nil {
 		stack.add(searchDeps.openSearch.Close)
 		if err := ensureOpenSearchIndexes(startupCtx, searchDeps); err != nil {
@@ -631,16 +635,20 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		MaxActivePerKB:     cfg.UploadMaxActivePerKB,
 	}
 	tableAskSQL := ingestion.TableAskSQLOptions{
-		Chat: infra.routedChatter, Models: infra.modelCatalog, Governance: infra.modelCatalog,
+		Chat: infra.routedChatter,
 		RenderPrompt: func(schema, question string) (string, error) {
 			return infra.prompts.Render(prompts.TableQueryPlan, map[string]string{"schema": schema, "question": question})
 		},
 	}
+	if infra.modelCatalog != nil {
+		tableAskSQL.Models = infra.modelCatalog
+		tableAskSQL.Governance = infra.modelCatalog
+	}
 	accessReviewService := accessreview.NewService(database, infra.authorization)
-	downloadSigningKey := activeSigningSecret(cfg.Auth)
+	downloadSigningKey, downloadVerifyKeys := legalHoldDownloadSigningKeys(cfg)
 	legalHoldService, err := legalhold.NewServiceChecked(database, infra.authorization, infra.objects, infra.publisher, legalhold.Options{
 		DownloadSigningKey:                downloadSigningKey,
-		DownloadVerifyKeys:                allSigningSecrets(cfg.Auth),
+		DownloadVerifyKeys:                downloadVerifyKeys,
 		RequireExplicitDownloadSigningKey: cfg.AppEnv == "production",
 		DownloadTTL:                       time.Duration(cfg.Limits.EDiscoveryDownloadTTLSeconds) * time.Second,
 		ExportTTL:                         time.Duration(cfg.Limits.EDiscoveryExportTTLHours) * time.Hour,
@@ -651,6 +659,21 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	}
 	legalHoldService.SetMaintenanceDB(maintenance)
 	guardedObjects := legalhold.NewGuardedObjectStore(infra.objects, legalHoldService)
+
+	ocrOpts := ingestion.VisionOCRTranscriberOptions{
+		DB:                database,
+		Chatter:           infra.routedChatter,
+		Model:             strings.TrimSpace(cfg.Chat.OCRVisionModel),
+		ModelResolver:     visionResolver,
+		ChainResolver:     visionChainResolver,
+		OfflineRecognizer: infra.reader,
+		OfflineEngine:     cfg.Chat.OCROfflineEngine,
+		OfflineLanguages:  cfg.Chat.OCROfflineLanguages,
+		PageTimeout:       time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
+	}
+	if infra.modelCatalog != nil {
+		ocrOpts.Governance = infra.modelCatalog
+	}
 
 	ingestionService := ingestion.NewServiceWithOptions(ingestion.ServiceOptions{
 		DB:                database,
@@ -671,19 +694,8 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		TablehousePrefix:  cfg.TablehousePrefix,
 		TableAskSQL:       &tableAskSQL,
 		PageRenderer:      infra.reader,
-		OCR: ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
-			DB:                database,
-			Chatter:           infra.routedChatter,
-			Model:             strings.TrimSpace(cfg.Chat.OCRVisionModel),
-			ModelResolver:     visionResolver,
-			ChainResolver:     visionChainResolver,
-			Governance:        infra.modelCatalog,
-			OfflineRecognizer: infra.reader,
-			OfflineEngine:     cfg.Chat.OCROfflineEngine,
-			OfflineLanguages:  cfg.Chat.OCROfflineLanguages,
-			PageTimeout:       time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
-		}),
-		Uploads: &uploadSupport,
+		OCR:               ingestion.NewVisionOCRTranscriber(ocrOpts),
+		Uploads:           &uploadSupport,
 	})
 
 	ingestionService.SetMaintenanceDB(maintenance)
@@ -696,6 +708,9 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	knowledgeBaseService.SetUploadAborter(ingestionService)
 	knowledgeBaseService.SetModelCatalog(infra.modelCatalog)
 	knowledgeBaseService.SetLegalHoldChecker(legalHoldKBAdapter{holds: legalHoldService})
+	if infra.openSearch != nil {
+		knowledgeBaseService.SetSearchIndexCleaner(infra.openSearch)
+	}
 
 	if _, err := datasource.LoadExternalPlugins(datasource.PluginLoadOptions{
 		PluginDir:   cfg.Connector.PluginDir,
@@ -742,15 +757,23 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 
 	var queryRewriter retrieval.Rewriter
 	if cfg.Chat.QueryRewriteEnabled {
-		queryRewriter = conversation.NewQueryRewriter(infra.routedChatter, infra.prompts, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
+		rw := conversation.NewQueryRewriter(infra.routedChatter, infra.prompts, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
+		if infra.modelCatalog != nil {
+			rw.SetGovernance(infra.modelCatalog)
+		}
+		queryRewriter = rw
 	}
-	retrievalService := retrieval.NewService(retrieval.Options{
+	retrievalOpts := retrieval.Options{
 		DB: database, Keyword: infra.keywordSearcher, Vector: vector.NewSearcherWithMetrics(database, recorder),
 		Embedder: infra.embedder, EmbeddingResolver: infra.embeddingResolver, Expander: search.NewChunkExpander(database), Reranker: infra.routedReranker,
 		Authz: infra.authorization, Defaults: retrievalDefaults(cfg.Retrieval), Join: projectionService, Planner: retrieval.AdaptivePlanner{Join: projectionService},
 		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
-		Rewriter: queryRewriter, Metrics: recorder, RerankModels: infra.modelCatalog, TenantParams: tenantConfigService,
-	})
+		Rewriter: queryRewriter, Metrics: recorder, TenantParams: tenantConfigService,
+	}
+	if infra.modelCatalog != nil {
+		retrievalOpts.RerankModels = infra.modelCatalog
+	}
+	retrievalService := retrieval.NewService(retrievalOpts)
 	dlpGuard := newDLPRuntimeAdapter(database, infra.dlpService)
 	retrievalService.SetDLPGuard(dlpGuard)
 	qualityService := quality.NewService(database)
@@ -763,8 +786,8 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		return nil, fmt.Errorf("register built-in tools: %w", err)
 	}
 	toolRuntime := toolruntime.New(database, toolRegistry, cfg.Chat.ToolsEnabled)
-	conversationService := conversation.NewService(conversation.Options{
-		Stores: conversation.NewPostgresStoresWithMaintenance(database, maintenance), Authz: infra.authorization, Retrieval: retrievalService, Chat: infra.routedChatter, Models: infra.modelCatalog,
+	conversationOpts := conversation.Options{
+		Stores: conversation.NewPostgresStoresWithMaintenance(database, maintenance), Authz: infra.authorization, Retrieval: retrievalService, Chat: infra.routedChatter,
 		Prompts: infra.prompts, Timeout: time.Duration(cfg.Chat.TimeoutSec) * time.Second,
 		ChatRequestsPerDay: cfg.Limits.TenantChatRequestsPerDay,
 		QuotaResolver:      infra.quotaResolver,
@@ -779,9 +802,14 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		ToolMaxRounds:      cfg.Chat.ToolMaxRounds,
 		ToolMaxCalls:       cfg.Chat.ToolMaxCalls,
 		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
-	})
+	}
+	if infra.modelCatalog != nil {
+		conversationOpts.Models = infra.modelCatalog
+	}
+	conversationService := conversation.NewService(conversationOpts)
 
 	conversationService.SetDLPGuard(dlpGuard)
+	conversationService.SetLegalHoldGuard(legalHoldConversationAdapter{holds: legalHoldService})
 	if infra.pubsubClient != nil {
 		conversationService.SetCancelClient(infra.pubsubClient)
 		if err := conversationService.StartCancelSubscriber(infra.pubsubCtx); err != nil {
@@ -900,9 +928,15 @@ func openProjectionService(cfg config.Config, recorder metrics.Recorder, databas
 	if err != nil {
 		return nil, err
 	}
+	if infra.modelCatalog != nil {
+		wikiGenerator.SetGovernance(infra.modelCatalog)
+	}
 	relationExtractor, err := knowledgeprojection.NewExtractor(chatter, infra.prompts)
 	if err != nil {
 		return nil, err
+	}
+	if infra.modelCatalog != nil {
+		relationExtractor.SetGovernance(infra.modelCatalog)
 	}
 	relationExtractor.SetCharBudget(cfg.Projection.RelationCharsPerCall)
 	var generationCache projectioncache.Cache
@@ -928,6 +962,13 @@ func openProjectionService(cfg config.Config, recorder metrics.Recorder, databas
 	})
 	svc.SetMaintenanceDB(maintenance)
 	return svc, nil
+}
+
+func legalHoldDownloadSigningKeys(cfg config.Config) (string, []string) {
+	if cfg.AppEnv == "production" && !cfg.Auth.SigningKeysExplicit {
+		return "", nil
+	}
+	return activeSigningSecret(cfg.Auth), allSigningSecrets(cfg.Auth)
 }
 
 func closeDatabaseErr(database *gorm.DB) error {

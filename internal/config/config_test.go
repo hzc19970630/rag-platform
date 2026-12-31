@@ -734,7 +734,7 @@ func TestValidateWorkerChecksEmbeddingAndChunk(t *testing.T) {
 
 func TestChunkConfigDefaults(t *testing.T) {
 	cfg := LoadFrom(func(string) (string, bool) { return "", false })
-	if cfg.Chunk.Size != 900 || cfg.Chunk.Overlap != 120 || cfg.Chunk.Strategy != "marker_aware_window" {
+	if cfg.Chunk.Size != 900 || cfg.Chunk.Overlap != 120 || cfg.Chunk.Strategy != "token_aware" {
 		t.Fatalf("unexpected defaults: %+v", cfg.Chunk)
 	}
 	if len(cfg.Chunk.Markers) == 0 {
@@ -742,6 +742,17 @@ func TestChunkConfigDefaults(t *testing.T) {
 	}
 	if err := cfg.Chunk.Validate(); err != nil {
 		t.Fatalf("defaults must validate: %v", err)
+	}
+
+	legacy := LoadFrom(lookupFrom(map[string]string{"CHUNK_STRATEGY": "marker_aware_window"}))
+	if legacy.Chunk.Strategy != "marker_aware_window" {
+		t.Fatalf("explicit marker_aware_window override = %q, want marker_aware_window", legacy.Chunk.Strategy)
+	}
+	if !legacy.ChunkingTier().Explicit["strategy"] {
+		t.Fatalf("expected explicit CHUNK_STRATEGY=marker_aware_window to be recorded in ChunkingTier")
+	}
+	if err := legacy.Chunk.Validate(); err != nil {
+		t.Fatalf("marker_aware_window must still validate: %v", err)
 	}
 }
 
@@ -810,6 +821,7 @@ func TestWorkerRejectsLocalAdaptersInProduction(t *testing.T) {
 		"S3_ACCESS_KEY":            "prod-access-key",
 		"S3_SECRET_KEY":            "prod-secret-key",
 		"CONNECTOR_ENCRYPTION_KEY": "cHJvZC1jb25uZWN0b3Ita2V5LTAxMjM0NTY3ODlhYmM=",
+		"JWT_SIGNING_KEYS":         "prod:0123456789abcdef0123456789abcdef",
 		"APP_ENV":                  "production",
 		"EMBEDDING_SOURCE":         "remote",
 		"LLM_EMBEDDING_MODEL":      "bge-m3",
@@ -1458,5 +1470,44 @@ func TestProjectionConfigValidationAndComponentChecks(t *testing.T) {
 	}
 	if cfg := LoadFrom(lookupFrom(ecsAuto)); !cfg.S3UseWorkloadIdentity {
 		t.Fatalf("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI did not auto-enable S3UseWorkloadIdentity")
+	}
+}
+
+func TestWorkerJWTSigningKeysValidation(t *testing.T) {
+	// Production worker must reject omitted JWT_SIGNING_KEYS.
+	omitted := productionAPIEnv()
+	delete(omitted, "JWT_SIGNING_KEYS")
+	if err := LoadFrom(lookupFrom(omitted)).Validate("worker"); err == nil || !strings.Contains(err.Error(), "JWT_SIGNING_KEYS must be set explicitly") {
+		t.Fatalf("production worker with omitted JWT_SIGNING_KEYS = %v, want explicit signing key error", err)
+	}
+
+	// Production worker must reject repository default JWT signing secret.
+	defaultSecret := productionAPIEnv()
+	defaultSecret["JWT_SIGNING_KEYS"] = "prod:local-development-signing-key-change-me"
+	if err := LoadFrom(lookupFrom(defaultSecret)).Validate("worker"); err == nil || !strings.Contains(err.Error(), "repository default secret") {
+		t.Fatalf("production worker with default JWT_SIGNING_KEYS = %v, want repository default error", err)
+	}
+
+	// Production worker must reject short (<32 byte) JWT signing secrets.
+	shortSecret := productionAPIEnv()
+	shortSecret["JWT_SIGNING_KEYS"] = "prod:short-secret-20bytes"
+	if err := LoadFrom(lookupFrom(shortSecret)).Validate("worker"); err == nil || !strings.Contains(err.Error(), "at least 32 characters") {
+		t.Fatalf("production worker with short JWT_SIGNING_KEYS = %v, want 32-char error", err)
+	}
+
+	// Production worker accepts valid explicit >=32-byte JWT signing key.
+	validProd := productionAPIEnv()
+	if err := LoadFrom(lookupFrom(validProd)).Validate("worker"); err != nil {
+		t.Fatalf("valid production worker config rejected: %v", err)
+	}
+
+	// Development worker still allows omitted JWT_SIGNING_KEYS.
+	devWorker := map[string]string{
+		"APP_ENV":                  "development",
+		"DATABASE_URL":             "postgres://u:p@localhost:5432/rag",
+		"CONNECTOR_ENCRYPTION_KEY": "dev-connector-key",
+	}
+	if err := LoadFrom(lookupFrom(devWorker)).Validate("worker"); err != nil {
+		t.Fatalf("development worker without JWT_SIGNING_KEYS rejected: %v", err)
 	}
 }

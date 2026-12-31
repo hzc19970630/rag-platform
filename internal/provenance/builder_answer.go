@@ -42,9 +42,9 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 	}
 
 	docNodes, docLifecycle := assembleDocumentNodes(answer, isAdmin, bundle, restrictedDocs)
-	verNodes := assembleDocumentVersionNodes(answer, bundle, docLifecycle, restrictedDocs)
+	verNodes := assembleDocumentVersionNodes(answer, isAdmin, bundle, docLifecycle, restrictedDocs)
 	pipelineNodes := assemblePipelineRunNodes(bundle.verIDSet, isAdmin, artifacts, restrictedDocs)
-	pkgNodes := assembleEvidencePackageNodes(bundle.verIDSet, artifacts)
+	pkgNodes := assembleEvidencePackageNodes(bundle, isAdmin, artifacts, restrictedDocs)
 	connNodes := assembleConnectorSourceNodes(bundle.docIDSet, isAdmin, artifacts, restrictedDocs)
 	citationNodes, chunkNodes, tableSpanNodes, drift := assembleCitationAndEvidenceNodes(answer, isAdmin, includeText, bundle, docLifecycle, restrictedDocs)
 	ansNode, startedAt, endedAt := assembleAnswerNode(answer, includeText, drift, restrictedDocs)
@@ -138,16 +138,22 @@ func assembleDocumentNodes(answer models.Message, isAdmin bool, bundle answerCit
 		}
 		if !isAdmin && restricted {
 			node.Filename = ""
+			node.MimeType = ""
 			node.FolderID = ""
 			node.OwnerID = ""
+			node.LatestVersionID = ""
+			node.MetadataOnly = false
+			node.DeletedAt = nil
 			node.DeletedBy = ""
+			node.PurgeAfter = nil
+			node.PurgedContentAt = nil
 		}
 		docNodes = append(docNodes, node)
 	}
 	return docNodes, docLifecycle
 }
 
-func assembleDocumentVersionNodes(answer models.Message, bundle answerCitationBundle, docLifecycle map[string]string, restrictedDocs map[string]struct{}) []DocumentVersionNode {
+func assembleDocumentVersionNodes(answer models.Message, isAdmin bool, bundle answerCitationBundle, docLifecycle map[string]string, restrictedDocs map[string]struct{}) []DocumentVersionNode {
 	verNodes := make([]DocumentVersionNode, 0, len(bundle.verIDSet))
 	for _, verID := range sortedKeys(bundle.verIDSet) {
 		ver, ok := bundle.versByID[verID]
@@ -167,7 +173,7 @@ func assembleDocumentVersionNodes(answer models.Message, bundle answerCitationBu
 			lc = LifecycleActive
 		}
 		_, restricted := restrictedDocs[ver.DocumentID]
-		verNodes = append(verNodes, DocumentVersionNode{
+		node := DocumentVersionNode{
 			DocumentVersionID: ver.ID,
 			DocumentID:        ver.DocumentID,
 			Version:           ver.Version,
@@ -181,7 +187,17 @@ func assembleDocumentVersionNodes(answer models.Message, bundle answerCitationBu
 			Available:         lc != LifecycleMetadataOnly && lc != LifecyclePurged && !restricted,
 			LifecycleStatus:   lc,
 			CreatedAt:         ver.CreatedAt.UTC(),
-		})
+		}
+		if !isAdmin && restricted {
+			node.Version = 0
+			node.ContentHash = ""
+			node.SizeBytes = 0
+			node.ACLVersion = 0
+			node.IndexMode = ""
+			node.StorageMode = ""
+			node.ParseStatus = ""
+		}
+		verNodes = append(verNodes, node)
 	}
 	return verNodes
 }
@@ -232,12 +248,33 @@ func assemblePipelineRunNodes(verIDSet map[string]struct{}, isAdmin bool, artifa
 	return pipelineNodes
 }
 
-func assembleEvidencePackageNodes(verIDSet map[string]struct{}, artifacts pipelineArtifactBundle) []EvidencePackageNode {
+func resolveVersionDocID(verID string, bundle answerCitationBundle) string {
+	if ver, ok := bundle.versByID[verID]; ok && ver.DocumentID != "" {
+		return ver.DocumentID
+	}
+	if docID := bundle.docByVerFromCit[verID]; docID != "" {
+		return docID
+	}
+	for _, ta := range bundle.tableAssetsByID {
+		if ta.DocumentVersionID == verID && ta.DocumentID != "" {
+			return ta.DocumentID
+		}
+	}
+	return ""
+}
+
+func assembleEvidencePackageNodes(bundle answerCitationBundle, isAdmin bool, artifacts pipelineArtifactBundle, restrictedDocs map[string]struct{}) []EvidencePackageNode {
 	pkgNodes := make([]EvidencePackageNode, 0, len(artifacts.packagesByVersion))
-	for _, verID := range sortedKeys(verIDSet) {
+	for _, verID := range sortedKeys(bundle.verIDSet) {
 		pkg, ok := artifacts.packagesByVersion[verID]
 		if !ok {
 			continue
+		}
+		if !isAdmin {
+			docID := resolveVersionDocID(verID, bundle)
+			if _, restricted := restrictedDocs[docID]; restricted || (docID == "" && len(restrictedDocs) > 0) {
+				continue
+			}
 		}
 		pkgNodes = append(pkgNodes, EvidencePackageNode{
 			PackageID:         pkg.ID,
@@ -312,18 +349,22 @@ func assembleCitationAndEvidenceNodes(
 		}
 		doc, docExists := bundle.docsByID[cit.DocumentID]
 		verID, chunkID, citedRev := resolveCitationRefs(cit, bundle)
-		driftStatus := computeCitationDrift(lc, doc, docExists, verID, chunkID, citedRev, bundle.chunksByID, &drift)
-
 		// Enforce B32 metadata_only redaction and ACL revocation: never leak
-		// original text/quote or identifying metadata after content purge or
-		// access revocation.
+		// original text/quote, identifying metadata, or post-revocation drift
+		// signals after content purge or access revocation.
 		_, docRestricted := restrictedDocs[cit.DocumentID]
 		redactMetadata := !isAdmin && docRestricted
+		driftStatus := DriftUnchanged
+		if redactMetadata {
+			drift.UnchangedCount++
+		} else {
+			driftStatus = computeCitationDrift(lc, doc, docExists, verID, chunkID, citedRev, bundle.chunksByID, &drift)
+		}
 		contentPurged := lc == LifecycleMetadataOnly || lc == LifecyclePurged || docRestricted
 		quote := cit.Quote
 		quoteHash := ""
 		quoteDigestAlg := ""
-		if quote != "" {
+		if quote != "" && !redactMetadata {
 			quoteHash = sha256Hex(quote)
 			quoteDigestAlg = activeDigestAlg()
 		}
@@ -366,10 +407,16 @@ func assembleCitationAndEvidenceNodes(
 					node.Content = ""
 				}
 				if redactMetadata {
+					node.ContentHash = ""
 					node.HeadingPath = ""
 					node.SourcePath = ""
 					node.Editor = ""
 					node.EditReason = ""
+					node.PageNumber = 0
+					node.CurrentRevision = 0
+					node.StartOffset = 0
+					node.EndOffset = 0
+					node.Ordinal = 0
 				}
 				chunkNodes = append(chunkNodes, node)
 			}
@@ -378,7 +425,7 @@ func assembleCitationAndEvidenceNodes(
 			spanID := fmt.Sprintf("%s:%s:%d-%d", cit.TableAssetID, sheet, cit.RowStart, cit.RowEnd)
 			if _, seen := emittedTableSpans[spanID]; !seen {
 				emittedTableSpans[spanID] = struct{}{}
-				tableSpanNodes = append(tableSpanNodes, buildTableSpanNode(spanID, cit, sheet, verID, lc, contentPurged, bundle.tableAssetsByID))
+				tableSpanNodes = append(tableSpanNodes, buildTableSpanNode(spanID, cit, sheet, verID, lc, contentPurged, redactMetadata, bundle.tableAssetsByID))
 			}
 		}
 	}
@@ -436,7 +483,7 @@ func computeCitationDrift(lc string, doc models.Document, docExists bool, verID,
 	}
 }
 
-func buildTableSpanNode(spanID string, cit models.MessageCitation, sheet, verID, lc string, contentPurged bool, tableAssetsByID map[string]models.TableAsset) TableSpanNode {
+func buildTableSpanNode(spanID string, cit models.MessageCitation, sheet, verID, lc string, contentPurged, redactMetadata bool, tableAssetsByID map[string]models.TableAsset) TableSpanNode {
 	ta, taOK := tableAssetsByID[cit.TableAssetID]
 	span := TableSpanNode{
 		SpanID:            spanID,
@@ -451,8 +498,10 @@ func buildTableSpanNode(spanID string, cit models.MessageCitation, sheet, verID,
 		CreatedAt:         cit.CreatedAt.UTC(),
 	}
 	if taOK {
-		span.RowCount = int64(ta.RowCount)
-		span.StorageMode = ta.StorageMode
+		if !redactMetadata {
+			span.RowCount = int64(ta.RowCount)
+			span.StorageMode = ta.StorageMode
+		}
 		if span.DocumentVersionID == "" {
 			span.DocumentVersionID = ta.DocumentVersionID
 		}

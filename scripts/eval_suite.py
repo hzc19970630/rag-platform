@@ -34,19 +34,24 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 SUITES = {
     "m3": SCRIPTS / "m3_eval.py",
+    "realistic": SCRIPTS / "m3_eval.py",
     "m7": SCRIPTS / "m7_eval.py",
 }
+DEFAULT_ALL_SUITES = ("m3", "m7")
+M3_FAMILY_SUITES = frozenset({"m3", "realistic"})
+REALISTIC_EVAL_SET = REPO / "tests" / "eval" / "realistic" / "eval_set.json"
+REALISTIC_REPORT_NAME = "realistic_eval_report.json"
 PUBLIC_REPORT_DIR = REPO / "tests" / "eval" / "public"
 
 
 def parse_suites(value: str) -> list[str]:
     requested = [item.strip() for item in value.split(",") if item.strip()]
     if not requested:
-        raise ValueError("--suite needs at least one of m3, m7 or all")
+        raise ValueError("--suite needs at least one of m3, realistic, m7 or all")
     if "all" in requested:
         if len(requested) > 1:
             raise ValueError("--suite all cannot be combined with other suites")
-        return list(SUITES)
+        return list(DEFAULT_ALL_SUITES)
     unknown = sorted(set(requested) - set(SUITES))
     if unknown:
         raise ValueError(f"unknown suites {unknown}: expected {', '.join(SUITES)} or all")
@@ -65,11 +70,18 @@ def build_command(suite: str, arguments: argparse.Namespace) -> list[str]:
         "--auth",
         arguments.auth,
     ]
+    if suite == "realistic":
+        command += [
+            "--eval-set",
+            str(REALISTIC_EVAL_SET),
+            "--report-name",
+            REALISTIC_REPORT_NAME,
+        ]
     if arguments.report_dir:
         command += ["--report-dir", arguments.report_dir]
     if arguments.api_key:
         command += ["--api-key", arguments.api_key]
-    if suite == "m3":
+    if suite in M3_FAMILY_SUITES:
         for value in arguments.actor_key:
             command += ["--actor-key", value]
         if arguments.embedding_model:
@@ -105,10 +117,11 @@ def redacted(command: list[str], arguments: argparse.Namespace) -> str:
 
 
 def validate_scope(arguments: argparse.Namespace, suites: list[str]) -> None:
-    if arguments.actor_key and "m3" not in suites:
-        raise ValueError("--actor-key is only used by the m3 suite")
-    if (arguments.embedding_model or arguments.embedding_dimension is not None or arguments.recall_samples != 1) and "m3" not in suites:
-        raise ValueError("--embedding-model/--embedding-dimension/--recall-samples are only used by the m3 suite")
+    has_m3_family = any(suite in M3_FAMILY_SUITES for suite in suites)
+    if arguments.actor_key and not has_m3_family:
+        raise ValueError("--actor-key is only used by the m3 or realistic suite")
+    if (arguments.embedding_model or arguments.embedding_dimension is not None or arguments.recall_samples != 1) and not has_m3_family:
+        raise ValueError("--embedding-model/--embedding-dimension/--recall-samples are only used by the m3 or realistic suite")
     if arguments.rag_top_k and "m7" not in suites:
         raise ValueError("--rag-top-k is only used by the m7 suite")
     if arguments.auth == "dev" and (arguments.api_key or arguments.actor_key):
@@ -122,7 +135,7 @@ def validate_scope(arguments: argparse.Namespace, suites: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", default="all", help="comma-separated suites: all, m3, m7 (default: all)")
+    parser.add_argument("--suite", default="all", help="comma-separated suites: all, m3, realistic, m7 (default: all)")
     parser.add_argument("--base-url", default="http://localhost:8082")
     parser.add_argument("--auth", choices=AUTH_MODES, default="dev")
     parser.add_argument("--api-key", default=None, help="owner API key for --auth api-key")

@@ -70,3 +70,13 @@ func TestPlanBlockChunksUsesBlockChunkerAndPreservesCodeFormatting(t *testing.T)
 		}
 	}
 }
+
+func TestDefaultChunkingUsesTokenAwareStrategy(t *testing.T) {
+	if DefaultChunking.Strategy() != StrategyTokenAware {
+		t.Fatalf("DefaultChunking.Strategy() = %q, want %q", DefaultChunking.Strategy(), StrategyTokenAware)
+	}
+	w := NewPipelineWorker(nil, nil, nil, nil, nil, nil, 0)
+	if _, ok := w.chunker.(TokenAwareChunker); !ok {
+		t.Fatalf("NewPipelineWorker default chunker = %T, want TokenAwareChunker", w.chunker)
+	}
+}

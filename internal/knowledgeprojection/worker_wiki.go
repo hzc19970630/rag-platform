@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
+	"github.com/hzc19970630/rag-platform/internal/pipeline"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/inboxlease"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -84,7 +86,10 @@ func (s *Service) processWiki(ctx context.Context, task Task) error {
 	if err := ValidateStageTransition(run.Status, task.Stage); err != nil {
 		return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, err)
 	}
-	if err := s.runtime().Start(ctx, projectionStage{task: task, run: run}); err != nil {
+	if err := s.runtime().StartFenced(ctx, task.IdempotencyKey, projectionStage{task: task, run: run}); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+		}
 		return err
 	}
 	if s.timeout > 0 {
@@ -95,33 +100,40 @@ func (s *Service) processWiki(ctx context.Context, task Task) error {
 	var processErr error
 	switch task.Stage {
 	case StageCollect:
-		processErr = s.collect(processCtx, run)
+		processErr = s.collect(processCtx, run, task.IdempotencyKey)
 	case StageGenerate:
-		processErr = s.generate(processCtx, run)
+		processErr = s.generate(processCtx, run, task.IdempotencyKey)
 	case StageFinalize:
-		processErr = s.finalize(processCtx, run)
+		processErr = s.finalize(processCtx, run, task.IdempotencyKey)
 	}
-	if leaseLost() {
+	if leaseLost() || errors.Is(processErr, pipeline.ErrLeaseLost) {
 		return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
 	}
 	if processErr != nil {
 		terminal := apperror.IsTerminal(processErr)
-		if err := s.failStage(ctx, task, run, processErr); err != nil {
+		code, message := splitError(processErr)
+		if err := s.runtime().FailAndFinish(ctx, task.IdempotencyKey, projectionStage{task: task, run: run}, code, message, processErr, !terminal); err != nil {
+			if errors.Is(err, pipeline.ErrLeaseLost) {
+				return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+			}
 			return err
 		}
 		if terminal {
-			return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, processErr)
-		}
-		if err := s.runtime().RetainFailedInbox(ctx, task.IdempotencyKey, processErr.Error()); err != nil {
-			return err
+			return nil
 		}
 		retainOnReturn = true
 		return processErr
 	}
-	return s.runtime().Complete(ctx, task.IdempotencyKey, projectionStage{task: task, run: run})
+	if err := s.runtime().Complete(ctx, task.IdempotencyKey, projectionStage{task: task, run: run}); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+		}
+		return err
+	}
+	return nil
 }
 
-func (s *Service) collect(ctx context.Context, run *models.ProjectionRun) error {
+func (s *Service) collect(ctx context.Context, run *models.ProjectionRun, leaseKey string) error {
 	knowledgeBase, err := s.loadKnowledgeBase(ctx, run.TenantID, run.KnowledgeBaseID)
 	if err != nil {
 		return apperror.Terminal("knowledge_base_missing", err)
@@ -145,6 +157,9 @@ func (s *Service) collect(ctx context.Context, run *models.ProjectionRun) error 
 		return err
 	}
 	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := s.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
 		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
 			"source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
 			"model": s.generator.Model(), "prompt_version": s.generator.PromptVersion(),
@@ -153,7 +168,7 @@ func (s *Service) collect(ctx context.Context, run *models.ProjectionRun) error 
 	})
 }
 
-func (s *Service) generate(ctx context.Context, run *models.ProjectionRun) error {
+func (s *Service) generate(ctx context.Context, run *models.ProjectionRun, leaseKey string) error {
 	packages, err := s.loadCurrentPackages(ctx, run.TenantID, run.KnowledgeBaseID)
 	if err != nil {
 		return err
@@ -175,11 +190,14 @@ func (s *Service) generate(ctx context.Context, run *models.ProjectionRun) error
 	s.recordGeneration(ProjectionTypeWiki, stats.Generated, stats.Reused)
 	now := time.Now()
 	for _, page := range pages {
-		if err := s.persistPage(ctx, run, knowledgeBase, page, now); err != nil {
+		if err := s.persistPage(ctx, run, knowledgeBase, page, now, leaseKey); err != nil {
 			return err
 		}
 	}
 	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := s.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
 		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
 			"acl_version": knowledgeBase.ACLVersion, "model": s.generator.Model(), "prompt_version": s.generator.PromptVersion(),
 			"error_code": "", "error_message": "", "updated_at": now,
@@ -187,8 +205,41 @@ func (s *Service) generate(ctx context.Context, run *models.ProjectionRun) error
 	})
 }
 
-func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error {
-	if superseded, err := s.supersedeStaleRun(ctx, run); err != nil {
+func (s *Service) supersedeStaleRunFenced(ctx context.Context, run *models.ProjectionRun, leaseKey string) (bool, error) {
+	target, err := s.projectionTargetEpoch(ctx, run.TenantID, run.KnowledgeBaseID)
+	if err != nil {
+		return false, err
+	}
+	if target <= run.TargetEpoch {
+		return false, nil
+	}
+	return true, s.markRunSupersededFenced(ctx, run, fmt.Sprintf("newer evidence epoch %d superseded this run", target), leaseKey)
+}
+
+func (s *Service) markRunSupersededFenced(ctx context.Context, run *models.ProjectionRun, message, leaseKey string) error {
+	now := time.Now()
+	if err := tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := s.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"status": ProjectionSuperseded, "error_code": "epoch_superseded",
+			"error_message": message, "completed_at": &now, "updated_at": now,
+		}).Error
+	}); err != nil {
+		return err
+	}
+	if s.metrics != nil {
+		s.metrics.Inc("projection_run_superseded_total", metrics.Labels("projection_type", run.ProjectionType))
+	}
+	return nil
+}
+
+func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun, leaseKey string) error {
+	if err := s.runtime().CheckLease(ctx, leaseKey); err != nil {
+		return err
+	}
+	if superseded, err := s.supersedeStaleRunFenced(ctx, run, leaseKey); err != nil {
 		return err
 	} else if superseded {
 		return nil
@@ -208,13 +259,19 @@ func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error
 	if run.SourceHash != "" && run.SourceHash != sourceHash {
 		// Evidence changed while the run was generating. The batch scheduler
 		// starts the catch-up after the quiet window; this run must not publish.
-		return s.markRunSuperseded(ctx, run, "evidence changed during wiki projection")
+		return s.markRunSupersededFenced(ctx, run, "evidence changed during wiki projection", leaseKey)
+	}
+	if err := s.runtime().CheckLease(ctx, leaseKey); err != nil {
+		return err
 	}
 	now := time.Now()
 	if _, err := s.buildGeneration(ctx, run, knowledgeBase, sourceHash); err != nil {
 		return err
 	}
 	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := s.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
 		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
 			"status": ProjectionReady, "source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
 			"completed_at": &now, "error_code": "", "error_message": "", "updated_at": now,
@@ -222,7 +279,7 @@ func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error
 	})
 }
 
-func (s *Service) persistPage(ctx context.Context, run *models.ProjectionRun, knowledgeBase models.KnowledgeBase, page GeneratedPage, now time.Time) error {
+func (s *Service) persistPage(ctx context.Context, run *models.ProjectionRun, knowledgeBase models.KnowledgeBase, page GeneratedPage, now time.Time, leaseKey string) error {
 	if len(page.Blocks) == 0 {
 		return nil
 	}
@@ -236,6 +293,9 @@ func (s *Service) persistPage(ctx context.Context, run *models.ProjectionRun, kn
 		return fmt.Errorf("encode wiki blocks: %w", err)
 	}
 	return tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
+		if err := s.runtime().VerifyLeaseTx(tx, ctx, leaseKey); err != nil {
+			return err
+		}
 		var existing models.WikiPage
 		lookupErr := tenantdb.MustScoped(tx, knowledgeBase.TenantID).Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("knowledge_base_id = ? AND page_type = ? AND slug = ?", knowledgeBase.ID, page.PageType, page.Slug).

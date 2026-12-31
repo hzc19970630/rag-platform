@@ -2,6 +2,8 @@ package ingestion
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -328,9 +330,16 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 	// Offline CPU OCR uses zero external tokens/cost, so budget hard caps only
 	// govern runnable VLM candidates. When a VLM budget cap is hit and an offline
 	// CPU OCR fallback is present in the chain, transparently degrade to offline OCR.
-	budgetFallback := false
+	var (
+		budgetFallback bool
+		budgetReserved bool
+		usageRecorded  bool
+		ocrReqID       string
+	)
 	if hasVLM && t.chatter != nil && t.governance != nil {
-		if _, budgetErr := t.governance.CheckBudget(ctx, tenantID, page.KnowledgeBaseID, "ocr", "", "system"); budgetErr != nil {
+		ocrReqID = newBudgetRequestID("ocr")
+		checkRes, budgetErr := t.governance.CheckBudget(ctx, tenantID, page.KnowledgeBaseID, "ocr", ocrReqID, "system")
+		if budgetErr != nil {
 			if hasOffline && t.offlineRecognizer != nil && firstOfflineIdx >= 0 {
 				offlineCandidates := make([]string, 0, len(candidates))
 				for _, c := range candidates {
@@ -338,16 +347,26 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 						offlineCandidates = append(offlineCandidates, c)
 					}
 				}
-				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidates[0], offlineCandidates[0], "budget_exceeded", "", "system")
+				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidates[0], offlineCandidates[0], "budget_exceeded", ocrReqID, "system")
 				candidates = offlineCandidates
 				budgetFallback = true
 			} else {
 				return OCRTranscript{SkipReason: OCRSkipBudgetExhausted}, budgetErr
 			}
+		} else {
+			if strings.TrimSpace(checkRes.ReservationID) != "" {
+				ocrReqID = checkRes.ReservationID
+			}
+			budgetReserved = true
+			defer func() {
+				if budgetReserved && !usageRecorded {
+					releaseGovernanceBudget(context.WithoutCancel(ctx), t.governance, tenantID, page.KnowledgeBaseID, ocrReqID)
+				}
+			}()
 		}
 	}
 	if !budgetFallback && plan.PreFlightFrom != "" && t.governance != nil {
-		t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", plan.PreFlightFrom, candidates[0], plan.PreFlightReason, "", "system")
+		t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", plan.PreFlightFrom, candidates[0], plan.PreFlightReason, ocrReqID, "system")
 	}
 
 	var (
@@ -388,7 +407,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		if t.chatter == nil || !model.ChatterSupportsVisionFor(ctx, t.chatter, candidate) {
 			lastErr = apperror.Invalidf("vision_unavailable: configured model %s does not support vision", candidate)
 			if idx+1 < len(candidates) && t.governance != nil {
-				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, candidates[idx+1], "vision_unsupported", "", "system")
+				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, candidates[idx+1], "vision_unsupported", ocrReqID, "system")
 			}
 			continue
 		}
@@ -441,7 +460,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		slog.Warn("ocr_model_fallback", "tenant_id", tenantID, "knowledge_base_id", page.KnowledgeBaseID,
 			"from_model", candidate, "to_model", candidates[idx+1], "reason", reason, "page", page.PageNumber)
 		if t.governance != nil {
-			t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, candidates[idx+1], reason, "", "system")
+			t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, candidates[idx+1], reason, ocrReqID, "system")
 		}
 	}
 
@@ -459,7 +478,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		if modelregistry.IsOfflineOCRModel(usedModel) {
 			provider = "offline"
 		}
-		if recordErr := t.governance.RecordUsage(ctx, modelregistry.UsageRecordInput{
+		if recordErr := t.governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
 			TenantID:         tenantID,
 			KnowledgeBaseID:  page.KnowledgeBaseID,
 			Operation:        "ocr",
@@ -469,9 +488,12 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 			CompletionTokens: response.CompletionTokens,
 			FallbackUsed:     usedModel != primaryModel && !offlineEquivalent(usedModel, primaryModel) || plan.PreFlightFrom != "",
 			PrimaryModel:     primaryModel,
+			RequestID:        ocrReqID,
 			ActorID:          "system",
 		}); recordErr != nil {
 			slog.Warn("ocr_usage_record_failed", "tenant_id", tenantID, "model", usedModel, "error", recordErr)
+		} else if strings.TrimSpace(usedModel) != "" {
+			usageRecorded = true
 		}
 	}
 	text := sanitizeOCRText(response.Text)
@@ -544,5 +566,26 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	}
+}
+
+type budgetReservationReleaser interface {
+	ReleaseBudgetReservation(ctx context.Context, tenantID, knowledgeBaseID, requestID string)
+}
+
+func newBudgetRequestID(prefix string) string {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err == nil {
+		return prefix + ":" + hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("%s:%d", prefix, time.Now().UTC().UnixNano())
+}
+
+func releaseGovernanceBudget(ctx context.Context, gov any, tenantID, kbID, reqID string) {
+	if gov == nil || strings.TrimSpace(reqID) == "" {
+		return
+	}
+	if releaser, ok := gov.(budgetReservationReleaser); ok {
+		releaser.ReleaseBudgetReservation(ctx, tenantID, kbID, reqID)
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
+	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -426,6 +427,27 @@ func TestBuildDefaultChunkerDefaultsToTokenAwareUnlessExplicitRune(t *testing.T)
 	hch, hstrat := buildDefaultChunker(hierCfg)
 	if _, ok := hch.(ingestion.TokenAwareChunker); !ok || hstrat != ingestion.StrategyHierarchical {
 		t.Fatalf("hierarchical chunker = %T (%q), want TokenAwareChunker (%q)", hch, hstrat, ingestion.StrategyHierarchical)
+	}
+
+	// Parity check: buildDefaultChunker must match app.ChunkerForPolicy for every strategy.
+	for _, strategy := range []string{"", ingestion.StrategyTokenAware, ingestion.StrategyHierarchical, ingestion.StrategyMarkerAwareWindow, "rune"} {
+		cfg := config.LoadFrom(func(key string) (string, bool) {
+			if key == "CHUNK_STRATEGY" && strategy != "" {
+				return strategy, true
+			}
+			return "", false
+		})
+		workerCh, workerStrat := buildDefaultChunker(cfg)
+		appCh, appStrat := app.ChunkerForPolicy(tenantconfig.ChunkPolicy{
+			Strategy: cfg.Chunk.Strategy,
+			Size:     cfg.Chunk.Size,
+			Overlap:  cfg.Chunk.Overlap,
+			MinSize:  cfg.Chunk.MinSize,
+			Markers:  cfg.Chunk.Markers,
+		})
+		if workerStrat != appStrat || fmt.Sprintf("%T", workerCh) != fmt.Sprintf("%T", appCh) {
+			t.Fatalf("strategy %q diverged: worker=%T(%q) app=%T(%q)", strategy, workerCh, workerStrat, appCh, appStrat)
+		}
 	}
 }
 

@@ -3,6 +3,7 @@ package evidenceindex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -345,5 +346,119 @@ func TestMultiWriterIndexVersionIdempotentReplayAndCachesHasTable(t *testing.T) 
 	}
 	if len(sink.indexed) != 2 {
 		t.Fatalf("expected both IndexVersion replays to mirror chunks, got %d batches", len(sink.indexed))
+	}
+}
+
+type spyPrefixSink struct {
+	spyExternalSink
+	prefixCalls [][4]string
+	prefixErr   error
+}
+
+func (s *spyPrefixSink) UpdateFolderPathPrefix(_ context.Context, tenantID, kbID, oldPrefix, newPrefix string) error {
+	s.prefixCalls = append(s.prefixCalls, [4]string{tenantID, kbID, oldPrefix, newPrefix})
+	return s.prefixErr
+}
+
+func TestMultiWriterMaintenanceDBUnscopedFallbackAndUpdateFolderPathPrefix(t *testing.T) {
+	// Use two separate SQLite DBs: appDB has the chunks/metadata, maintDB has
+	// the document_versions row so unscoped tenant resolution proves it queries
+	// maintDB() instead of pg.db when ctx omits tenant.
+	appDB := openFullMultiDB(t)
+	seedMultiVersion(t, appDB)
+
+	maintDB := openFullMultiDB(t)
+	seedMultiVersion(t, maintDB)
+	// Track whether maintDB was queried when ctx has no tenant.
+	maintQueries := 0
+	if err := maintDB.Callback().Query().Before("gorm:query").Register("test:count_maint_queries", func(tx *gorm.DB) {
+		maintQueries++
+	}); err != nil {
+		t.Fatalf("register maint callback: %v", err)
+	}
+
+	sink := &spyPrefixSink{}
+	mw := NewMultiWriter(New(appDB), sink)
+	mw.SetMaintenanceDB(maintDB)
+
+	// 1. DeleteVersion without tenant in ctx resolves tenant via maintDB().
+	if err := mw.DeleteVersion(context.Background(), "ver-1"); err != nil {
+		t.Fatalf("DeleteVersion via maintDB: %v", err)
+	}
+	if maintQueries == 0 {
+		t.Fatal("expected resolveTenantID to query maintenanceDB when ctx has no tenant")
+	}
+	if len(sink.deleted) != 1 || sink.deleted[0] != [2]string{"t1", "ver-1"} {
+		t.Fatalf("deleted = %+v", sink.deleted)
+	}
+
+	// 2. IndexVersion without tenant in ctx resolves tenant via maintDB() and passes
+	//    resolved tenantCtx to pg.IndexVersion.
+	beforeMaint := maintQueries
+	if err := mw.IndexVersion(context.Background(), "ver-1"); err != nil {
+		t.Fatalf("IndexVersion via maintDB: %v", err)
+	}
+	if maintQueries <= beforeMaint {
+		t.Fatal("expected IndexVersion without tenant ctx to resolve tenant via maintenanceDB")
+	}
+
+	// 3. UpdateFolderPathPrefix forwards to external sink supporting folderPathUpdater.
+	if err := mw.UpdateFolderPathPrefix(context.Background(), "t1", "kb-1", "/a/", "/b/a/"); err != nil {
+		t.Fatalf("UpdateFolderPathPrefix: %v", err)
+	}
+	if len(sink.prefixCalls) != 1 || sink.prefixCalls[0] != [4]string{"t1", "kb-1", "/a/", "/b/a/"} {
+		t.Fatalf("prefixCalls = %+v", sink.prefixCalls)
+	}
+
+	// 4. External sink without folderPathUpdater returns an error so callers fall back.
+	mwBasic := NewMultiWriter(New(appDB), &spyExternalSink{})
+	if err := mwBasic.UpdateFolderPathPrefix(context.Background(), "t1", "kb-1", "/a/", "/b/a/"); err == nil {
+		t.Fatal("expected error when external sink does not implement UpdateFolderPathPrefix")
+	}
+
+	// 5. Nil external sink returns nil (Postgres-only no-op).
+	mwPGOnly := NewMultiWriter(New(appDB), nil)
+	if err := mwPGOnly.UpdateFolderPathPrefix(context.Background(), "t1", "kb-1", "/a/", "/b/a/"); err != nil {
+		t.Fatalf("Postgres-only MultiWriter.UpdateFolderPathPrefix = %v, want nil", err)
+	}
+
+	// 6. loadVersionMetadata batches >500 chunkIDs into multiple chunk queries.
+	now := time.Now().UTC()
+	const manyChunks = 550
+	bulkChunks := make([]models.Chunk, 0, manyChunks)
+	chunkIDs := make([]string, 0, manyChunks)
+	for i := 0; i < manyChunks; i++ {
+		cid := fmt.Sprintf("chunk-batch-%04d", i)
+		chunkIDs = append(chunkIDs, cid)
+		bulkChunks = append(bulkChunks, models.Chunk{
+			ID: cid, TenantID: "t1", KnowledgeBaseID: "kb-1", DocumentVersionID: "ver-1",
+			ParentID: "p-1", Ordinal: i + 10, Content: "text", ContentHash: cid,
+			Status: status.EvidenceReady, CurrentRevision: (i % 5) + 1,
+			CreatedAt: now, UpdatedAt: now,
+		})
+	}
+	if err := appDB.CreateInBatches(&bulkChunks, 200).Error; err != nil {
+		t.Fatalf("seed 550 chunks: %v", err)
+	}
+	chunkQueries := 0
+	const cbChunkBatch = "test:count_chunk_batch_queries"
+	if err := appDB.Callback().Row().Before("gorm:row").Register(cbChunkBatch, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "chunks" {
+			chunkQueries++
+		}
+	}); err != nil {
+		t.Fatalf("register chunk row callback: %v", err)
+	}
+	defer func() { _ = appDB.Callback().Row().Remove(cbChunkBatch) }()
+
+	_, revs, err := mw.loadVersionMetadata(tenantdb.WithTenant(context.Background(), "t1"), "ver-1", chunkIDs)
+	if err != nil {
+		t.Fatalf("loadVersionMetadata(550 chunks): %v", err)
+	}
+	if chunkQueries < 2 {
+		t.Fatalf("expected >=2 batched chunk revision queries for 550 chunkIDs, got %d", chunkQueries)
+	}
+	if len(revs) != manyChunks || revs["chunk-batch-0549"] != (549%5)+1 {
+		t.Fatalf("loaded %d revisions (tail=%d), want %d (tail=%d)", len(revs), revs["chunk-batch-0549"], manyChunks, (549%5)+1)
 	}
 }

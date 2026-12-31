@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -783,5 +784,177 @@ func TestLoadStageRunsBindsTenantContextOutsideHTTPMiddleware(t *testing.T) {
 	}
 	if len(rec.queries) != 1 || !strings.Contains(rec.queries[0], "stage_runs") {
 		t.Fatalf("expected stage_runs query, got %v", rec.queries)
+	}
+}
+
+func TestRestrictedDocumentRedactsVersionEvidencePackageHashesAndTableStats(t *testing.T) {
+	svc, db := newProvenanceFixture(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+
+	// Configure folder-only ACL on kb-a so member-a can read fld-pub ONLY and NOT fld-secret.
+	_ = db.Where("knowledge_base_id = ? AND user_id = ?", "kb-a", "member-a").Delete(&models.KnowledgeBaseMember{}).Error
+	_ = db.Create(&models.Folder{
+		ID: "fld-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "Public", Path: "/fld-pub/", Depth: 1, CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Folder{
+		ID: "fld-secret", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "Secret", Path: "/fld-secret/", Depth: 1, CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.FolderACLEntry{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", FolderID: "fld-pub",
+		PrincipalType: models.FolderACLPrincipalUser, PrincipalID: "member-a", UserID: "member-a", Role: "viewer",
+		CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = svc.authz.BumpRevision(ctx, "tenant-a")
+
+	secretDocHash := strings.Repeat("d", 64)
+	secretChunkHash := strings.Repeat("c", 64)
+	pubDocHash := strings.Repeat("a", 64)
+	pubChunkHash := strings.Repeat("b", 64)
+
+	// Seed one readable doc and one restricted doc, each with version, evidence package, chunk, and table asset.
+	_ = db.Create(&models.Document{
+		ID: "doc-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a", FolderID: "fld-pub",
+		Filename: "public.pdf", MimeType: "application/pdf", Status: "EVIDENCE_READY", LatestVersionID: "ver-pub", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.DocumentVersion{
+		ID: "ver-pub", DocumentID: "doc-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 1, ContentHash: pubDocHash, SizeBytes: 1024, ACLVersion: 3, Status: "EVIDENCE_READY",
+		IndexMode: "hybrid", StorageMode: "full", ParseStatus: "parsed", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.EvidencePackage{
+		ID: "pkg-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-pub",
+		ContentHash: pubDocHash, ACLVersion: 3, Status: "PUBLISHED", PackageJSON: "{}", CreatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Chunk{
+		ID: "chk-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-pub",
+		Ordinal: 1, Content: "public text", ContentHash: pubChunkHash, CurrentRevision: 1, Status: "EVIDENCE_READY", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+
+	_ = db.Create(&models.Document{
+		ID: "doc-secret", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a", FolderID: "fld-secret",
+		Filename: "board-secret.xlsx", MimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		Status: "EVIDENCE_READY", LatestVersionID: "ver-secret", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.DocumentVersion{
+		ID: "ver-secret", DocumentID: "doc-secret", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 2, ContentHash: secretDocHash, SizeBytes: 98765, ACLVersion: 7, Status: "EVIDENCE_READY",
+		IndexMode: "hybrid", StorageMode: "tablehouse", ParseStatus: "parsed", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.EvidencePackage{
+		ID: "pkg-secret", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-secret",
+		ContentHash: secretDocHash, ACLVersion: 7, Status: "PUBLISHED", PackageJSON: "{}", CreatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Chunk{
+		ID: "chk-secret", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-secret",
+		Ordinal: 1, Content: "secret text", ContentHash: secretChunkHash, HeadingPath: "Confidential",
+		CurrentRevision: 1, Status: "EVIDENCE_READY", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.TableAsset{
+		ID: "tbl-secret", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-secret", DocumentVersionID: "ver-secret",
+		Sheet: "ExecComp", RowCount: 420, StorageMode: "parquet", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+
+	_ = db.Create(&models.Conversation{
+		ID: "conv-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", UserID: "member-a", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Message{
+		ID: "msg-sec", ConversationID: "conv-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		UserID: "member-a", Role: "assistant", Content: "Answer citing [1] and [2]", Status: "COMPLETED", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	verPub, verSec, chkPub, chkSec := "ver-pub", "ver-secret", "chk-pub", "chk-secret"
+	_ = db.Create(&models.MessageCitation{
+		ID: "cit-pub", MessageID: "msg-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-pub", DocumentVersionID: &verPub, ChunkID: &chkPub,
+		CitationIndex: 1, Rank: 1, Quote: "public quote", CreatedAt: t0,
+	}).Error
+	_ = db.Create(&models.MessageCitation{
+		ID: "cit-sec", MessageID: "msg-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-secret", DocumentVersionID: &verSec, ChunkID: &chkSec,
+		TableAssetID: "tbl-secret", Sheet: "ExecComp", RowStart: 1, RowEnd: 5,
+		CitationIndex: 2, Rank: 2, Quote: "top secret salary quote", CreatedAt: t0,
+	}).Error
+
+	// Non-admin (member-a) provenance MUST redact restricted doc's version metadata, evidence package,
+	// quote digest, chunk hash, and table stats, while preserving readable doc-pub metadata.
+	nonAdminProv, err := svc.GetAnswerProvenance(ctx, memberA(), "msg-sec", true)
+	if err != nil {
+		t.Fatalf("non-admin GetAnswerProvenance: %v", err)
+	}
+	for _, v := range nonAdminProv.DocumentVersions {
+		if v.DocumentID == "doc-secret" {
+			if v.ContentHash != "" || v.SizeBytes != 0 || v.ACLVersion != 0 || v.IndexMode != "" || v.StorageMode != "" || v.ParseStatus != "" {
+				t.Fatalf("restricted DocumentVersionNode leaked metadata: %+v", v)
+			}
+		} else if v.DocumentID == "doc-pub" {
+			if v.ContentHash != pubDocHash || v.SizeBytes != 1024 || v.ACLVersion != 3 {
+				t.Fatalf("readable DocumentVersionNode lost metadata: %+v", v)
+			}
+		}
+	}
+	if len(nonAdminProv.EvidencePackages) != 1 || nonAdminProv.EvidencePackages[0].PackageID != "pkg-pub" {
+		t.Fatalf("restricted EvidencePackageNode must be omitted for non-admin, got %+v", nonAdminProv.EvidencePackages)
+	}
+	for _, c := range nonAdminProv.Citations {
+		if c.DocumentID == "doc-secret" {
+			if c.Quote != "" || c.QuoteSHA256 != "" || c.DigestAlg != "" || c.Sheet != "" {
+				t.Fatalf("restricted CitationNode leaked quote/digest/sheet: %+v", c)
+			}
+		} else if c.DocumentID == "doc-pub" {
+			if c.QuoteSHA256 == "" || c.DigestAlg == "" {
+				t.Fatalf("readable CitationNode missing quote digest: %+v", c)
+			}
+		}
+	}
+	for _, ch := range nonAdminProv.Chunks {
+		if ch.DocumentID == "doc-secret" && (ch.ContentHash != "" || ch.Content != "" || ch.HeadingPath != "") {
+			t.Fatalf("restricted ChunkNode leaked hash/content/heading: %+v", ch)
+		}
+		if ch.DocumentID == "doc-pub" && ch.ContentHash != pubChunkHash {
+			t.Fatalf("readable ChunkNode missing ContentHash: %+v", ch)
+		}
+	}
+	if len(nonAdminProv.TableSpans) != 1 || nonAdminProv.TableSpans[0].RowCount != 0 || nonAdminProv.TableSpans[0].StorageMode != "" || nonAdminProv.TableSpans[0].Sheet != "" {
+		t.Fatalf("restricted TableSpanNode leaked rowCount/storageMode/sheet: %+v", nonAdminProv.TableSpans)
+	}
+
+	// JSON-LD export must omit zero/empty rag:sizeBytes, rag:aclVersion, rag:contentHash, rag:quoteSha256,
+	// and restricted evidence package nodes for non-admin callers.
+	jsonldBytes, _, err := RenderAnswerJSONLD(nonAdminProv)
+	if err != nil {
+		t.Fatalf("RenderAnswerJSONLD: %v", err)
+	}
+	jsonldStr := string(jsonldBytes)
+	for _, forbidden := range []string{secretDocHash, secretChunkHash, "pkg-secret", "ExecComp", "98765", "top secret salary"} {
+		if strings.Contains(jsonldStr, forbidden) {
+			t.Fatalf("JSON-LD export leaked %q for restricted doc:\n%s", forbidden, jsonldStr)
+		}
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(jsonldBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal json-ld: %v", err)
+	}
+	graph, _ := parsed["@graph"].([]any)
+	for _, raw := range graph {
+		node, _ := raw.(map[string]any)
+		if node["id"] == urn("document-version", "ver-secret") {
+			for _, field := range []string{"rag:sizeBytes", "rag:aclVersion", "rag:contentHash"} {
+				if _, present := node[field]; present {
+					t.Fatalf("redacted document-version node must omit %s, got %+v", field, node)
+				}
+			}
+		}
+	}
+
+	// Admin caller still sees full version metadata, evidence packages, quote digests, and table stats.
+	adminProv, err := svc.GetAnswerProvenance(ctx, ownerA(), "msg-sec", true)
+	if err != nil {
+		t.Fatalf("admin GetAnswerProvenance: %v", err)
+	}
+	if len(adminProv.EvidencePackages) != 2 {
+		t.Fatalf("admin should see both evidence packages, got %+v", adminProv.EvidencePackages)
+	}
+	if len(adminProv.TableSpans) != 1 || adminProv.TableSpans[0].RowCount != 420 || adminProv.TableSpans[0].StorageMode != "parquet" {
+		t.Fatalf("admin should see table stats, got %+v", adminProv.TableSpans)
 	}
 }

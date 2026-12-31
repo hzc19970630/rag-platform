@@ -88,10 +88,11 @@ func (s workerStage) Succeed(tx *gorm.DB, now time.Time) (*models.OutboxEvent, e
 	if err := ValidateTransition(pipelineRun.Status, completedStatus); err != nil {
 		return nil, err
 	}
-	if err := tx.Model(&models.StageRun{}).Where("idempotency_key = ?", task.IdempotencyKey).Updates(statusFields(StageSucceeded, map[string]any{"completed_at": &now, "updated_at": now})).Error; err != nil {
+	// Maintain global lock order: task_inbox -> pipeline_runs -> stage_runs.
+	if err := tx.Model(&models.PipelineRun{}).Where("id = ? AND status <> ?", task.PipelineRunID, StatusCancelled).Updates(statusFields(completedStatus, map[string]any{"updated_at": now})).Error; err != nil {
 		return nil, err
 	}
-	if err := tx.Model(&models.PipelineRun{}).Where("id = ? AND status <> ?", task.PipelineRunID, StatusCancelled).Updates(statusFields(completedStatus, map[string]any{"updated_at": now})).Error; err != nil {
+	if err := tx.Model(&models.StageRun{}).Where("idempotency_key = ?", task.IdempotencyKey).Updates(statusFields(StageSucceeded, map[string]any{"completed_at": &now, "updated_at": now})).Error; err != nil {
 		return nil, err
 	}
 	next, hasNext := NextStage(task.Stage)
@@ -130,9 +131,11 @@ func (s workerStage) Fail(tx *gorm.DB, code, message string, now time.Time) erro
 // the pipeline and the document version move together. Reconcile uses it too,
 // so a retry-budget failure and a worker failure cannot diverge. A record that
 // another writer already settled (evidence ready, cancelled) is left alone.
+// Updates strictly follow the global lock order:
+// task_inbox -> document_versions -> pipeline_runs -> stage_runs.
 func failStageRecords(tx *gorm.DB, task Task, code, message string, now time.Time) error {
-	if err := tx.Model(&models.StageRun{}).Where("idempotency_key = ? AND status <> ?", task.IdempotencyKey, StageCancelled).Updates(map[string]any{
-		"status": StageFailed, "error_code": code, "error_message": message, "updated_at": now,
+	if err := tx.Model(&models.DocumentVersion{}).Where("id = ? AND tenant_id = ? AND status NOT IN ?", task.DocumentVersionID, task.TenantID, []string{StatusEvidenceReady, StatusCancelled}).Updates(map[string]any{
+		"status": StatusFailed, "error_code": code, "error_message": message, "updated_at": now,
 	}).Error; err != nil {
 		return err
 	}
@@ -141,8 +144,8 @@ func failStageRecords(tx *gorm.DB, task Task, code, message string, now time.Tim
 	}).Error; err != nil {
 		return err
 	}
-	return tx.Model(&models.DocumentVersion{}).Where("id = ? AND tenant_id = ? AND status NOT IN ?", task.DocumentVersionID, task.TenantID, []string{StatusEvidenceReady, StatusCancelled}).Updates(map[string]any{
-		"status": StatusFailed, "error_code": code, "error_message": message, "updated_at": now,
+	return tx.Model(&models.StageRun{}).Where("idempotency_key = ? AND status <> ?", task.IdempotencyKey, StageCancelled).Updates(map[string]any{
+		"status": StageFailed, "error_code": code, "error_message": message, "updated_at": now,
 	}).Error
 }
 

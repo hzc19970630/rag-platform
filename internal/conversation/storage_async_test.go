@@ -3,6 +3,7 @@ package conversation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -540,7 +543,7 @@ func TestAsyncLeaseTokenIsUniqueAndFencesStalledWorker(t *testing.T) {
 		t.Fatalf("FailAnswerJob while worker 2 holds active lease: %v", err)
 	}
 	// RequeueIfFailed must NOT overwrite worker 2's active RUNNING job.
-	requeued, err := service.requeueAnswerJob(ctx, &worker1Job, preparedAnswer{
+	requeued, _, err := service.requeueAnswerJob(ctx, &worker1Job, preparedAnswer{
 		principal: principal,
 		scope:     authz.AuthorizationScope{SubjectID: principal.SubjectID, TenantID: principal.TenantID, KnowledgeBaseIDs: []string{"kb-a"}},
 	})
@@ -601,5 +604,613 @@ func TestEvidenceChunkIDsDeduplicatesSharedBackingChunks(t *testing.T) {
 	})
 	if len(ids) != 2 || ids[0] != "c1" || ids[1] != "c2" {
 		t.Fatalf("evidenceChunkIDs = %v, want [c1 c2]", ids)
+	}
+}
+
+type stubConversationHoldGuard struct {
+	heldDocs       map[string]LegalHoldMatch
+	batchErr       error
+	seenInTx       bool
+	blockedRecords []string
+	recordInTx     bool
+	db             *gorm.DB
+}
+
+func (g *stubConversationHoldGuard) BatchHeldDocumentIDs(ctx context.Context, _ string, docs []models.Document) (map[string]LegalHoldMatch, error) {
+	if g.batchErr != nil {
+		return nil, g.batchErr
+	}
+	if tx := tenantdb.TxFrom(ctx); tx != nil {
+		g.seenInTx = true
+	}
+	out := map[string]LegalHoldMatch{}
+	for _, doc := range docs {
+		if match, ok := g.heldDocs[doc.ID]; ok {
+			out[doc.ID] = match
+		}
+	}
+	return out, nil
+}
+
+func (g *stubConversationHoldGuard) RecordBlockedDeletion(ctx context.Context, _, actorID, action, resourceType, resourceID, _, _, _ string, match LegalHoldMatch, source string) {
+	if tx := tenantdb.TxFrom(ctx); tx != nil {
+		g.recordInTx = true
+	}
+	g.blockedRecords = append(g.blockedRecords, actorID+":"+action+":"+resourceType+":"+resourceID+":"+match.HoldID+":"+source)
+}
+
+func TestSessionStoreDeleteBlockedByLegalHoldOnCitedDocuments(t *testing.T) {
+	service, db, _, _ := newAsyncFixture(t, "unused")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	now := time.Now().UTC()
+
+	guard := &stubConversationHoldGuard{
+		heldDocs: map[string]LegalHoldMatch{
+			"doc-held": {HoldID: "lh-conv-1", CaseNumber: "CASE-CONV-1", ScopeType: "document", CreatedBy: "owner-a"},
+		},
+		db: db,
+	}
+	service.SetLegalHoldGuard(guard)
+
+	heldConv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "held-citations"})
+	if err != nil {
+		t.Fatalf("create held conv: %v", err)
+	}
+	unheldConv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "unheld-citations"})
+	if err != nil {
+		t.Fatalf("create unheld conv: %v", err)
+	}
+	verID, chunkID := "ver-1", "chunk-1"
+	for _, item := range []struct {
+		convID, msgID, citID, docID string
+	}{
+		{heldConv.ID, "msg-held-1", "cit-held-1", "doc-held"},
+		{unheldConv.ID, "msg-unheld-1", "cit-unheld-1", "doc-unheld"},
+	} {
+		if err := db.Create(&models.Message{
+			ID: item.msgID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", ConversationID: item.convID,
+			UserID: "user-a", RequestID: "req-" + item.msgID, Role: MessageRoleAssistant, Content: "answer [1]",
+			Status: MessageStatusCompleted, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed message %s: %v", item.msgID, err)
+		}
+		if err := db.Create(&models.MessageCitation{
+			ID: item.citID, MessageID: item.msgID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: item.docID, DocumentVersionID: &verID, ChunkID: &chunkID,
+			CitationIndex: 1, Rank: 1, CreatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed citation %s: %v", item.citID, err)
+		}
+	}
+
+	// 1. Deleting a conversation citing a held document fails closed with ErrLegalHoldActive,
+	//    preserves conversation/messages/citations, passes WithTx to BatchHeldDocumentIDs,
+	//    and records blocked audit AFTER InTx returns.
+	if err := service.DeleteConversation(ctx, principal, heldConv.ID); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("DeleteConversation(held) = %v, want ErrLegalHoldActive", err)
+	}
+	if !guard.seenInTx {
+		t.Fatal("expected BatchHeldDocumentIDs to receive active WithTx context")
+	}
+	if guard.recordInTx {
+		t.Fatal("RecordBlockedDeletion must run AFTER InTx returns, not inside the rolled-back tx")
+	}
+	if len(guard.blockedRecords) != 1 || !strings.Contains(guard.blockedRecords[0], "user-a:delete:conversation:"+heldConv.ID+":lh-conv-1:api") {
+		t.Fatalf("unexpected blockedRecords = %v", guard.blockedRecords)
+	}
+	var convCount, msgCount, citCount int64
+	db.Model(&models.Conversation{}).Where("id = ?", heldConv.ID).Count(&convCount)
+	db.Model(&models.Message{}).Where("conversation_id = ?", heldConv.ID).Count(&msgCount)
+	db.Model(&models.MessageCitation{}).Where("message_id = ?", "msg-held-1").Count(&citCount)
+	if convCount != 1 || msgCount != 1 || citCount != 1 {
+		t.Fatalf("held conversation rows were mutated: conv=%d msg=%d cit=%d", convCount, msgCount, citCount)
+	}
+
+	// 2. Guard lookup failure fails closed and preserves unheld conversation.
+	guard.batchErr = errors.New("legal hold lookup failed")
+	if err := service.DeleteConversation(ctx, principal, unheldConv.ID); err == nil {
+		t.Fatal("DeleteConversation must fail closed when legal hold guard errors")
+	}
+	db.Model(&models.Conversation{}).Where("id = ?", unheldConv.ID).Count(&convCount)
+	if convCount != 1 {
+		t.Fatalf("conversation deleted despite guard error")
+	}
+	guard.batchErr = nil
+
+	// 3. Deleting a conversation citing only unheld documents succeeds completely.
+	if err := service.DeleteConversation(ctx, principal, unheldConv.ID); err != nil {
+		t.Fatalf("DeleteConversation(unheld) = %v, want nil", err)
+	}
+	db.Model(&models.Conversation{}).Where("id = ?", unheldConv.ID).Count(&convCount)
+	db.Model(&models.MessageCitation{}).Where("message_id = ?", "msg-unheld-1").Count(&citCount)
+	if convCount != 0 || citCount != 0 {
+		t.Fatalf("unheld conversation not deleted: conv=%d cit=%d", convCount, citCount)
+	}
+}
+
+func TestSessionStoreDeleteBatchesOver500MessagesForLegalHoldAndCleanup(t *testing.T) {
+	service, db, _, _ := newAsyncFixture(t, "unused")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	now := time.Now().UTC()
+
+	guard := &stubConversationHoldGuard{
+		heldDocs: map[string]LegalHoldMatch{
+			"doc-held-tail": {HoldID: "lh-batch-1", CaseNumber: "CASE-BATCH", ScopeType: "document", CreatedBy: "owner-a"},
+		},
+		db: db,
+	}
+	service.SetLegalHoldGuard(guard)
+
+	seedLargeConv := func(title, tailDocID string, total int) string {
+		conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: title})
+		if err != nil {
+			t.Fatalf("create %s: %v", title, err)
+		}
+		verID, chunkID := "ver-1", "chunk-1"
+		msgs := make([]models.Message, 0, total)
+		cits := make([]models.MessageCitation, 0, total)
+		for i := 0; i < total; i++ {
+			msgID := fmt.Sprintf("%s-msg-%04d", conv.ID, i)
+			docID := "doc-unheld"
+			if i == total-1 && tailDocID != "" {
+				docID = tailDocID
+			}
+			msgs = append(msgs, models.Message{
+				ID: msgID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", ConversationID: conv.ID,
+				UserID: "user-a", RequestID: "req-" + msgID, Role: MessageRoleAssistant, Content: "ok",
+				Status: MessageStatusCompleted, CreatedAt: now, UpdatedAt: now,
+			})
+			cits = append(cits, models.MessageCitation{
+				ID: fmt.Sprintf("%s-cit-%04d", conv.ID, i), MessageID: msgID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+				DocumentID: docID, DocumentVersionID: &verID, ChunkID: &chunkID,
+				CitationIndex: 1, Rank: 1, CreatedAt: now,
+			})
+		}
+		if err := db.CreateInBatches(&msgs, 200).Error; err != nil {
+			t.Fatalf("seed msgs: %v", err)
+		}
+		if err := db.CreateInBatches(&cits, 200).Error; err != nil {
+			t.Fatalf("seed cits: %v", err)
+		}
+		return conv.ID
+	}
+
+	// 1. 550 messages (>500 batch boundary) with held citation on message #550 blocks deletion.
+	heldConvID := seedLargeConv("large-held", "doc-held-tail", 550)
+	if err := service.DeleteConversation(ctx, principal, heldConvID); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("DeleteConversation(550 msgs, held tail) = %v, want ErrLegalHoldActive", err)
+	}
+	var count int64
+	db.Model(&models.Message{}).Where("conversation_id = ?", heldConvID).Count(&count)
+	if count != 550 {
+		t.Fatalf("held 550-message conversation partially deleted: remaining=%d", count)
+	}
+
+	// 2. 550 unheld messages + citations are cleanly deleted across batches.
+	unheldConvID := seedLargeConv("large-unheld", "", 550)
+	if err := service.DeleteConversation(ctx, principal, unheldConvID); err != nil {
+		t.Fatalf("DeleteConversation(550 unheld msgs) = %v, want nil", err)
+	}
+	db.Model(&models.Message{}).Where("conversation_id = ?", unheldConvID).Count(&count)
+	if count != 0 {
+		t.Fatalf("unheld 550-message conversation left %d messages", count)
+	}
+	db.Model(&models.MessageCitation{}).Where("message_id LIKE ?", unheldConvID+"-%").Count(&count)
+	if count != 0 {
+		t.Fatalf("unheld 550-message conversation left %d citations", count)
+	}
+}
+
+func TestAnswerLeaseHeartbeatIntervalCapped(t *testing.T) {
+	cases := []struct {
+		leaseTTL time.Duration
+		want     time.Duration
+	}{
+		{300 * time.Second, 10 * time.Second},
+		{60 * time.Second, 10 * time.Second},
+		{30 * time.Second, 10 * time.Second},
+		{15 * time.Second, 5 * time.Second},
+		{150 * time.Millisecond, 50 * time.Millisecond},
+		{15 * time.Millisecond, 10 * time.Millisecond},
+		{0, 10 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		if got := answerLeaseHeartbeatInterval(tc.leaseTTL); got != tc.want {
+			t.Errorf("answerLeaseHeartbeatInterval(%v) = %v, want %v", tc.leaseTTL, got, tc.want)
+		}
+	}
+}
+
+func TestAtomicSweepStaleAndFailEmitContiguousTerminalEvents(t *testing.T) {
+	service, db, _, _ := newAsyncFixture(t, "unused")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	now := time.Now().UTC()
+
+	// 1. Atomic SweepStaleAnswers: marks stale running job FAILED and appends
+	//    EventError + EventComplete in one TX at contiguous sequences.
+	for _, reqID := range []string{"req-stale-atomic", "req-owned-atomic", "req-unclaimed-atomic"} {
+		if err := db.Create(&models.Message{
+			ID: "msg-" + reqID, ConversationID: "conv-1", TenantID: "tenant-a", UserID: "user-a",
+			RequestID: reqID, Role: MessageRoleUser, Content: "q", Status: MessageStatusCompleted, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed user message %s: %v", reqID, err)
+		}
+	}
+	expired := now.Add(-2 * time.Minute)
+	staleJob := models.AnswerJob{
+		ID: "job-stale-atomic", TenantID: "tenant-a", UserID: "user-a", ConversationID: "conv-1",
+		RequestID: "req-stale-atomic", Status: AnswerJobRunning, LeaseOwner: "dead-worker",
+		LeaseUntil: &expired, NextSequence: 2, CreatedAt: now.Add(-5 * time.Minute), UpdatedAt: now.Add(-3 * time.Minute),
+	}
+	if err := db.Create(&staleJob).Error; err != nil {
+		t.Fatalf("seed stale job: %v", err)
+	}
+	if err := db.Create(&models.StreamEvent{
+		RequestID: "req-stale-atomic", TenantID: "tenant-a", UserID: "user-a",
+		Sequence: 1, EventType: EventStatus, Payload: `{"state":"RECEIVED"}`, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed prior event 1: %v", err)
+	}
+	if err := db.Create(&models.StreamEvent{
+		RequestID: "req-stale-atomic", TenantID: "tenant-a", UserID: "user-a",
+		Sequence: 2, EventType: EventStatus, Payload: `{"state":"GENERATING"}`, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed prior event 2: %v", err)
+	}
+
+	swept, err := service.SweepStaleAnswers(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("SweepStaleAnswers: %v", err)
+	}
+	if swept != 1 {
+		t.Fatalf("swept = %d, want 1", swept)
+	}
+	var updatedJob models.AnswerJob
+	if err := db.First(&updatedJob, "id = ?", staleJob.ID).Error; err != nil {
+		t.Fatalf("load swept job: %v", err)
+	}
+	if updatedJob.Status != AnswerJobFailed || updatedJob.ErrorCode != CodeWorkerLost || updatedJob.LeaseOwner != "" || updatedJob.LeaseUntil != nil || updatedJob.NextSequence != 4 {
+		t.Fatalf("unexpected swept job state: %+v", updatedJob)
+	}
+	events, err := service.ReplayEvents(ctx, principal, "req-stale-atomic", 0)
+	if err != nil {
+		t.Fatalf("ReplayEvents(stale): %v", err)
+	}
+	if len(events) != 4 || events[2].Sequence != 3 || events[2].Type != EventError || events[3].Sequence != 4 || events[3].Type != EventComplete {
+		t.Fatalf("stale sweep terminal events not contiguous: %+v", events)
+	}
+	if events[3].Data["status"] != AnswerFailed || events[3].Data["code"] != CodeWorkerLost {
+		t.Fatalf("unexpected stale complete payload: %+v", events[3].Data)
+	}
+
+	// Running SweepStaleAnswers again is idempotent (0 additional rows/events).
+	if again, err := service.SweepStaleAnswers(ctx, now, 100); err != nil || again != 0 {
+		t.Fatalf("second SweepStaleAnswers = %d, %v; want 0, nil", again, err)
+	}
+
+	// 2. Atomic failAnswerJob (owned) and failAnswerJobUnclaimed (non-terminal).
+	future := now.Add(time.Minute)
+	ownedJob := models.AnswerJob{
+		ID: "job-owned-atomic", TenantID: "tenant-a", UserID: "user-a", ConversationID: "conv-1",
+		RequestID: "req-owned-atomic", Status: AnswerJobRunning, LeaseOwner: "worker-1",
+		LeaseUntil: &future, NextSequence: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&ownedJob).Error; err != nil {
+		t.Fatalf("seed owned job: %v", err)
+	}
+	if err := service.failAnswerJob(ctx, &ownedJob, CodeModelError, errors.New("upstream boom")); err != nil {
+		t.Fatalf("failAnswerJob: %v", err)
+	}
+	// Duplicate call must be a no-op (zero extra terminal events).
+	if err := service.failAnswerJob(ctx, &ownedJob, CodeModelError, errors.New("second boom")); err != nil {
+		t.Fatalf("second failAnswerJob: %v", err)
+	}
+	ownedEvents, err := service.ReplayEvents(ctx, principal, "req-owned-atomic", 0)
+	if err != nil {
+		t.Fatalf("ReplayEvents(owned): %v", err)
+	}
+	if len(ownedEvents) != 2 || ownedEvents[0].Sequence != 2 || ownedEvents[0].Type != EventError || ownedEvents[1].Sequence != 3 || ownedEvents[1].Type != EventComplete {
+		t.Fatalf("owned atomic fail events = %+v, want [seq2=error, seq3=complete]", ownedEvents)
+	}
+
+	unclaimedJob := models.AnswerJob{
+		ID: "job-unclaimed-atomic", TenantID: "tenant-a", UserID: "user-a", ConversationID: "conv-1",
+		RequestID: "req-unclaimed-atomic", Status: AnswerJobQueued, NextSequence: 0, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&unclaimedJob).Error; err != nil {
+		t.Fatalf("seed unclaimed job: %v", err)
+	}
+	if err := service.failAnswerJobUnclaimed(ctx, &unclaimedJob, CodeForbidden, apperror.ErrForbidden); err != nil {
+		t.Fatalf("failAnswerJobUnclaimed: %v", err)
+	}
+	unclaimedEvents, err := service.ReplayEvents(ctx, principal, "req-unclaimed-atomic", 0)
+	if err != nil {
+		t.Fatalf("ReplayEvents(unclaimed): %v", err)
+	}
+	if len(unclaimedEvents) != 2 || unclaimedEvents[0].Sequence != 1 || unclaimedEvents[0].Type != EventError || unclaimedEvents[1].Sequence != 2 || unclaimedEvents[1].Type != EventComplete {
+		t.Fatalf("unclaimed atomic fail events = %+v, want [seq1=error, seq2=complete]", unclaimedEvents)
+	}
+}
+
+func TestAsyncOutputDLPSafetyAndRewrittenDeltaPersistence(t *testing.T) {
+	addr, stopBroker := startFakeCancelRedis(t)
+	defer stopBroker()
+
+	pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer pubClient.Close()
+	subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer subClient.Close()
+
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+
+	t.Run("active Output DLP never publishes raw Redis live deltas and persists masked DB deltas", func(t *testing.T) {
+		service, _, _, publisher := newAsyncFixture(t, "unused")
+		service.chat = &streamingFixtureChatter{
+			chunks: []string{"Contact phone ", "13800138000 ", "for policy details [1]."},
+		}
+		service.SetDLPGuard(policyAwareDLPGuard{
+			maskingOnlyDLPGuard: maskingOnlyDLPGuard{replaceFrom: "13800138000", replaceTo: "[REDACTED]"},
+			active:              true,
+		})
+		service.SetCancelClient(pubClient)
+
+		conv, err := service.CreateConversation(context.Background(), principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "async-dlp-active"})
+		if err != nil {
+			t.Fatalf("create conversation: %v", err)
+		}
+		prep, err := service.PrepareAnswer(context.Background(), principal, AskInput{
+			ConversationID: conv.ID, Query: "What is the phone?", RequestID: "req-async-dlp-active",
+		})
+		if err != nil {
+			t.Fatalf("PrepareAnswer: %v", err)
+		}
+
+		// Subscribe to ephemeral live deltas on another client.
+		apiSvc := &Service{}
+		apiSvc.SetCancelClient(subClient)
+		liveCtx, cancelLive := context.WithCancel(context.Background())
+		defer cancelLive()
+		liveCh, stopLive, ok := apiSvc.SubscribeLiveDeltas(liveCtx, principal.TenantID, prep.RequestID)
+		if !ok {
+			t.Fatal("expected SubscribeLiveDeltas to succeed")
+		}
+		defer stopLive()
+
+		if err := service.RunAnswer(context.Background(), publisher.tasks[0]); err != nil {
+			t.Fatalf("RunAnswer: %v", err)
+		}
+
+		// Drain briefly to guarantee ZERO unredacted tokens hit Redis Pub/Sub.
+		select {
+		case leaked := <-liveCh:
+			t.Fatalf("active Output DLP leaked live delta to Redis Pub/Sub: %q", leaked)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		events, err := service.ReplayEvents(context.Background(), principal, prep.RequestID, 0)
+		if err != nil {
+			t.Fatalf("ReplayEvents: %v", err)
+		}
+		var deltaText strings.Builder
+		var finalContent string
+		for _, ev := range events {
+			if ev.Type == EventDelta {
+				deltaText.WriteString(ev.Data["delta"].(string))
+			}
+			if ev.Type == EventAnswer {
+				finalContent, _ = ev.Data["content"].(string)
+			}
+		}
+		if deltaText.Len() == 0 {
+			t.Fatalf("expected persisted masked DB deltas when Output DLP active, got none (events=%+v)", events)
+		}
+		if strings.Contains(deltaText.String(), "13800138000") || !strings.Contains(deltaText.String(), "[REDACTED]") {
+			t.Fatalf("persisted DB deltas not masked: %q", deltaText.String())
+		}
+		if deltaText.String() != finalContent {
+			t.Fatalf("joined masked deltas = %q, want %q", deltaText.String(), finalContent)
+		}
+	})
+
+	t.Run("mid-flight Output DLP text rewrite persists chunked masked deltas instead of dropping all deltas", func(t *testing.T) {
+		service, _, _, publisher := newAsyncFixture(t, "unused")
+		service.chat = &streamingFixtureChatter{
+			chunks: []string{"Contact phone ", "13800138000 ", "for policy details [1]."},
+		}
+		// active:false simulates a policy toggled mid-generation so bufferedDeltas is
+		// populated and then ProcessOutput rewrites response.Text.
+		service.SetDLPGuard(policyAwareDLPGuard{
+			maskingOnlyDLPGuard: maskingOnlyDLPGuard{replaceFrom: "13800138000", replaceTo: "[REDACTED]"},
+			active:              false,
+		})
+
+		conv, err := service.CreateConversation(context.Background(), principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "async-dlp-rewrite"})
+		if err != nil {
+			t.Fatalf("create conversation: %v", err)
+		}
+		prep, err := service.PrepareAnswer(context.Background(), principal, AskInput{
+			ConversationID: conv.ID, Query: "What is the phone?", RequestID: "req-async-dlp-rewrite",
+		})
+		if err != nil {
+			t.Fatalf("PrepareAnswer: %v", err)
+		}
+		if err := service.RunAnswer(context.Background(), publisher.tasks[0]); err != nil {
+			t.Fatalf("RunAnswer: %v", err)
+		}
+
+		events, err := service.ReplayEvents(context.Background(), principal, prep.RequestID, 0)
+		if err != nil {
+			t.Fatalf("ReplayEvents: %v", err)
+		}
+		var deltaText strings.Builder
+		for _, ev := range events {
+			if ev.Type == EventDelta {
+				deltaText.WriteString(ev.Data["delta"].(string))
+			}
+		}
+		want := "Contact phone [REDACTED] for policy details [1]."
+		if deltaText.String() != want {
+			t.Fatalf("rewritten DB deltas = %q, want %q (must not drop all deltas on DLP rewrite)", deltaText.String(), want)
+		}
+	})
+}
+
+func TestRequeueFailedAsyncJobReturnsStartAfterSequencePastStaleTerminalEvents(t *testing.T) {
+	service, db, _, publisher := newAsyncFixture(t, "Recovered answer [1].")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+
+	conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "requeue-seq"})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	// Attempt 1: PrepareAnswer emits 3 pre-flight status events (next_sequence = 3).
+	prep1, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-requeue-seq",
+	})
+	if err != nil || prep1.StartAfterSequence != 0 {
+		t.Fatalf("Attempt 1 PrepareAnswer = (%+v, %v), want StartAfterSequence=0", prep1, err)
+	}
+	if len(publisher.tasks) != 1 {
+		t.Fatalf("expected 1 published task, got %d", len(publisher.tasks))
+	}
+
+	// Simulate worker lease expiry -> SweepStaleAnswers atomically fails job and
+	// appends EventError (seq 4) + EventComplete (seq 5), setting next_sequence = 5.
+	expired := time.Now().Add(-time.Minute)
+	if err := db.Model(&models.AnswerJob{}).Where("id = ?", publisher.tasks[0].JobID).Updates(map[string]any{
+		"status": AnswerJobRunning, "lease_owner": "dead-worker", "lease_until": &expired,
+	}).Error; err != nil {
+		t.Fatalf("simulate expired lease: %v", err)
+	}
+	if swept, err := service.SweepStaleAnswers(ctx, time.Now(), 10); err != nil || swept != 1 {
+		t.Fatalf("SweepStaleAnswers = (%d, %v), want (1, nil)", swept, err)
+	}
+
+	// Retry with same requestID -> PrepareAnswer requeues job and returns StartAfterSequence=5!
+	prep2, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-requeue-seq",
+	})
+	if err != nil {
+		t.Fatalf("Attempt 2 PrepareAnswer: %v", err)
+	}
+	if prep2.Existing != nil || prep2.StartAfterSequence != 5 {
+		t.Fatalf("Attempt 2 PrepareAnswer = %+v, want StartAfterSequence=5", prep2)
+	}
+
+	// A concurrent retry joining while Attempt 2 is QUEUED also gets StartAfterSequence=5!
+	prepJoin, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-requeue-seq",
+	})
+	if err != nil || prepJoin.StartAfterSequence != 5 {
+		t.Fatalf("Concurrent join PrepareAnswer = (%+v, %v), want StartAfterSequence=5", prepJoin, err)
+	}
+
+	// Run Attempt 2 -> emits new events starting at sequence 6!
+	if err := service.RunAnswer(ctx, publisher.tasks[1]); err != nil {
+		t.Fatalf("Attempt 2 RunAnswer: %v", err)
+	}
+	afterEvents, err := service.ReplayEvents(ctx, principal, "req-requeue-seq", prep2.StartAfterSequence)
+	if err != nil {
+		t.Fatalf("ReplayEvents(after=%d): %v", prep2.StartAfterSequence, err)
+	}
+	if len(afterEvents) == 0 {
+		t.Fatal("expected Attempt 2 events after StartAfterSequence")
+	}
+	for _, ev := range afterEvents {
+		if ev.Type == EventError {
+			t.Fatalf("Attempt 2 replay after StartAfterSequence leaked Attempt 1 EventError: %+v", ev)
+		}
+	}
+	last := afterEvents[len(afterEvents)-1]
+	if last.Type != EventComplete || last.Data["status"] != AnswerCompleted {
+		t.Fatalf("Attempt 2 terminal event = %+v, want COMPLETED", last)
+	}
+}
+
+func TestFailedAnswerStreamEventsSanitizeRawInternalErrors(t *testing.T) {
+	service, db, _, _ := newAsyncFixture(t, "unused")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	now := time.Now().UTC()
+	future := now.Add(time.Minute)
+	rawSecretErr := "dial tcp 10.0.1.5:6379: connection refused postgres://admin:topsecret@10.0.1.9/prod"
+
+	for _, tc := range []struct {
+		name    string
+		job     models.AnswerJob
+		trigger func(job *models.AnswerJob) error
+		code    string
+	}{
+		{
+			name: "failAnswerJob_owned",
+			job: models.AnswerJob{
+				ID: "job-san-owned", TenantID: "tenant-a", UserID: "user-a", ConversationID: "conv-1",
+				RequestID: "req-san-owned", Status: AnswerJobRunning, LeaseOwner: "w1", LeaseUntil: &future,
+				CreatedAt: now, UpdatedAt: now,
+			},
+			trigger: func(job *models.AnswerJob) error {
+				return service.failAnswerJob(ctx, job, CodeModelError, errors.New(rawSecretErr))
+			},
+			code: CodeModelError,
+		},
+		{
+			name: "failAnswerJobUnclaimed",
+			job: models.AnswerJob{
+				ID: "job-san-unclaimed", TenantID: "tenant-a", UserID: "user-a", ConversationID: "conv-1",
+				RequestID: "req-san-unclaimed", Status: AnswerJobQueued, CreatedAt: now, UpdatedAt: now,
+			},
+			trigger: func(job *models.AnswerJob) error {
+				return service.failAnswerJobUnclaimed(ctx, job, CodeQueueUnavailable, errors.New(rawSecretErr))
+			},
+			code: CodeQueueUnavailable,
+		},
+		{
+			name: "FailAnswerJob_retry_exhausted",
+			job: models.AnswerJob{
+				ID: "job-san-exhausted", TenantID: "tenant-a", UserID: "user-a", ConversationID: "conv-1",
+				RequestID: "req-san-exhausted", Status: AnswerJobQueued, CreatedAt: now, UpdatedAt: now,
+			},
+			trigger: func(job *models.AnswerJob) error {
+				return service.FailAnswerJob(ctx, job.ID, CodeWorkerError, rawSecretErr)
+			},
+			code: CodeWorkerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.Create(&models.Message{
+				ID: "msg-" + tc.job.RequestID, ConversationID: "conv-1", TenantID: "tenant-a", UserID: "user-a",
+				RequestID: tc.job.RequestID, Role: MessageRoleUser, Content: "q", Status: MessageStatusCompleted,
+				CreatedAt: now, UpdatedAt: now,
+			}).Error; err != nil {
+				t.Fatalf("seed message: %v", err)
+			}
+			if err := db.Create(&tc.job).Error; err != nil {
+				t.Fatalf("seed job: %v", err)
+			}
+			if err := tc.trigger(&tc.job); err != nil {
+				t.Fatalf("trigger: %v", err)
+			}
+			events, err := service.ReplayEvents(ctx, principal, tc.job.RequestID, 0)
+			if err != nil {
+				t.Fatalf("ReplayEvents: %v", err)
+			}
+			if len(events) < 2 || events[0].Type != EventError {
+				t.Fatalf("expected EventError, got %+v", events)
+			}
+			msg, _ := events[0].Data["message"].(string)
+			for _, leak := range []string{"10.0.1.5", "6379", "topsecret", "postgres://", "connection refused"} {
+				if strings.Contains(msg, leak) {
+					t.Fatalf("stream_events EventError.message leaked %q: %q", leak, msg)
+				}
+			}
+			want := sanitizedAnswerErrorMessage(tc.code)
+			if msg != want {
+				t.Fatalf("EventError.message = %q, want %q", msg, want)
+			}
+		})
 	}
 }

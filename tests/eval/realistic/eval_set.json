@@ -365,7 +365,7 @@
       "language": "zh",
       "difficulty": "hard",
       "tags": ["adversarial_near_miss", "unrigged_refusal"],
-      "question": "星穹云科（AetherCloud）董事会已经批准的 2025 年度每股现金分红金额和股票回购预算总额分别是多少？",
+      "question": "星穹云科（AetherCloud）2025 年第三季度的研发费用（R&D Expense）总额以及截至 2025 年 9 月 30 日的全球全职员工总数分别是多少？",
       "expectRefusal": true,
       "expectNoCitations": true
     },

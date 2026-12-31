@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -141,14 +142,32 @@ type ChatResponse struct {
 	CompletionTokens int
 }
 
-// RenderContext formats the evidence block list for a model prompt. Each block
-// is delimited so document text cannot be confused with instructions.
-func RenderContext(item EvidenceItem) string {
-	heading := strings.TrimSpace(item.HeadingPath)
-	if heading == "" {
-		return fmt.Sprintf("[%d] %s", item.Index, item.Text)
+// delimiterTagPattern matches prompt-template structural delimiter tags such as
+// <evidence>, </evidence>, <user_question>, and </user_question> (case-
+// insensitively, including optional whitespace or attributes) so untrusted
+// document chunks cannot break out of the <evidence> container.
+var delimiterTagPattern = regexp.MustCompile(`(?i)<\s*/?\s*(?:evidence|user_question)(?:[\s/][^>]*)?>`)
+
+func neutralizeDelimiterTags(text string) string {
+	if !strings.ContainsAny(text, "<>") {
+		return text
 	}
-	return fmt.Sprintf("[%d] (%s) %s", item.Index, heading, item.Text)
+	return delimiterTagPattern.ReplaceAllStringFunc(text, func(tag string) string {
+		return "&lt;" + tag[1:len(tag)-1] + "&gt;"
+	})
+}
+
+// RenderContext formats the evidence block list for a model prompt. Each block
+// is delimited so document text cannot be confused with instructions, and
+// structural delimiter breakout tags inside rendered content are neutralized
+// without mutating the underlying EvidenceItem.
+func RenderContext(item EvidenceItem) string {
+	heading := neutralizeDelimiterTags(strings.TrimSpace(item.HeadingPath))
+	body := neutralizeDelimiterTags(item.Text)
+	if heading == "" {
+		return fmt.Sprintf("[%d] %s", item.Index, body)
+	}
+	return fmt.Sprintf("[%d] (%s) %s", item.Index, heading, body)
 }
 
 // ApplyContextTemplate fills the injected context template in a single pass so
@@ -161,6 +180,6 @@ func ApplyContextTemplate(template, query string, evidence []EvidenceItem) strin
 	}
 	return strings.NewReplacer(
 		"{{evidence}}", strings.Join(blocks, "\n\n"),
-		"{{query}}", query,
+		"{{query}}", neutralizeDelimiterTags(query),
 	).Replace(template)
 }

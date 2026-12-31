@@ -37,6 +37,7 @@ type RemoteChatter struct {
 	healthURL      string
 	supportsTools  bool
 	supportsVision bool
+	visionModels   map[string]struct{}
 	client         *http.Client
 	streamClient   *http.Client
 	guard          *resilience.Guard
@@ -61,6 +62,10 @@ type RemoteChatterOptions struct {
 	// SupportsVision declares the model accepts image parts. Nil means false:
 	// OCR must never assume an endpoint renders images.
 	SupportsVision *bool
+	// VisionModels lists additional model names served by this endpoint that
+	// accept image parts (for example OCR_VISION_MODEL sharing CHAT_BASE_URL)
+	// without declaring vision support on the default text chat model.
+	VisionModels []string
 	// HTTPClient optionally supplies an egress-guarded HTTP client. Nil uses
 	// egress.DefaultGuard() when configured, otherwise a plain http.Client.
 	HTTPClient *http.Client
@@ -96,6 +101,15 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 	if opts.SupportsVision != nil {
 		supportsVision = *opts.SupportsVision
 	}
+	var visionModels map[string]struct{}
+	for _, vm := range opts.VisionModels {
+		if trimmed := strings.TrimSpace(vm); trimmed != "" {
+			if visionModels == nil {
+				visionModels = make(map[string]struct{}, len(opts.VisionModels))
+			}
+			visionModels[trimmed] = struct{}{}
+		}
+	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		if guard := egress.DefaultGuard(); guard != nil {
@@ -119,6 +133,7 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 		healthURL:      healthURL,
 		supportsTools:  supportsTools,
 		supportsVision: supportsVision,
+		visionModels:   visionModels,
 		client:         httpClient,
 		streamClient:   streamClient,
 		guard:          guard,
@@ -241,7 +256,17 @@ func (c *RemoteChatter) SupportsToolCalls(context.Context, string) bool { return
 func (c *RemoteChatter) SupportsVision() bool { return c.supportsVision }
 
 // SupportsVisionModel implements the per-model resolver for routing adapters.
-func (c *RemoteChatter) SupportsVisionModel(context.Context, string) bool { return c.supportsVision }
+func (c *RemoteChatter) SupportsVisionModel(_ context.Context, modelName string) bool {
+	if c.supportsVision {
+		return true
+	}
+	name := strings.TrimSpace(modelName)
+	if name == "" {
+		name = c.model
+	}
+	_, ok := c.visionModels[name]
+	return ok
+}
 
 // Probe reports provider reachability for the model catalog. The catalog caches
 // the result, so this runs at most once per health TTL.
@@ -391,7 +416,7 @@ func (c *RemoteChatter) Complete(ctx context.Context, request model.ChatRequest)
 	if len(request.Tools) > 0 && !c.supportsTools {
 		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrToolsUnsupported, modelName)
 	}
-	if len(request.Images) > 0 && !c.supportsVision {
+	if len(request.Images) > 0 && !c.SupportsVisionModel(ctx, modelName) {
 		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrVisionUnsupported, modelName)
 	}
 	body, err := c.marshalChatRequest(ctx, request, modelName, maxTokens, false, false)
@@ -488,7 +513,7 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 		}
 		span.End()
 	}()
-	if len(request.Images) > 0 && !c.supportsVision {
+	if len(request.Images) > 0 && !c.SupportsVisionModel(ctx, modelName) {
 		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrVisionUnsupported, modelName)
 	}
 	resp, streamErr := c.streamCompleteOnce(ctx, request, modelName, maxTokens, true, onDelta)

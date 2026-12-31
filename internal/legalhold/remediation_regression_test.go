@@ -19,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/gorm"
 )
 
 func TestCheckObjectPrefixDeletionBlocksCanonicalDocumentKBAndTenantPrefixes(t *testing.T) {
@@ -770,5 +771,233 @@ func TestDownloadTokenSurvivesKeyRotationAndExportBundleSizeCapEnforced(t *testi
 	}
 	if _, err := capped.writeStream("c.bin", bytes.NewReader(bytes.Repeat([]byte("c"), 40))); !errors.Is(err, ErrExportBundleTooLarge) {
 		t.Fatalf("writeStream over cap = %v, want ErrExportBundleTooLarge", err)
+	}
+}
+
+func TestLegalHoldRetentionHasTableReusesContextTxOnSingleConnPool(t *testing.T) {
+	f := newHoldFixture(t)
+	sqlDB, err := f.db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+	if _, err := f.service.CreateHold(ctx, ownerA, CreateHoldInput{
+		ScopeType:  ScopeDocument,
+		ScopeID:    "doc-a1",
+		CaseNumber: "CASE-TX-1",
+		Reason:     "Verify cold hasTable reuses WithTx",
+		Custodian:  "owner-a",
+	}); err != nil {
+		t.Fatalf("CreateHold: %v", err)
+	}
+
+	// Build a fresh service with cold atomic table-existence caches so every
+	// hasTable check executes Migrator().HasTable inside the active WithTx.
+	coldSvc := NewService(f.db, f.authz, f.objects, f.pub, Options{})
+	coldSvc.now = func() time.Time { return f.now }
+
+	txCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := tenantdb.InTx(txCtx, f.db, "tenant-a", func(tx *gorm.DB) error {
+		inTxCtx := tenantdb.WithTx(txCtx, tx)
+		if _, _, err := coldSvc.ResolveRetention(inTxCtx, "tenant-a", "kb-a"); err != nil {
+			return fmt.Errorf("ResolveRetention: %w", err)
+		}
+		match, err := coldSvc.CheckDocumentHold(inTxCtx, "tenant-a", "kb-a", "doc-a1", nil)
+		if err != nil || match == nil {
+			return fmt.Errorf("CheckDocumentHold = (%+v, %v), want active hold", match, err)
+		}
+		held, err := coldSvc.BatchHeldDocumentIDs(inTxCtx, "tenant-a", []models.Document{{ID: "doc-a1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a"}})
+		if err != nil || len(held) != 1 {
+			return fmt.Errorf("BatchHeldDocumentIDs = (%+v, %v), want 1 held", held, err)
+		}
+		kbMatch, err := coldSvc.CheckKnowledgeBaseHold(inTxCtx, "tenant-a", "kb-a")
+		if err != nil || kbMatch == nil {
+			return fmt.Errorf("CheckKnowledgeBaseHold = (%+v, %v), want active hold", kbMatch, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("cold hasTable inside single-conn InTx failed: %v", err)
+	}
+}
+
+func TestObjectGuardBlocksTablehouseKeysTableAssetsCanonicalNonVersionKeysAndAuditsOverwrite(t *testing.T) {
+	f := newHoldFixture(t)
+	if err := f.db.AutoMigrate(&models.TableAsset{}); err != nil {
+		t.Fatalf("migrate table_assets: %v", err)
+	}
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	if _, err := f.service.CreateHold(ctx, ownerA, CreateHoldInput{
+		ScopeType:  ScopeDocument,
+		ScopeID:    "doc-a1",
+		CaseNumber: "CASE-GUARD-P1",
+		Reason:     "Protect tablehouse parquet, table assets, and canonical artifacts",
+		Custodian:  "owner-a",
+	}); err != nil {
+		t.Fatalf("CreateHold: %v", err)
+	}
+
+	// Seed a non-canonical TableAsset storage_uri pointing at held doc-a1.
+	legacyParquetKey := "legacy-tables/sheet-a1.parquet"
+	if err := f.db.Create(&models.TableAsset{
+		ID: "ta-a1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a1", DocumentVersionID: "ver-a1-v1",
+		Sheet: "Sheet1", StorageURI: legacyParquetKey, StorageFormat: "parquet",
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed table asset: %v", err)
+	}
+
+	guarded := NewGuardedObjectStore(f.objects, f.service)
+
+	// Seed objects so overwrite attempts trigger objectExists == true.
+	heldKeys := []string{
+		"tablehouse/tenant=tenant-a/kb=kb-a/doc=doc-a1/ver=ver-a1-v1/sheet1.parquet",
+		"tablehouse/tenant=tenant-a/kb=kb-a/doc=doc-a1/sheet1.parquet",
+		"tablehouse/tenant=tenant-a/kb=kb-a/summary.parquet",
+		"tablehouse/tenant=tenant-a/manifest.json",
+		"tenants/tenant-a/knowledge-bases/kb-a/documents/doc-a1/meta.json",
+		"tenants/tenant-a/documents/doc-a1/raw.bin",
+		"tenants/tenant-a/knowledge-bases/kb-a/catalog.json",
+		legacyParquetKey,
+	}
+	for _, key := range heldKeys {
+		if err := f.objects.Put(ctx, key, []byte("PRESERVED"), "application/octet-stream"); err != nil {
+			t.Fatalf("seed %q: %v", key, err)
+		}
+	}
+
+	// Under RLSModeEnforce without ctx tenant, structured tablehouse and canonical keys still block!
+	prevMode := tenantdb.CurrentRLSMode()
+	if err := tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce)); err != nil {
+		t.Fatalf("ConfigureRLSMode: %v", err)
+	}
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	for _, key := range heldKeys[:len(heldKeys)-1] {
+		if err := guarded.Delete(ctx, key); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("Delete(%q) = %v, want ErrLegalHoldActive", key, err)
+		}
+		if err := guarded.Put(ctx, key, []byte("TAMPERED"), "application/octet-stream"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("Put overwrite(%q) = %v, want ErrLegalHoldActive", key, err)
+		}
+	}
+
+	// Non-canonical TableAsset fallback lookup blocks Delete and Put overwrite with tenant context.
+	tenantACtx := tenantdb.WithTenant(ctx, "tenant-a")
+	if err := guarded.Delete(tenantACtx, legacyParquetKey); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Delete(%q) = %v, want ErrLegalHoldActive", legacyParquetKey, err)
+	}
+	if err := guarded.Put(tenantACtx, legacyParquetKey, []byte("TAMPERED"), "application/octet-stream"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Put overwrite(%q) = %v, want ErrLegalHoldActive", legacyParquetKey, err)
+	}
+
+	// Staging keys under tmp/ and uploads/ remain allowed without traversal.
+	for _, stagingKey := range []string{
+		"tenants/tenant-a/uploads/sess-1/part1",
+		"tenants/tenant-a/tmp/scratch.bin",
+	} {
+		if err := f.objects.Put(ctx, stagingKey, []byte("tmp"), "application/octet-stream"); err != nil {
+			t.Fatalf("seed staging %q: %v", stagingKey, err)
+		}
+		if err := guarded.Put(ctx, stagingKey, []byte("tmp2"), "application/octet-stream"); err != nil {
+			t.Fatalf("overwrite staging %q = %v, want nil", stagingKey, err)
+		}
+		if err := guarded.Delete(ctx, stagingKey); err != nil {
+			t.Fatalf("delete staging %q = %v, want nil", stagingKey, err)
+		}
+	}
+	// Traversal out of staging into held doc must be blocked.
+	if err := guarded.Delete(ctx, "tenants/tenant-a/uploads/../knowledge-bases/kb-a/documents/doc-a1/meta.json"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("staging traversal Delete = %v, want ErrLegalHoldActive", err)
+	}
+
+	// Verify audit logs distinguish delete_object vs overwrite_object actions.
+	var deleteAudits, overwriteAudits int64
+	if err := f.db.Model(&models.AuditLog{}).Where("tenant_id = ? AND action = ? AND allowed = ?", "tenant-a", "delete_object", false).Count(&deleteAudits).Error; err != nil {
+		t.Fatalf("count delete_object audits: %v", err)
+	}
+	if err := f.db.Model(&models.AuditLog{}).Where("tenant_id = ? AND action = ? AND allowed = ?", "tenant-a", "overwrite_object", false).Count(&overwriteAudits).Error; err != nil {
+		t.Fatalf("count overwrite_object audits: %v", err)
+	}
+	if deleteAudits == 0 || overwriteAudits == 0 {
+		t.Fatalf("expected both delete_object (%d) and overwrite_object (%d) blocked audits", deleteAudits, overwriteAudits)
+	}
+}
+
+func TestObjectGuardFailClosedEmptyPrefixNonGreedyPatternsTraversalAndTableAssetParentPrefix(t *testing.T) {
+	f := newHoldFixture(t)
+	if err := f.db.AutoMigrate(&models.TableAsset{}); err != nil {
+		t.Fatalf("migrate table_assets: %v", err)
+	}
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	if _, err := f.service.CreateHold(ctx, ownerA, CreateHoldInput{
+		ScopeType:  ScopeDocument,
+		ScopeID:    "doc-a1",
+		CaseNumber: "CASE-GUARD-EDGE",
+		Reason:     "Verify prefix fail-closed, non-greedy patterns, traversal, and TableAsset parent prefix",
+		Custodian:  "owner-a",
+	}); err != nil {
+		t.Fatalf("CreateHold: %v", err)
+	}
+
+	// Seed TableAsset stored with an s3:// bucket + parent directory URI.
+	if err := f.db.Create(&models.TableAsset{
+		ID: "ta-dir-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a1", DocumentVersionID: "ver-a1-v1",
+		Sheet: "Sheet1", StorageURI: "s3://analytics-bucket/legacy-ds/held-dir/",
+		StorageFormat: "parquet", CreatedAt: f.now, UpdatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed directory table asset: %v", err)
+	}
+
+	guarded := NewGuardedObjectStore(f.objects, f.service)
+
+	// 1. Empty and whitespace-only prefixes MUST fail closed with ErrLegalHoldActive.
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		if err := guarded.DeletePrefix(ctx, blank); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("DeletePrefix(%q) = %v, want ErrLegalHoldActive", blank, err)
+		}
+	}
+
+	// 2. Non-greedy regex quantifiers must match the OUTER held tenant/kb/doc,
+	//    never skipping past it to a spoofed inner unheld tenant/kb/doc.
+	spoofedKeys := []string{
+		"tablehouse/tenant=tenant-a/kb=kb-a/doc=doc-a1/tenant=tenant-b/kb=kb-b/doc=doc-b1/part.parquet",
+		"tenants/tenant-a/documents/doc-a1/documents/doc-b1/part.pdf",
+	}
+	for _, key := range spoofedKeys {
+		if err := guarded.Delete(ctx, key); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("Delete(%q) = %v, want ErrLegalHoldActive", key, err)
+		}
+	}
+
+	// 3. DeletePrefix with path traversal segments MUST fail closed (never treated as staging).
+	for _, badPrefix := range []string{
+		"tenants/tenant-a/uploads/../knowledge-bases/kb-a/",
+		"tenants/tenant-a/tmp/../",
+		"tablehouse/tenant=tenant-a/../",
+	} {
+		if err := guarded.DeletePrefix(ctx, badPrefix); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("DeletePrefix(%q) = %v, want ErrLegalHoldActive", badPrefix, err)
+		}
+	}
+
+	// 4. TableAsset fallback lookup matches parent-directory & s3:// scheme variants.
+	tenantACtx := tenantdb.WithTenant(ctx, "tenant-a")
+	for _, childKey := range []string{
+		"legacy-ds/held-dir/part-000.parquet",
+		"s3://analytics-bucket/legacy-ds/held-dir/part-000.parquet",
+	} {
+		if err := guarded.Delete(tenantACtx, childKey); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("Delete(%q) with parent-prefix TableAsset = %v, want ErrLegalHoldActive", childKey, err)
+		}
 	}
 }

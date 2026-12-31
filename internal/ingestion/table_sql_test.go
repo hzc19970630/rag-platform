@@ -2,11 +2,13 @@ package ingestion
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 )
 
 type scriptedChatter struct {
@@ -230,5 +232,103 @@ func TestAskTableSQLGroupByDateRangeAndPagination(t *testing.T) {
 	// Ensure no redundant standalone COUNT(*) call (1 pre-count + 1 grouped query = 2 total calls).
 	if len(reader.calls) != 2 {
 		t.Fatalf("expected 2 SQL calls (estimated count + grouped query), got %d: %v", len(reader.calls), reader.calls)
+	}
+}
+
+type trackingTableSQLGovernance struct {
+	checkedReqIDs  []string
+	recordedReqIDs []string
+	releasedReqIDs []string
+}
+
+func (g *trackingTableSQLGovernance) ResolveChatChain(context.Context, string, string) (modelregistry.ChatRoutePlan, error) {
+	return modelregistry.ChatRoutePlan{Primary: "fake", Candidates: []string{"fake"}}, nil
+}
+func (g *trackingTableSQLGovernance) CheckBudget(_ context.Context, _, _, _, requestID, _ string) (modelregistry.BudgetCheckResult, error) {
+	g.checkedReqIDs = append(g.checkedReqIDs, requestID)
+	return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: requestID}, nil
+}
+func (g *trackingTableSQLGovernance) RecordUsage(_ context.Context, input modelregistry.UsageRecordInput) error {
+	g.recordedReqIDs = append(g.recordedReqIDs, input.RequestID)
+	return nil
+}
+func (g *trackingTableSQLGovernance) RecordFallbackAudit(context.Context, string, string, string, string, string, string, string, string) {
+}
+func (g *trackingTableSQLGovernance) ReleaseBudgetReservation(_ context.Context, _, _, requestID string) {
+	g.releasedReqIDs = append(g.releasedReqIDs, requestID)
+}
+
+func TestAskTableSQLSynthesizesRequestIDAndReleasesReservationOnFallback(t *testing.T) {
+	gov := &trackingTableSQLGovernance{}
+	chatter := &scriptedChatter{err: errors.New("llm failed")}
+	service, _ := newTableAskFixture(t)
+	service.SetTableAskSQLOptions(TableAskSQLOptions{
+		Chat:       chatter,
+		Governance: gov,
+		RenderPrompt: func(schema, question string) (string, error) {
+			return schema + question, nil
+		},
+		MinConfidence: 0.7, MaxRows: 50, Timeout: 5 * time.Second,
+	})
+
+	principal := ownerPrincipal()
+	principal.RequestID = "" // empty requestID must synthesize non-empty ID and release on error/fallback!
+	res, err := service.AskTableSQL(context.Background(), principal, "kb-a", TableAskSQLInput{
+		Question: "各订单的数量总和是多少", AssetID: "asset-orders", Preview: true,
+	})
+	if err != nil || !res.Fallback || res.FallbackReason != "model_error" {
+		t.Fatalf("expected fallback on model error, got res=%+v err=%v", res, err)
+	}
+	if len(gov.checkedReqIDs) != 1 || strings.TrimSpace(gov.checkedReqIDs[0]) == "" {
+		t.Fatalf("expected synthesized non-empty reqID, got %v", gov.checkedReqIDs)
+	}
+	if len(gov.releasedReqIDs) != 1 || gov.releasedReqIDs[0] != gov.checkedReqIDs[0] {
+		t.Fatalf("expected reservation released on fallback: checked=%v released=%v", gov.checkedReqIDs, gov.releasedReqIDs)
+	}
+	if len(gov.recordedReqIDs) != 0 {
+		t.Fatalf("failed model call must not record usage, got %v", gov.recordedReqIDs)
+	}
+
+	// Non-empty parent chat RequestID must NEVER be reused raw (which would overwrite
+	// and prematurely release the parent chat reservation), and repeated calls in the
+	// same turn must get distinct sub-request IDs.
+	gov2 := &trackingTableSQLGovernance{}
+	okChatter := &scriptedChatter{
+		reply: `{"operation":"sum","column":"数量","confidence":0.95}`,
+	}
+	service2, _ := newTableSQLFixture(t, okChatter)
+	service2.SetTableAskSQLOptions(TableAskSQLOptions{
+		Chat:       okChatter,
+		Governance: gov2,
+		RenderPrompt: func(schema, question string) (string, error) {
+			return schema + question, nil
+		},
+		MinConfidence: 0.7, MaxRows: 50, Timeout: 5 * time.Second,
+	})
+	pWithParent := ownerPrincipal()
+	pWithParent.RequestID = "chat-turn-req-42"
+	for i := 0; i < 2; i++ {
+		if _, err := service2.AskTableSQL(context.Background(), pWithParent, "kb-a", TableAskSQLInput{
+			Question: "数量总和是多少", AssetID: "asset-orders", Preview: true,
+		}); err != nil {
+			t.Fatalf("AskTableSQL call %d: %v", i+1, err)
+		}
+	}
+	if len(gov2.checkedReqIDs) != 2 || len(gov2.recordedReqIDs) != 2 {
+		t.Fatalf("expected 2 checked & recorded sub-requests, got checked=%v recorded=%v", gov2.checkedReqIDs, gov2.recordedReqIDs)
+	}
+	for i, id := range gov2.checkedReqIDs {
+		if id == pWithParent.RequestID {
+			t.Fatalf("call %d reused bare parent chat RequestID %q", i+1, id)
+		}
+		if !strings.HasPrefix(id, pWithParent.RequestID+":table_sql:") {
+			t.Fatalf("call %d reqID %q must be isolated under %q:table_sql:*", i+1, id, pWithParent.RequestID)
+		}
+		if gov2.recordedReqIDs[i] != id {
+			t.Fatalf("call %d recorded reqID %q != checked reqID %q", i+1, gov2.recordedReqIDs[i], id)
+		}
+	}
+	if gov2.checkedReqIDs[0] == gov2.checkedReqIDs[1] {
+		t.Fatalf("two table_sql calls in the same turn collided on reqID %q", gov2.checkedReqIDs[0])
 	}
 }

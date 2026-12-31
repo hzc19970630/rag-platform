@@ -176,7 +176,7 @@ func (r *Registry) ListCatalog(ctx context.Context, tenantID string) ([]CatalogM
 				Provider: entry.Provider, Model: entry.Name, DisplayName: entry.Name,
 				Capability: capability, Version: entry.Version, Dimension: entry.Dimension, Source: "deployment", Enabled: true,
 				SupportsTools:           capability == model.CapabilityChat,
-				SupportsVision:          false,
+				SupportsVision:          entry.SupportsVision && capability == model.CapabilityChat,
 				InputCostPerMillionUSD:  entry.InputCostPerMillionUSD,
 				OutputCostPerMillionUSD: entry.OutputCostPerMillionUSD,
 			})

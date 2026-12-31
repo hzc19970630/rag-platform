@@ -2,10 +2,12 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
@@ -136,5 +138,116 @@ func TestEmbeddingRouterCacheRetainsHotTenantsOnEviction(t *testing.T) {
 	}
 	if firstAgain != first {
 		t.Fatal("hot tenant embedding adapter was unexpectedly evicted")
+	}
+}
+
+type governedSpaceResolver struct {
+	fakeSpaceResolver
+	budgetErr error
+	checked   []string
+	recorded  []modelregistry.UsageRecordInput
+	released  []string
+}
+
+func (g *governedSpaceResolver) CheckBudget(_ context.Context, _, _, operation, requestID, _ string) (modelregistry.BudgetCheckResult, error) {
+	g.checked = append(g.checked, operation+":"+requestID)
+	if g.budgetErr != nil {
+		return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusExceeded}, g.budgetErr
+	}
+	return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: requestID}, nil
+}
+
+func (g *governedSpaceResolver) RecordUsage(_ context.Context, input modelregistry.UsageRecordInput) error {
+	g.recorded = append(g.recorded, input)
+	return nil
+}
+
+func (g *governedSpaceResolver) ReleaseBudgetReservation(_ context.Context, _, _, requestID string) {
+	g.released = append(g.released, requestID)
+}
+
+type usageFakeEmbedder struct {
+	name          string
+	dimension     int
+	tokens        int
+	partialTokens int
+	err           error
+	calls         int
+}
+
+func (u *usageFakeEmbedder) Name() string   { return u.name }
+func (u *usageFakeEmbedder) Dimension() int { return u.dimension }
+func (u *usageFakeEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vecs, _, err := u.EmbedWithUsage(ctx, texts)
+	return vecs, err
+}
+func (u *usageFakeEmbedder) EmbedWithUsage(_ context.Context, texts []string) ([][]float32, int, error) {
+	u.calls++
+	if u.err != nil {
+		return nil, u.partialTokens, u.err
+	}
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = make([]float32, u.dimension)
+	}
+	return out, u.tokens, nil
+}
+
+func TestEmbeddingRouterMetersBudgetUsageAndReleasesOnError(t *testing.T) {
+	space := modelregistry.EmbeddingSpace{
+		Binding:    embedding.Binding{Model: "deploy-embed", Dimension: 4},
+		Deployment: true,
+	}
+
+	// 1. Success checks budget and records EmbedWithUsage prompt_tokens under operation="embedding".
+	gov := &governedSpaceResolver{fakeSpaceResolver: fakeSpaceResolver{space: space}}
+	inner := &usageFakeEmbedder{name: "deploy-embed", dimension: 4, tokens: 77}
+	router := newEmbeddingRouter(inner, gov, config.Config{Embedding: config.EmbeddingConfig{BatchSize: 16, TimeoutSec: 5}})
+	_, embedder, err := router.ResolveEmbedding(context.Background(), "tenant-1", "kb-1")
+	if err != nil {
+		t.Fatalf("ResolveEmbedding: %v", err)
+	}
+	vecs, err := embedder.Embed(context.Background(), []string{"hello world"})
+	if err != nil || len(vecs) != 1 {
+		t.Fatalf("Embed = (%v, %v)", vecs, err)
+	}
+	if len(gov.checked) != 1 || len(gov.recorded) != 1 || len(gov.released) != 0 {
+		t.Fatalf("unexpected governance counts: checked=%v recorded=%+v released=%v", gov.checked, gov.recorded, gov.released)
+	}
+	if gov.recorded[0].Operation != "embedding" || gov.recorded[0].PromptTokens != 77 || gov.recorded[0].Model != "deploy-embed" {
+		t.Fatalf("unexpected embedding usage record: %+v", gov.recorded[0])
+	}
+
+	// 2. Quota exceeded blocks before calling inner embedder.
+	gov.budgetErr = apperror.ErrQuotaExceeded
+	callsBefore := inner.calls
+	if _, err := embedder.Embed(context.Background(), []string{"blocked"}); !errors.Is(err, apperror.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+	}
+	if inner.calls != callsBefore {
+		t.Fatalf("inner embedder must not run when budget exceeded")
+	}
+
+	// 3. Inner embedder error with 0 partial tokens releases budget reservation.
+	gov.budgetErr = nil
+	inner.err = errors.New("provider 500")
+	inner.partialTokens = 0
+	if _, err := embedder.Embed(context.Background(), []string{"fail"}); err == nil {
+		t.Fatal("expected inner embedder error")
+	}
+	if len(gov.released) != 1 {
+		t.Fatalf("expected 1 release on embed error, got %v", gov.released)
+	}
+
+	// 4. Inner embedder error after earlier batches succeeded bills partial tokens instead of dropping them.
+	inner.partialTokens = 41
+	if _, err := embedder.Embed(context.Background(), []string{"batch-1", "batch-2"}); err == nil {
+		t.Fatal("expected partial-batch error")
+	}
+	if len(gov.recorded) != 2 || gov.recorded[1].PromptTokens != 41 {
+		t.Fatalf("expected partial tokens 41 recorded on multi-batch failure, got %+v", gov.recorded)
+	}
+	if len(gov.released) != 1 {
+		t.Fatalf("partial spend settled via RecordUsage must not double-release, got releases=%v", gov.released)
 	}
 }

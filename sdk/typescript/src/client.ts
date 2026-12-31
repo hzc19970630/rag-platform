@@ -254,13 +254,17 @@ export class RagClient {
     if (input.idempotencyKey) {
       extraHeaders["Idempotency-Key"] = input.idempotencyKey;
     }
-    const response = await this.fetchMultipart(
+    const { response, cleanup } = await this.fetchMultipart(
       `/knowledge-bases/${encodeURIComponent(input.knowledgeBaseId)}/documents`,
       form,
       extraHeaders,
       signal,
     );
-    return (await response.json()) as DocumentView;
+    try {
+      return (await response.json()) as DocumentView;
+    } finally {
+      cleanup();
+    }
   }
 
   async getDocumentStatus(documentId: string, signal?: AbortSignal): Promise<DocumentStatus> {
@@ -373,22 +377,44 @@ export class RagClient {
       if (complete) return false;
       const sequence =
         typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
-      if (event.type !== "error" && sequence > 0 && sequence <= lastSequence) {
-        return false;
-      }
-      if (sequence > lastSequence) lastSequence = sequence;
       if (event.type === "error") {
         const data =
           event.data !== null && typeof event.data === "object" && !Array.isArray(event.data)
             ? (event.data as Record<string, unknown>)
             : {};
-        const errorCode = typeof data.code === "string" ? data.code : "error";
+        const rawEvent = event as Record<string, unknown>;
+        const rawErr = rawEvent.error;
+        let topErrCode = "";
+        let topErrMsg = "";
+        if (typeof rawErr === "string" && rawErr) {
+          topErrCode = rawErr;
+        } else if (rawErr !== null && typeof rawErr === "object" && !Array.isArray(rawErr)) {
+          const errObj = rawErr as Record<string, unknown>;
+          if (typeof errObj.code === "string" && errObj.code) topErrCode = errObj.code;
+          else if (typeof errObj.type === "string" && errObj.type) topErrCode = errObj.type;
+          if (typeof errObj.message === "string") topErrMsg = errObj.message;
+        }
+        const errorCode =
+          (typeof data.code === "string" && data.code) ||
+          (typeof rawEvent.code === "string" && rawEvent.code) ||
+          topErrCode ||
+          "error";
+        const errorMessage =
+          (typeof data.message === "string" && data.message) ||
+          (typeof rawEvent.message === "string" && rawEvent.message) ||
+          topErrMsg ||
+          "";
         if (errorCode === "tail_timeout") {
+          if (sequence > lastSequence) lastSequence = sequence;
           tailTimeout = true;
           return false;
         }
-        throw new RagApiError(0, errorCode, typeof data.message === "string" ? data.message : "");
+        throw new RagApiError(0, errorCode, errorMessage);
       }
+      if (sequence > 0 && sequence <= lastSequence) {
+        return false;
+      }
+      if (sequence > lastSequence) lastSequence = sequence;
       if (event.type === "complete") {
         complete = true;
       }
@@ -410,6 +436,7 @@ export class RagClient {
       }
     } catch (err) {
       if (input.signal?.aborted) throw err;
+      if (lastSequence === 0 && isNonReachableFetchError(err)) throw err;
       if (isTerminalStreamApiError(err)) throw err;
       postError = err;
     }
@@ -435,6 +462,7 @@ export class RagClient {
           undefined,
           input.signal,
           replayHeaders,
+          { maxRetries: 0 },
         )) {
           if (process(event)) {
             yield event;
@@ -591,14 +619,18 @@ export class RagClient {
   // --- OpenAI-Compatible Facade ---
 
   async listOpenAIModels(signal?: AbortSignal): Promise<OpenAIModelList> {
-    const response = await this.fetchUrlWithRetry(
+    const { response, cleanup } = await this.fetchUrlWithRetry(
       "GET",
       `${this.openAIBaseUrl}/models`,
       "application/json",
       undefined,
       signal,
     );
-    return (await response.json()) as OpenAIModelList;
+    try {
+      return (await response.json()) as OpenAIModelList;
+    } finally {
+      cleanup();
+    }
   }
 
   async chatCompletions(
@@ -609,14 +641,18 @@ export class RagClient {
       throw new Error("use chatCompletionsStream() when stream is true");
     }
     const payload = { ...input, stream: false };
-    const response = await this.fetchUrlWithRetry(
+    const { response, cleanup } = await this.fetchUrlWithRetry(
       "POST",
       `${this.openAIBaseUrl}/chat/completions`,
       "application/json",
       payload,
       signal,
     );
-    return (await response.json()) as OpenAIChatCompletionResponse;
+    try {
+      return (await response.json()) as OpenAIChatCompletionResponse;
+    } finally {
+      cleanup();
+    }
   }
 
   async *chatCompletionsStream(
@@ -624,21 +660,34 @@ export class RagClient {
     signal?: AbortSignal,
   ): AsyncGenerator<OpenAIChatCompletionChunk, void, void> {
     const payload = { ...input, stream: true };
-    const response = await this.fetchUrlWithRetry(
+    const { response, cleanup } = await this.fetchUrlWithRetry(
       "POST",
       `${this.openAIBaseUrl}/chat/completions`,
       "text/event-stream",
       payload,
       signal,
     );
-    for await (const { block } of iterSseBlocks(response)) {
-      const parsed = parseOpenAISseBlock(block);
-      if (parsed === "DONE") {
-        return;
+    let sawDone = false;
+    try {
+      for await (const { block } of iterSseBlocks(response)) {
+        const parsed = parseOpenAISseBlock(block);
+        if (parsed === "DONE") {
+          sawDone = true;
+          return;
+        }
+        if (parsed) {
+          yield parsed;
+        }
       }
-      if (parsed) {
-        yield parsed;
+      if (!sawDone) {
+        throw new RagApiError(
+          0,
+          "stream_incomplete",
+          "OpenAI completion stream ended before [DONE]",
+        );
       }
+    } finally {
+      cleanup();
     }
   }
 
@@ -650,8 +699,12 @@ export class RagClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<T> {
-    const response = await this.fetchWithRetry(method, path, "application/json", body, signal);
-    return (await response.json()) as T;
+    const { response, cleanup } = await this.fetchWithRetry(method, path, "application/json", body, signal);
+    try {
+      return (await response.json()) as T;
+    } finally {
+      cleanup();
+    }
   }
 
   private async requestVoid(
@@ -660,8 +713,12 @@ export class RagClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<void> {
-    const response = await this.fetchWithRetry(method, path, "application/json", body, signal);
-    await response.body?.cancel().catch(() => {});
+    const { response, cleanup } = await this.fetchWithRetry(method, path, "application/json", body, signal);
+    try {
+      await response.body?.cancel().catch(() => {});
+    } finally {
+      cleanup();
+    }
   }
 
   private async fetchMultipart(
@@ -669,8 +726,9 @@ export class RagClient {
     form: FormData,
     extraHeaders: Record<string, string>,
     signal?: AbortSignal,
-  ): Promise<Response> {
+  ): Promise<{ response: Response; cleanup: () => void }> {
     const { signal: effectiveSignal, cleanup } = this.combinedSignal(signal);
+    let transferred = false;
     try {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${this.apiKey}`,
@@ -686,9 +744,12 @@ export class RagClient {
       if (!response.ok) {
         throw await toApiError(response);
       }
-      return response;
+      transferred = true;
+      return { response, cleanup };
     } finally {
-      cleanup();
+      if (!transferred) {
+        cleanup();
+      }
     }
   }
 
@@ -698,13 +759,26 @@ export class RagClient {
     body: unknown,
     signal?: AbortSignal,
     extraHeaders?: Record<string, string>,
+    options?: { maxRetries?: number },
   ): AsyncGenerator<StreamEvent, void, void> {
-    const response = await this.fetchWithRetry(method, path, "text/event-stream", body, signal, extraHeaders);
-    for await (const { block, terminated } of iterSseBlocks(response)) {
-      const event = parseSseBlock(block, terminated);
-      if (event) {
-        yield event;
+    const { response, cleanup } = await this.fetchWithRetry(
+      method,
+      path,
+      "text/event-stream",
+      body,
+      signal,
+      extraHeaders,
+      options,
+    );
+    try {
+      for await (const { block, terminated } of iterSseBlocks(response)) {
+        const event = parseSseBlock(block, terminated);
+        if (event) {
+          yield event;
+        }
       }
+    } finally {
+      cleanup();
     }
   }
 
@@ -727,8 +801,17 @@ export class RagClient {
     body: unknown,
     signal?: AbortSignal,
     extraHeaders?: Record<string, string>,
-  ): Promise<Response> {
-    return this.fetchUrlWithRetry(method, `${this.baseUrl}${path}`, accept, body, signal, extraHeaders);
+    options?: { maxRetries?: number },
+  ): Promise<{ response: Response; cleanup: () => void }> {
+    return this.fetchUrlWithRetry(
+      method,
+      `${this.baseUrl}${path}`,
+      accept,
+      body,
+      signal,
+      extraHeaders,
+      options,
+    );
   }
 
   private async fetchUrlWithRetry(
@@ -738,14 +821,20 @@ export class RagClient {
     body: unknown,
     signal?: AbortSignal,
     extraHeaders?: Record<string, string>,
-  ): Promise<Response> {
+    options?: { maxRetries?: number },
+  ): Promise<{ response: Response; cleanup: () => void }> {
     const normalizedMethod = method.toUpperCase();
     const retryable = RETRYABLE_METHODS.has(normalizedMethod);
-    const maxAttempts = retryable ? this.maxRetries + 1 : 1;
+    const effectiveMaxRetries =
+      options?.maxRetries !== undefined
+        ? Math.max(0, Math.floor(options.maxRetries))
+        : this.maxRetries;
+    const maxAttempts = retryable ? effectiveMaxRetries + 1 : 1;
     const { signal: effectiveSignal, cleanup } = this.combinedSignal(signal);
     const hasBody = body !== undefined && normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
     const headers = this.headers(accept, hasBody, extraHeaders);
     const serializedBody = hasBody ? JSON.stringify(body) : undefined;
+    let transferred = false;
 
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -767,7 +856,8 @@ export class RagClient {
         }
 
         if (response.ok) {
-          return response;
+          transferred = true;
+          return { response, cleanup };
         }
 
         if (retryable && RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts - 1) {
@@ -784,7 +874,9 @@ export class RagClient {
         throw await toApiError(response);
       }
     } finally {
-      cleanup();
+      if (!transferred) {
+        cleanup();
+      }
     }
 
     throw new RagApiError(0, "retry_exhausted", "request failed after retries");
@@ -856,6 +948,36 @@ function combineAbortSignals(
   };
 }
 
+const NON_REACHABLE_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ERR_INVALID_URL",
+  "ERR_UNSUPPORTED_PROTOCOL",
+]);
+
+function isNonReachableFetchError(err: unknown, visited = new WeakSet<object>()): boolean {
+  if (err === null || typeof err !== "object") return false;
+  if (visited.has(err)) return false;
+  visited.add(err);
+  const record = err as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (typeof record.code === "string" && NON_REACHABLE_ERROR_CODES.has(record.code)) {
+    return true;
+  }
+  if (record.cause !== undefined && isNonReachableFetchError(record.cause, visited)) {
+    return true;
+  }
+  if (Array.isArray(record.errors)) {
+    for (const nested of record.errors) {
+      if (isNonReachableFetchError(nested, visited)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isTerminalStreamApiError(err: unknown): boolean {
   if (!(err instanceof RagApiError)) return false;
   if (err.status === 408 || err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504) {
@@ -911,6 +1033,13 @@ async function* iterSseBlocks(
     }
     buffer += decoder.decode();
     buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    let eofSep = buffer.indexOf("\n\n");
+    while (eofSep >= 0) {
+      const block = buffer.slice(0, eofSep);
+      buffer = buffer.slice(eofSep + 2);
+      yield { block, terminated: true };
+      eofSep = buffer.indexOf("\n\n");
+    }
     if (buffer.trim() !== "") {
       yield { block: buffer, terminated: false };
     }
@@ -959,10 +1088,27 @@ function parseSseBlock(block: string, terminated = true): StreamEvent | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new RagPlatformError(0, "invalid_sse_event", "SSE event JSON payload must be an object");
   }
-  const event = parsed as StreamEvent;
-  if (!event.type && eventType) {
-    event.type = eventType;
+  const record = parsed as Record<string, unknown>;
+  if (eventType === "error") {
+    const rawType = typeof record.type === "string" ? record.type : "";
+    record.type = "error";
+    if (rawType && rawType !== "error") {
+      const nested =
+        record.data !== null && typeof record.data === "object" && !Array.isArray(record.data)
+          ? (record.data as Record<string, unknown>)
+          : undefined;
+      const hasCode =
+        (typeof record.code === "string" && record.code !== "") ||
+        (typeof nested?.code === "string" && nested.code !== "") ||
+        (record.error !== undefined && record.error !== null);
+      if (!hasCode) {
+        record.code = rawType;
+      }
+    }
+  } else if (!record.type && eventType) {
+    record.type = eventType;
   }
+  const event = record as StreamEvent;
   if (!event.event_id && eventId) {
     event.event_id = eventId;
   }
@@ -1013,9 +1159,11 @@ function parseOpenAISseBlock(block: string): OpenAIChatCompletionChunk | "DONE" 
       record.data !== null && typeof record.data === "object" && !Array.isArray(record.data)
         ? (record.data as Record<string, unknown>)
         : undefined;
+    const rawType = typeof record.type === "string" ? record.type : "";
     const code =
       (typeof record.code === "string" && record.code) ||
       (typeof nested?.code === "string" && nested.code) ||
+      (eventType === "error" && rawType && rawType !== "error" ? rawType : "") ||
       "stream_error";
     const message =
       (typeof record.message === "string" && record.message) ||

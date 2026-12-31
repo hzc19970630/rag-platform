@@ -14,6 +14,12 @@ import (
 // AtomicReserveRequest describes an atomic check-and-reserve operation for one
 // budget scope (tenant or knowledge base) against a shared reservation store.
 // MaxPendingTokens / MaxPendingCostUSD < 0 indicate no cap on that dimension.
+// DBMaxEventID is the scope-specific COALESCE(MAX(id), 0) watermark from the
+// caller's DB usage snapshot so committed entries with eventId > DBMaxEventID
+// are counted once while older committed entries already reflected in the DB
+// sum are ignored. WindowStartMS is the UTC millisecond start of the active
+// budget window so committed watermarks created before a midnight/month
+// rollover are ignored cleanly.
 type AtomicReserveRequest struct {
 	TenantID          string
 	KnowledgeBaseID   string
@@ -23,8 +29,27 @@ type AtomicReserveRequest struct {
 	ReserveCostUSD    float64
 	MaxPendingTokens  int64
 	MaxPendingCostUSD float64
+	DBMaxEventID      int64
+	WindowStartMS     int64
 	TTL               time.Duration
 	Now               time.Time
+}
+
+// AtomicCommitRequest atomically records a short-lived DB commit watermark in
+// the reservation hash and releases RequestID (unless KeepReservation is true)
+// so concurrent TryReserve calls holding an older DB snapshot cannot overshoot
+// a hard cap during the DB-commit -> HDEL window.
+type AtomicCommitRequest struct {
+	TenantID        string
+	KnowledgeBaseID string
+	RequestID       string
+	EventID         int64
+	Tokens          int64
+	CostUSD         float64
+	KeepReservation bool
+	CommitTTL       time.Duration
+	CreatedAt       time.Time
+	Now             time.Time
 }
 
 // AtomicReserveResult reports whether an atomic reservation was admitted along
@@ -35,12 +60,14 @@ type AtomicReserveResult struct {
 	PendingCost   float64
 }
 
-// AtomicBudgetReservationStore extends BudgetReservationStore with a single-RTT
-// atomic check-and-reserve operation (backed by Redis Lua) so multi-replica
-// deployments cannot overshoot hard budget caps via HGETALL -> HSET races.
+// AtomicBudgetReservationStore extends BudgetReservationStore with single-RTT
+// atomic check-and-reserve and commit-watermark operations (backed by Redis
+// Lua) so multi-replica deployments cannot overshoot hard budget caps via
+// HGETALL -> HSET or DB-commit -> HDEL TOCTOU races.
 type AtomicBudgetReservationStore interface {
 	BudgetReservationStore
 	TryReserve(ctx context.Context, req AtomicReserveRequest) (AtomicReserveResult, error)
+	CommitUsage(ctx context.Context, req AtomicCommitRequest) error
 }
 
 // BudgetReservationStore backs cross-replica in-flight budget reservations and
@@ -75,11 +102,16 @@ func NewRedisBudgetStore(client redis.UniversalClient, prefix string) *RedisBudg
 	return &RedisBudgetStore{client: client, prefix: prefix}
 }
 
+const defaultBudgetCommitWatermarkTTL = 30 * time.Second
+
 type redisBudgetReservationPayload struct {
+	State       string  `json:"state,omitempty"`
+	EventID     int64   `json:"eventId,omitempty"`
 	Operation   string  `json:"op,omitempty"`
 	Tokens      int64   `json:"tokens"`
 	CostUSD     float64 `json:"costUsd"`
 	CostMicros  int64   `json:"costMicros,omitempty"`
+	CreatedAtMS int64   `json:"createdAtMs,omitempty"`
 	ExpiresAtMS int64   `json:"expiresAtMs"`
 }
 
@@ -116,6 +148,8 @@ local reserveTokens = tonumber(ARGV[5])
 local reserveCostMicros = tonumber(ARGV[6])
 local maxPendingTokens = tonumber(ARGV[7])
 local maxPendingCostMicros = tonumber(ARGV[8])
+local dbMaxEventID = tonumber(ARGV[9]) or 0
+local windowStartMS = tonumber(ARGV[10]) or 0
 
 local raw = redis.call("HGETALL", key)
 local activeTokens = 0
@@ -127,6 +161,17 @@ for i = 1, #raw, 2 do
 	local ok, decoded = pcall(cjson.decode, val)
 	if (not ok) or (type(decoded) ~= "table") or ((tonumber(decoded["expiresAtMs"]) or 0) <= nowMS) then
 		table.insert(expired, field)
+	elseif decoded["state"] == "committed" then
+		local eventID = tonumber(decoded["eventId"]) or 0
+		local createdAtMS = tonumber(decoded["createdAtMs"]) or 0
+		if eventID > dbMaxEventID and (windowStartMS <= 0 or createdAtMS <= 0 or createdAtMS >= windowStartMS) then
+			activeTokens = activeTokens + (tonumber(decoded["tokens"]) or 0)
+			local cm = tonumber(decoded["costMicros"])
+			if cm == nil then
+				cm = math.floor(((tonumber(decoded["costUsd"]) or 0) * 1000000) + 0.5)
+			end
+			activeCostMicros = activeCostMicros + cm
+		end
 	elseif field ~= reqID then
 		activeTokens = activeTokens + (tonumber(decoded["tokens"]) or 0)
 		local cm = tonumber(decoded["costMicros"])
@@ -159,6 +204,49 @@ if reqID ~= "" and (reserveTokens > 0 or reserveCostMicros > 0) then
 	return {1, activeTokens + reserveTokens, activeCostMicros + reserveCostMicros}
 end
 return {1, activeTokens, activeCostMicros}
+`)
+
+var redisCommitBudgetScript = redis.NewScript(`
+local key = KEYS[1]
+local reqID = ARGV[1]
+local keepReservation = tonumber(ARGV[2]) or 0
+local commitField = ARGV[3]
+local commitPayload = ARGV[4]
+local keyTTLMS = tonumber(ARGV[5]) or 0
+local nowMS = tonumber(ARGV[6]) or 0
+
+if keepReservation == 0 and reqID ~= "" then
+	redis.call("HDEL", key, reqID)
+end
+if nowMS > 0 then
+	local raw = redis.call("HGETALL", key)
+	local expired = {}
+	for i = 1, #raw, 2 do
+		local field = raw[i]
+		local val = raw[i + 1]
+		local ok, decoded = pcall(cjson.decode, val)
+		if (not ok) or (type(decoded) ~= "table") or ((tonumber(decoded["expiresAtMs"]) or 0) <= nowMS) then
+			table.insert(expired, field)
+		end
+	end
+	if #expired > 0 then
+		for i = 1, #expired, 1000 do
+			local last = i + 999
+			if last > #expired then
+				last = #expired
+			end
+			redis.call("HDEL", key, unpack(expired, i, last))
+		end
+	end
+end
+if commitField ~= "" and commitPayload ~= "" then
+	redis.call("HSET", key, commitField, commitPayload)
+	local cur = redis.call("PTTL", key)
+	if cur < keyTTLMS then
+		redis.call("PEXPIRE", key, keyTTLMS)
+	end
+end
+return 1
 `)
 
 var redisConsumeRPMScript = redis.NewScript(`
@@ -198,6 +286,9 @@ func (s *RedisBudgetStore) PendingUsage(ctx context.Context, tenantID, kbID stri
 			expired = append(expired, field)
 			continue
 		}
+		if item.State == "committed" {
+			continue
+		}
 		tokens += item.Tokens
 		cost += item.CostUSD
 	}
@@ -227,6 +318,9 @@ func (s *RedisBudgetStore) TryReserve(ctx context.Context, req AtomicReserveRequ
 		now = time.Now().UTC()
 	}
 	reqID := strings.TrimSpace(req.RequestID)
+	if reqID == "" && (req.ReserveTokens > 0 || req.ReserveCostUSD > 0) {
+		return AtomicReserveResult{}, fmt.Errorf("redis atomic try-reserve budget: request id is required for non-zero reservation")
+	}
 	costMicros := usdToMicros(roundUSD(req.ReserveCostUSD))
 	payload, err := json.Marshal(redisBudgetReservationPayload{
 		Operation:   strings.TrimSpace(req.Operation),
@@ -256,6 +350,8 @@ func (s *RedisBudgetStore) TryReserve(ctx context.Context, req AtomicReserveRequ
 		costMicros,
 		maxTok,
 		maxCostMicros,
+		req.DBMaxEventID,
+		req.WindowStartMS,
 	).Int64Slice()
 	if err != nil {
 		return AtomicReserveResult{}, fmt.Errorf("redis atomic try-reserve budget: %w", err)
@@ -268,6 +364,70 @@ func (s *RedisBudgetStore) TryReserve(ctx context.Context, req AtomicReserveRequ
 		PendingTokens: vals[1],
 		PendingCost:   roundUSD(float64(vals[2]) / 1_000_000.0),
 	}, nil
+}
+
+func (s *RedisBudgetStore) CommitUsage(ctx context.Context, req AtomicCommitRequest) error {
+	if s == nil || s.client == nil {
+		return nil
+	}
+	reqID := strings.TrimSpace(req.RequestID)
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	commitTTL := req.CommitTTL
+	if commitTTL <= 0 {
+		commitTTL = defaultBudgetCommitWatermarkTTL
+	}
+	keepFlag := 0
+	if req.KeepReservation {
+		keepFlag = 1
+	}
+	commitField := ""
+	commitPayload := ""
+	var keyTTLMS int64
+	createdAt := req.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	if req.EventID > 0 && (req.Tokens > 0 || req.CostUSD > 0) {
+		rounded := roundUSD(req.CostUSD)
+		encoded, err := json.Marshal(redisBudgetReservationPayload{
+			State:       "committed",
+			EventID:     req.EventID,
+			Tokens:      req.Tokens,
+			CostUSD:     rounded,
+			CostMicros:  usdToMicros(rounded),
+			CreatedAtMS: createdAt.UTC().UnixMilli(),
+			ExpiresAtMS: now.UTC().Add(commitTTL).UnixMilli(),
+		})
+		if err != nil {
+			return fmt.Errorf("marshal budget commit watermark: %w", err)
+		}
+		commitField = fmt.Sprintf("committed:%d", req.EventID)
+		commitPayload = string(encoded)
+		keyTTLMS = (commitTTL + 15*time.Second).Milliseconds()
+	}
+	if keepFlag == 1 && commitField == "" {
+		return nil
+	}
+	if keepFlag == 0 && reqID == "" && commitField == "" {
+		return nil
+	}
+	if err := redisCommitBudgetScript.Run(
+		ctx,
+		s.client,
+		[]string{s.reservationKey(req.TenantID, req.KnowledgeBaseID)},
+		reqID,
+		keepFlag,
+		commitField,
+		commitPayload,
+		keyTTLMS,
+		now.UTC().UnixMilli(),
+	).Err(); err != nil {
+		return fmt.Errorf("redis commit budget usage: %w", err)
+	}
+	return nil
 }
 
 func (s *RedisBudgetStore) Reserve(ctx context.Context, tenantID, kbID, requestID, operation string, tokens int64, costUSD float64, ttl time.Duration, now time.Time) error {

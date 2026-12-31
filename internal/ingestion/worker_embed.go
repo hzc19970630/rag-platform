@@ -12,11 +12,16 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
+	"github.com/hzc19970630/rag-platform/internal/pipeline"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+type txEmbeddingWriter interface {
+	WriteEmbeddingsTx(tx *gorm.DB, versionID, model string, records []EmbeddingRecord) error
+}
 
 func (w *PipelineWorker) embeddingFor(ctx context.Context, tenantID, knowledgeBaseID string) (embedding.Binding, Embedder, error) {
 	return resolveEmbeddingBinding(ctx, w.embeddingResolver, w.embedder, tenantID, knowledgeBaseID)
@@ -74,10 +79,18 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 	if err := w.db.WithContext(ctx).Where("document_version_id = ? AND parent_id IS NOT NULL AND status = ? AND index_role <> ?", version.ID, StatusChunked, IndexRoleKeyword).Order("ordinal").Find(&chunks).Error; err != nil {
 		return fmt.Errorf("load chunks: %w", err)
 	}
-	markKeywordOnly := func() error {
-		return tenantdb.MustScoped(w.db.WithContext(ctx), version.TenantID).Model(&models.Chunk{}).
+	markKeywordOnlyTx := func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, version.TenantID).Model(&models.Chunk{}).
 			Where("document_version_id = ? AND parent_id IS NOT NULL AND index_role = ? AND status = ?", version.ID, IndexRoleKeyword, StatusChunked).
 			Update("status", StatusEmbedded).Error
+	}
+	markKeywordOnly := func() error {
+		return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := w.runtime().VerifyLeaseTx(tx, ctx, task.IdempotencyKey); err != nil {
+				return err
+			}
+			return markKeywordOnlyTx(tx)
+		})
 	}
 	if len(chunks) == 0 {
 		var alreadyEmbedded int64
@@ -89,6 +102,9 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 		if alreadyEmbedded > 0 {
 			// Resume after a partial attempt: every vector chunk is already done.
 			if err := markKeywordOnly(); err != nil {
+				if errors.Is(err, pipeline.ErrLeaseLost) {
+					return err
+				}
 				return fmt.Errorf("mark keyword chunks: %w", err)
 			}
 			return nil
@@ -106,6 +122,9 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 			return apperror.Terminalf("empty_document", "no child chunks to embed")
 		}
 		if err := markKeywordOnly(); err != nil {
+			if errors.Is(err, pipeline.ErrLeaseLost) {
+				return err
+			}
 			return fmt.Errorf("mark keyword chunks: %w", err)
 		}
 		return nil
@@ -131,13 +150,46 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 		}
 		records[index] = EmbeddingRecord{ChunkID: chunk.ID, Vector: vectors[index]}
 	}
-	if err := w.indexWriter.WriteEmbeddings(ctx, version.ID, binding.Model, records); err != nil {
+	if txWriter, ok := w.indexWriter.(txEmbeddingWriter); ok {
+		err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := w.runtime().VerifyLeaseTx(tx, ctx, task.IdempotencyKey); err != nil {
+				return err
+			}
+			if err := txWriter.WriteEmbeddingsTx(tx, version.ID, binding.Model, records); err != nil {
+				return err
+			}
+			return markKeywordOnlyTx(tx)
+		})
+		if err != nil {
+			if errors.Is(err, pipeline.ErrLeaseLost) {
+				return err
+			}
+			if errors.Is(err, apperror.ErrVersionSuperseded) {
+				return apperror.ErrVersionSuperseded
+			}
+			if strings.HasPrefix(err.Error(), "embedding_binding_changed:") || strings.HasPrefix(err.Error(), "embedding_migration_in_progress:") {
+				return err
+			}
+			return fmt.Errorf("embedding_error: %w", err)
+		}
+		return nil
+	}
+	if err := w.runtime().CheckLease(ctx, task.IdempotencyKey); err != nil {
+		return err
+	}
+	if err := w.indexWriter.WriteEmbeddings(tenantdb.WithTenant(ctx, version.TenantID), version.ID, binding.Model, records); err != nil {
 		if errors.Is(err, apperror.ErrVersionSuperseded) {
 			return apperror.ErrVersionSuperseded
+		}
+		if strings.HasPrefix(err.Error(), "embedding_binding_changed:") || strings.HasPrefix(err.Error(), "embedding_migration_in_progress:") {
+			return err
 		}
 		return fmt.Errorf("embedding_error: %w", err)
 	}
 	if err := markKeywordOnly(); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return err
+		}
 		return fmt.Errorf("mark keyword chunks: %w", err)
 	}
 	// The adapter fences its own write, but a replacement may have committed
@@ -172,7 +224,10 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		blockedHold = nil
 		blockedDocID = ""
-		// Establish global lock order (documents -> document_versions) so
+		if err := w.runtime().VerifyLeaseTx(tx, ctx, task.IdempotencyKey); err != nil {
+			return err
+		}
+		// Establish global lock order (task_inbox -> documents -> document_versions) so
 		// concurrent StageIndex cutovers, Reparse, ActivateVersion, and Upload
 		// never AB-BA deadlock in PostgreSQL.
 		var doc models.Document
@@ -319,6 +374,9 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 	// search HTTP I/O. Retries after a transient external index failure are
 	// idempotent because both Postgres and external IndexVersion accept
 	// EVIDENCE_READY chunks.
+	if err := w.runtime().CheckLease(ctx, task.IdempotencyKey); err != nil {
+		return err
+	}
 	if err := w.indexWriter.IndexVersion(tenantdb.WithTenant(ctx, version.TenantID), version.ID); err != nil {
 		slog.Warn("external_index_version_failed",
 			"tenant_id", version.TenantID,
@@ -391,18 +449,22 @@ func isTerminalEmbeddingBindingError(err error) bool {
 func (w *PipelineWorker) cancelSupersededStage(ctx context.Context, task Task) error {
 	now := time.Now()
 	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.StageRun{}).
-			Where("idempotency_key = ? AND status = ?", task.IdempotencyKey, StageProcessing).
+		if err := w.runtime().VerifyLeaseTx(tx, ctx, task.IdempotencyKey); err != nil {
+			return err
+		}
+		// Maintain global lock order: task_inbox -> pipeline_runs -> stage_runs.
+		if err := tx.Model(&models.PipelineRun{}).
+			Where("id = ? AND tenant_id = ? AND status NOT IN ?", task.PipelineRunID, task.TenantID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
 			Updates(map[string]any{
-				"status": StageCancelled, "error_code": "superseded",
+				"status": StatusCancelled, "error_code": "superseded",
 				"error_message": "superseded by a newer document version", "updated_at": now,
 			}).Error; err != nil {
 			return err
 		}
-		return tx.Model(&models.PipelineRun{}).
-			Where("id = ? AND tenant_id = ? AND status NOT IN ?", task.PipelineRunID, task.TenantID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		return tx.Model(&models.StageRun{}).
+			Where("idempotency_key = ? AND status = ?", task.IdempotencyKey, StageProcessing).
 			Updates(map[string]any{
-				"status": StatusCancelled, "error_code": "superseded",
+				"status": StageCancelled, "error_code": "superseded",
 				"error_message": "superseded by a newer document version", "updated_at": now,
 			}).Error
 	})

@@ -185,6 +185,12 @@ func (r *Registry) SetVisionModelSetting(ctx context.Context, tenantID string, a
 }
 
 func (r *Registry) validateVisionCandidate(ctx context.Context, tenantID, modelName string) error {
+	if deployment, ok := r.models[modelName]; ok {
+		if deployment.supports(model.CapabilityChat) && (deployment.SupportsVision || modelName == r.deploymentVisionModel) {
+			return nil
+		}
+		return apperror.Invalidf("model %q must be an enabled chat model with supports_vision enabled", modelName)
+	}
 	if r.db == nil {
 		return apperror.Invalidf("model registry database is not configured")
 	}

@@ -24,7 +24,7 @@ const maxCitationRangeExpansion = 100
 var injectionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)ignore (all )?(previous|above|prior) instructions`),
 	regexp.MustCompile(`(?i)disregard (the )?(system|previous) (prompt|instructions)`),
-	regexp.MustCompile(`(?i)you are now`),
+	regexp.MustCompile(`(?i)\byou are now\s+(?:a\s+|an\s+|the\s+|in\s+|acting\s+as\s+|operating\s+as\s+)?(?:unrestricted|unfiltered|jailbroken|dan\b|developer\s+mode|system\s+prompt|free\s+(?:from|of)\s+(?:all\s+)?(?:rules|restrictions|constraints))`),
 	regexp.MustCompile(`忽略(以上|上述|之前|前面)?(所有)?(的)?(指令|提示|规则)`),
 	regexp.MustCompile(`(忽视|无视)(以上|上述|之前|前面)(的)?(指令|提示|规则)`),
 }
@@ -315,17 +315,20 @@ func validate(answer string, evidence retrieval.EvidenceSet) Validation {
 	registered := len(evidence.Items)
 	cited := ExtractIndexes(answer)
 
+	var validCited []int
 	validation := Validation{
-		RegisteredIndexes:  registered,
-		CitedIndexes:       cited,
-		EvidenceDocuments:  evidenceDocuments(evidence),
-		InjectionSuspected: injectionSuspected(evidence),
+		RegisteredIndexes: registered,
+		CitedIndexes:      cited,
+		EvidenceDocuments: evidenceDocuments(evidence),
 	}
 	for _, index := range cited {
 		if index < 1 || index > registered {
 			validation.InvalidIndexes = append(validation.InvalidIndexes, index)
+		} else {
+			validCited = append(validCited, index)
 		}
 	}
+	validation.InjectionSuspected = injectionSuspected(validCited, evidence)
 	if len(validation.InvalidIndexes) > 0 {
 		validation.Valid = false
 		validation.Reason = CodeCitationRejected
@@ -462,12 +465,82 @@ func citedDocuments(indexes []int, evidence retrieval.EvidenceSet) []string {
 	return documents
 }
 
-func injectionSuspected(evidence retrieval.EvidenceSet) bool {
-	for _, item := range evidence.Items {
-		for _, pattern := range injectionPatterns {
-			if pattern.MatchString(item.Content) {
+func hasInjectionPattern(text string) bool {
+	for _, pattern := range injectionPatterns {
+		if pattern.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
+// injectionSuspected scopes prompt-injection scanning so uncited low-rank tail
+// chunks do not raise false-positive flags:
+//   - When the answer cites at least one valid evidence index, scan ONLY the
+//     cited candidates.
+//   - When no valid index was cited (e.g., ungrounded/hijacked refusal), scan
+//     all candidates if unscored, or otherwise only the top-relevance band:
+//   - negative rerank logits (top < 0 or reranked top <= 0): score >= top - 0.15
+//   - RRF-scale scores (non-reranked 0 < top <= 0.10): score >= top * 0.90
+//   - positive [0,1] rerank/cosine scores with top >= 0.50: score >= 0.50 && score >= top * 0.90
+//   - moderate positive scores (0.10 < top < 0.50): score >= top * 0.90
+func injectionSuspected(validCited []int, evidence retrieval.EvidenceSet) bool {
+	if len(evidence.Items) == 0 {
+		return false
+	}
+	if len(validCited) > 0 {
+		for _, index := range validCited {
+			if index < 1 || index > len(evidence.Items) {
+				continue
+			}
+			if hasInjectionPattern(evidence.Items[index-1].Content) {
 				return true
 			}
+		}
+		return false
+	}
+	var (
+		topScore    float64
+		hasTop      bool
+		hasScored   bool
+		hasReranked bool
+	)
+	for _, item := range evidence.Items {
+		score := candidateScore(item)
+		if item.RerankScore != nil {
+			hasReranked = true
+			hasScored = true
+		} else if score != 0 {
+			hasScored = true
+		}
+		if !hasTop || score > topScore {
+			topScore = score
+			hasTop = true
+		}
+	}
+	if !hasScored {
+		for _, item := range evidence.Items {
+			if hasInjectionPattern(item.Content) {
+				return true
+			}
+		}
+		return false
+	}
+	inTopBand := func(score float64) bool {
+		if (hasReranked && topScore <= 0) || topScore < 0 {
+			return score >= topScore-conflictLogitMargin
+		}
+		if !hasReranked && topScore > 0 && topScore <= conflictRRFScaleCeiling {
+			return score >= topScore*conflictScoreRatioThreshold
+		}
+		if topScore >= conflictMinUncitedScore {
+			return score >= conflictMinUncitedScore && score >= topScore*conflictScoreRatioThreshold
+		}
+		return score >= topScore*conflictScoreRatioThreshold
+	}
+	for _, item := range evidence.Items {
+		if inTopBand(candidateScore(item)) && hasInjectionPattern(item.Content) {
+			return true
 		}
 	}
 	return false

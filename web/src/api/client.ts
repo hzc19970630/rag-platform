@@ -542,33 +542,75 @@ export function downloadDocument(documentId: string, filename: string): Promise<
   });
 }
 
-const SSE_FRAME_SEPARATOR = /\r?\n\r?\n/;
+function stripSingleLeadingSpace(value: string): string {
+  return value.startsWith(" ") ? value.slice(1) : value;
+}
+
+function normalizeSSELineEndings(value: string, flushEOF: boolean): string {
+  const normalized = value.replace(/\r\n/g, "\n");
+  return flushEOF ? normalized.replace(/\r/g, "\n") : normalized.replace(/\r(?!$)/g, "\n");
+}
 
 function parseSSEBlock(raw: string): StreamEvent | undefined {
-  let eventType = "message";
+  let eventType = "";
   let eventId = "";
   const dataLines: string[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (line.startsWith("event:")) eventType = line.slice(6).trim();
-    else if (line.startsWith("id:")) eventId = line.slice(3).trim();
-    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+  for (const line of raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")) {
+    if (line === "" || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) eventType = stripSingleLeadingSpace(line.slice(6)).trim();
+    else if (line.startsWith("id:")) eventId = stripSingleLeadingSpace(line.slice(3)).trim();
+    else if (line.startsWith("data:")) dataLines.push(stripSingleLeadingSpace(line.slice(5)));
   }
   if (dataLines.length === 0) return undefined;
+  const payload = dataLines.join("\n");
+  if (payload.trim() === "") return undefined;
   try {
-    const parsed = JSON.parse(dataLines.join("\n")) as StreamEvent;
-    return { ...parsed, type: parsed.type || eventType, event_id: parsed.event_id || eventId };
+    const parsed: unknown = JSON.parse(payload);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const record = parsed as Record<string, unknown>;
+    const rawType = typeof record.type === "string" ? record.type : "";
+    const resolvedType = eventType === "error" ? "error" : rawType || eventType || "message";
+    const result: Record<string, unknown> = {
+      ...record,
+      type: resolvedType,
+      event_id: (typeof record.event_id === "string" && record.event_id) || eventId,
+    };
+    if (eventType === "error") {
+      const existingData =
+        record.data !== null && typeof record.data === "object" && !Array.isArray(record.data)
+          ? (record.data as Record<string, unknown>)
+          : undefined;
+      const fallbackCode =
+        (typeof existingData?.code === "string" && existingData.code) ||
+        (typeof record.code === "string" && record.code) ||
+        (rawType && rawType !== "error" ? rawType : "");
+      const fallbackMessage =
+        (typeof existingData?.message === "string" && existingData.message) ||
+        (typeof record.message === "string" && record.message) ||
+        "";
+      if (fallbackCode || fallbackMessage) {
+        result.data = {
+          ...(existingData ?? {}),
+          ...(fallbackCode ? { code: fallbackCode } : {}),
+          ...(fallbackMessage ? { message: fallbackMessage } : {}),
+        };
+      }
+    }
+    return result as StreamEvent;
   } catch {
     return undefined;
   }
 }
 
 function drainSSEBuffer(buffer: string, onEvent: (event: StreamEvent) => void, flushEOF: boolean): string {
-  let remaining = buffer;
+  let remaining = normalizeSSELineEndings(buffer, flushEOF);
   for (;;) {
-    const match = SSE_FRAME_SEPARATOR.exec(remaining);
-    if (!match) break;
-    const block = remaining.slice(0, match.index);
-    remaining = remaining.slice(match.index + match[0].length);
+    const separator = remaining.indexOf("\n\n");
+    if (separator < 0) break;
+    const block = remaining.slice(0, separator);
+    remaining = remaining.slice(separator + 2);
     const event = parseSSEBlock(block);
     if (event) onEvent(event);
   }

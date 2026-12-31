@@ -717,7 +717,8 @@ func TestOIDCGroupRoleSyncRevocationAndNegativeCases(t *testing.T) {
 		t.Fatalf("rejected OIDC user should not persist user row, count=%d", orphanCount)
 	}
 
-	// 6. With OIDC_DEFAULT_ROLE configured, missing/unknown groups fall back cleanly.
+	// 6. With OIDC_DEFAULT_ROLE configured, demoting the sole tenant owner must fail closed
+	// with conflict; once a second owner exists, missing/unknown groups fall back cleanly.
 	withDefault := newIdentityAuthService(t, db, func(options *AuthOptions) {
 		options.OIDC = OIDCOptions{
 			Enabled: true, Issuer: provider.server.URL, ClientID: "client-1", ClientSecret: "secret",
@@ -727,6 +728,15 @@ func TestOIDCGroupRoleSyncRevocationAndNegativeCases(t *testing.T) {
 			GroupRoleMap: "rag-admins=admin", DefaultRole: "viewer",
 		}
 	})
+	if _, err := withDefault.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("OIDC fallback demoting sole tenant owner = %v, want ErrConflict", err)
+	}
+	if err := db.Create(&models.User{ID: "owner-42-backup", Email: "owner42@example.com", DisplayName: "Backup Owner"}).Error; err != nil {
+		t.Fatalf("seed backup owner user: %v", err)
+	}
+	if err := db.Create(&models.Membership{TenantID: "tenant-42", UserID: "owner-42-backup", Role: "owner"}).Error; err != nil {
+		t.Fatalf("seed backup owner membership: %v", err)
+	}
 	fallbackRes, err := withDefault.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1")
 	if err != nil {
 		t.Fatalf("OIDC fallback login: %v", err)

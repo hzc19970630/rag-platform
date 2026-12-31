@@ -544,14 +544,7 @@ func (b *inProcessMCPBackend) Ask(ctx context.Context, req mcpserver.AskParams) 
 		if err != nil {
 			return mcpserver.AskResult{}, mapDomainError(err)
 		}
-		return mcpserver.AskResult{
-			SessionID: sessionID,
-			RequestID: ans.RequestID,
-			Content:   ans.Content,
-			Status:    ans.Status,
-			Code:      ans.ErrorCode,
-			Citations: ans.Citations,
-		}, nil
+		return mcpAskResultFromAnswer(sessionID, ans.RequestID, ans)
 	}
 
 	prepared, err := b.deps.Conversation.PrepareAnswer(ctx, principal, askIn)
@@ -559,19 +552,84 @@ func (b *inProcessMCPBackend) Ask(ctx context.Context, req mcpserver.AskParams) 
 		return mcpserver.AskResult{}, mapDomainError(err)
 	}
 	if prepared.Existing != nil {
-		return mcpserver.AskResult{
-			SessionID: sessionID,
-			RequestID: prepared.RequestID,
-			Content:   prepared.Existing.Content,
-			Status:    prepared.Existing.Status,
-			Code:      prepared.Existing.ErrorCode,
-			Citations: prepared.Existing.Citations,
-		}, nil
+		return mcpAskResultFromAnswer(sessionID, prepared.RequestID, *prepared.Existing)
 	}
-	return b.waitAsyncAnswer(ctx, principal, sessionID, prepared.RequestID)
+	return b.waitAsyncAnswer(ctx, principal, sessionID, prepared.RequestID, prepared.StartAfterSequence)
 }
 
-func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal authz.Principal, sessionID, requestID string) (mcpserver.AskResult, error) {
+func mcpAskResultFromAnswer(sessionID, requestID string, ans conversation.AnswerResult) (mcpserver.AskResult, error) {
+	if requestID == "" {
+		requestID = ans.RequestID
+	}
+	result := mcpserver.AskResult{
+		SessionID: sessionID,
+		RequestID: requestID,
+		Content:   ans.Content,
+		Status:    ans.Status,
+		Code:      ans.ErrorCode,
+		Citations: views.Citations(ans.Citations),
+	}
+	if spec, isErr := classifyAnswerFailure(ans.Status, ans.ErrorCode); isErr {
+		return result, &mcpserver.StatusError{
+			Status:  spec.status,
+			Code:    spec.code,
+			Message: fmt.Sprintf("rag api %d %s: %s", spec.status, spec.code, spec.message),
+		}
+	}
+	return result, nil
+}
+
+func mcpErrorEventStatusError(code string) *mcpserver.StatusError {
+	switch code {
+	case conversation.CodeTimeout:
+		spec, _ := classifyAnswerFailure(conversation.AnswerTimedOut, code)
+		return &mcpserver.StatusError{
+			Status:  spec.status,
+			Code:    spec.code,
+			Message: fmt.Sprintf("rag api %d %s: %s", spec.status, spec.code, spec.message),
+		}
+	case conversation.CodeCancelled, conversation.CodeClientDisconnected:
+		spec, _ := classifyAnswerFailure(conversation.AnswerCancelled, code)
+		return &mcpserver.StatusError{
+			Status:  spec.status,
+			Code:    spec.code,
+			Message: fmt.Sprintf("rag api %d %s: %s", spec.status, spec.code, spec.message),
+		}
+	case conversation.CodeForbidden:
+		return &mcpserver.StatusError{
+			Status:  http.StatusForbidden,
+			Code:    apperror.CodeForbidden,
+			Message: "rag api 403 forbidden: access denied",
+		}
+	default:
+		spec, _ := classifyAnswerFailure(conversation.AnswerFailed, code)
+		return &mcpserver.StatusError{
+			Status:  spec.status,
+			Code:    spec.code,
+			Message: fmt.Sprintf("rag api %d %s: %s", spec.status, spec.code, spec.message),
+		}
+	}
+}
+
+func decodeEventCitations(raw any) []conversation.CitationView {
+	if raw == nil {
+		return nil
+	}
+	if typed, ok := raw.([]conversation.CitationView); ok {
+		return typed
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var out []conversation.CitationView
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal authz.Principal, sessionID, requestID string, startAfter int) (mcpserver.AskResult, error) {
 	defer enterAnswerTail(b.deps.Metrics)()
 	poll := time.Duration(b.cfg.Answer.PollIntervalMS) * time.Millisecond
 	if poll <= 0 {
@@ -582,16 +640,18 @@ func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal aut
 		timeout = 180 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
-	after := 0
-	result := mcpserver.AskResult{SessionID: sessionID, RequestID: requestID, Citations: []any{}}
+	after := startAfter
+	answer := conversation.AnswerResult{RequestID: requestID}
 
 	for {
 		if ctx.Err() != nil {
-			return result, mapDomainError(ctx.Err())
+			res, _ := mcpAskResultFromAnswer(sessionID, requestID, answer)
+			return res, mapDomainError(ctx.Err())
 		}
 		events, err := b.deps.Conversation.ReplayEvents(ctx, principal, requestID, after)
 		if err != nil {
-			return result, mapDomainError(err)
+			res, _ := mcpAskResultFromAnswer(sessionID, requestID, answer)
+			return res, mapDomainError(err)
 		}
 		for _, event := range events {
 			if event.Sequence > after {
@@ -600,45 +660,42 @@ func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal aut
 			switch event.Type {
 			case conversation.EventAnswer:
 				if content, ok := event.Data["content"].(string); ok {
-					result.Content = content
+					answer.Content = content
 				}
 				if citations, ok := event.Data["citations"]; ok && citations != nil {
-					result.Citations = citations
+					answer.Citations = decodeEventCitations(citations)
 				}
 				if status, ok := event.Data["status"].(string); ok {
-					result.Status = status
+					answer.Status = status
 				}
 			case conversation.EventComplete:
 				if status, ok := event.Data["status"].(string); ok {
-					result.Status = status
+					answer.Status = status
 				}
 				if code, ok := event.Data["code"].(string); ok {
-					result.Code = code
+					answer.ErrorCode = code
 				}
-				switch result.Status {
-				case "FAILED", "TIMEOUT", "CANCELLED":
-					return result, &mcpserver.StatusError{
-						Status:  http.StatusInternalServerError,
-						Code:    result.Code,
-						Message: "answer finished with status " + result.Status,
-					}
-				}
-				return result, nil
+				return mcpAskResultFromAnswer(sessionID, requestID, answer)
 			case conversation.EventError:
 				code, _ := event.Data["code"].(string)
-				msg, _ := event.Data["message"].(string)
 				if code == tailTimeoutCode {
 					continue
 				}
-				return result, &mcpserver.StatusError{
-					Status:  http.StatusInternalServerError,
-					Code:    code,
-					Message: msg,
+				answer.ErrorCode = code
+				res := mcpserver.AskResult{
+					SessionID: sessionID,
+					RequestID: requestID,
+					Content:   answer.Content,
+					Status:    answer.Status,
+					Code:      code,
+					Citations: views.Citations(answer.Citations),
 				}
+				return res, mcpErrorEventStatusError(code)
 			}
 		}
 		if !time.Now().Before(deadline) {
-			return result, &mcpserver.StatusError{
+			res, _ := mcpAskResultFromAnswer(sessionID, requestID, answer)
+			return res, &mcpserver.StatusError{
 				Status:  http.StatusGatewayTimeout,
 				Code:    apperror.CodeTimeout,
 				Message: "timed out waiting for answer completion (request " + requestID + ")",
@@ -654,7 +711,8 @@ func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal aut
 				default:
 				}
 			}
-			return result, mapDomainError(ctx.Err())
+			res, _ := mcpAskResultFromAnswer(sessionID, requestID, answer)
+			return res, mapDomainError(ctx.Err())
 		case <-timer.C:
 		}
 	}

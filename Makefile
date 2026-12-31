@@ -1,4 +1,4 @@
-.PHONY: deps quickstart quickstart-check quickstart-down dev-up dev-down logs migrate seed api-test web-install web-build test lint coverage coverage-gate nightly acceptance b1-acceptance b2-acceptance b3b2-acceptance b6d-acceptance b7a-acceptance b7b-acceptance b8-acceptance b18-acceptance b31-acceptance b32-acceptance b33-acceptance helm-lint b15a-acceptance b15c-acceptance b6a-acceptance b6c-acceptance b22b-acceptance b22c-acceptance b30-acceptance b34-acceptance b35-acceptance b36-acceptance b38-acceptance b39-acceptance b40-acceptance b41-acceptance b42-acceptance b43-acceptance tool-matrix d3-acceptance d4-acceptance b23-acceptance b24-acceptance b25-acceptance b26-acceptance d3-dataplane d3-dataplane-validate m0-acceptance m1-acceptance m2-acceptance m3-acceptance m4-acceptance m5-acceptance m6-acceptance m7-acceptance m7-eval m7-eval-validate m8-capacity m8-capacity-validate m13-dataplane m13-dataplane-validate m3-eval m3-eval-validate eval-validation-tests eval-validate eval-suite eval-public vector-recall-probe embed-index embed-check embed-rebuild embed-verify embed-acceptance m13-rls-setup m13-rls-acceptance m13-async-acceptance m13-backup-drill m13-pitr-drill m13-object-storage-drill m13-recovery-drills backup-postgres backup-basebackup m13-pitr-check m13-object-storage-check m13-object-storage-probe mcp-build mcp-test mcp-e2e openapi openapi-check openapi-ts openapi-ts-check observability-check proto upgrade-drill
+.PHONY: deps quickstart quickstart-check quickstart-down dev-up dev-down logs migrate seed api-test web-install web-build test lint coverage coverage-gate nightly acceptance b1-acceptance b2-acceptance b3b2-acceptance b6d-acceptance b7a-acceptance b7b-acceptance b8-acceptance b18-acceptance b31-acceptance b32-acceptance b33-acceptance helm-lint b15a-acceptance b15c-acceptance b6a-acceptance b6c-acceptance b22b-acceptance b22c-acceptance b30-acceptance b34-acceptance b35-acceptance b36-acceptance b38-acceptance b39-acceptance b40-acceptance b41-acceptance b42-acceptance b43-acceptance tool-matrix d3-acceptance d4-acceptance b23-acceptance b24-acceptance b25-acceptance b26-acceptance d3-dataplane d3-dataplane-validate m0-acceptance m1-acceptance m2-acceptance m3-acceptance m4-acceptance m5-acceptance m6-acceptance m7-acceptance m7-eval m7-eval-validate m8-capacity m8-capacity-validate m13-dataplane m13-dataplane-validate m3-eval m3-eval-validate realistic-eval-validate eval-validation-tests eval-validate eval-suite eval-public vector-recall-probe embed-index embed-check embed-rebuild embed-verify embed-acceptance m13-rls-setup m13-rls-acceptance m13-async-acceptance m13-backup-drill m13-pitr-drill m13-object-storage-drill m13-recovery-drills backup-postgres backup-basebackup m13-pitr-check m13-object-storage-check m13-object-storage-probe mcp-build mcp-test mcp-e2e openapi openapi-check openapi-ts openapi-ts-check observability-check proto upgrade-drill
 
 # One-off Go container for test/lint. The module and build caches are named
 # volumes so modules are only downloaded once; override GO_PROXY if you are
@@ -437,12 +437,17 @@ m3-eval:
 m3-eval-validate:
 	python3 scripts/m3_eval.py --validate-only
 
+# Validates the realistic evaluation set (anti-cheat integrity and schema).
+realistic-eval-validate:
+	python3 -m scripts.evalkit.integrity --strict tests/eval/realistic/eval_set.json
+	python3 scripts/m3_eval.py --eval-set tests/eval/realistic/eval_set.json --validate-only
+
 # Runs the shared harness tests (no stack required).
 eval-validation-tests:
 	python3 -m unittest discover -s scripts/evalkit/tests -p "test_*.py"
 
-# Validates both evaluation sets and the harness rules without a stack.
-eval-validate: m3-eval-validate m7-eval-validate eval-validation-tests
+# Validates all evaluation sets and the harness rules without a stack.
+eval-validate: m3-eval-validate realistic-eval-validate m7-eval-validate eval-validation-tests
 
 # Runs both suites through one entry point. Pass --auth api-key and
 # --actor-key USER_ID=KEY for a deployment with dev auth disabled, and

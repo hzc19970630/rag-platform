@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -59,6 +60,28 @@ func newModelRegistry(db *gorm.DB, cfg config.Config, chatModel, rerankModel, em
 		entries = append(entries, extra...)
 	}
 	entries = dedupeModels(entries)
+	if cfg.Chat.Source == "remote" {
+		if visionModel := strings.TrimSpace(cfg.Chat.OCRVisionModel); visionModel != "" {
+			found := false
+			for i := range entries {
+				if entries[i].Name == visionModel {
+					entries[i].SupportsVision = true
+					found = true
+					break
+				}
+			}
+			if !found {
+				entries = append(entries, modelregistry.Model{
+					Name:           visionModel,
+					Provider:       cfg.Chat.Source,
+					Version:        "deployment",
+					Capabilities:   []model.Capability{model.CapabilityChat},
+					Probe:          chatProbe,
+					SupportsVision: true,
+				})
+			}
+		}
+	}
 	return modelregistry.New(db, modelregistry.Options{
 		Models: entries,
 		Defaults: map[model.Capability]string{
@@ -74,7 +97,17 @@ func newModelRegistry(db *gorm.DB, cfg config.Config, chatModel, rerankModel, em
 		ProbeProvider:         probeProviderRoute,
 		ValidateEgressURL:     validateEgress,
 		Metrics:               recorder,
+		BudgetStoreFailClosed: budgetStoreFailClosedEnv(),
 	})
+}
+
+func budgetStoreFailClosedEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BUDGET_STORE_FAIL_CLOSED"))) {
+	case "true", "1", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // dedupeModels keeps the last entry for a name so an explicit name@version in

@@ -8,6 +8,7 @@ package embeddingmigration
 import (
 	"context"
 	"crypto/rand"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -27,20 +28,21 @@ import (
 )
 
 const (
-	StatusPending        = "pending"
-	StatusBuilding       = "building_index"
-	StatusReembedding    = "reembedding"
-	StatusVerifying      = "verifying"
-	StatusReady          = "ready"
-	StatusCutover        = "cutover"
-	StatusFinalized      = "finalized"
-	StatusRolledBack     = "rolled_back"
-	StatusCancelled      = "cancelled"
-	StatusFailed         = "failed"
-	defaultBatchSize     = 256
-	indexRoleKeyword     = "keyword"
-	defaultStaleAfter    = 5 * time.Minute
-	ensureIndexLockToken = "embedding_migration_ensure_index"
+	StatusPending                 = "pending"
+	StatusBuilding                = "building_index"
+	StatusReembedding             = "reembedding"
+	StatusVerifying               = "verifying"
+	StatusReady                   = "ready"
+	StatusCutover                 = "cutover"
+	StatusFinalized               = "finalized"
+	StatusRolledBack              = "rolled_back"
+	StatusCancelled               = "cancelled"
+	StatusFailed                  = "failed"
+	defaultBatchSize              = 256
+	indexRoleKeyword              = "keyword"
+	defaultStaleAfter             = 5 * time.Minute
+	defaultBuildHeartbeatInterval = 1 * time.Minute
+	ensureIndexLockToken          = "embedding_migration_ensure_index"
 )
 
 // chunkEmbeddingDeleteBatchSize bounds each DELETE FROM chunk_embeddings batch
@@ -94,29 +96,31 @@ type Publisher interface {
 }
 
 type Options struct {
-	DB              *gorm.DB
-	Authz           Authorizer
-	Models          ModelCatalog
-	EmbedderFactory EmbedderFactory
-	Writer          Writer
-	Indexer         IndexEnsurer
-	Publisher       Publisher
-	BatchSize       int
+	DB                     *gorm.DB
+	Authz                  Authorizer
+	Models                 ModelCatalog
+	EmbedderFactory        EmbedderFactory
+	Writer                 Writer
+	Indexer                IndexEnsurer
+	Publisher              Publisher
+	BatchSize              int
+	BuildHeartbeatInterval time.Duration
 }
 
 type Service struct {
-	db              *gorm.DB
-	maintenanceDB   *gorm.DB
-	authz           Authorizer
-	models          ModelCatalog
-	embedderFactory EmbedderFactory
-	writer          Writer
-	indexer         IndexEnsurer
-	publisher       Publisher
-	batchSize       int
-	indexMu         sync.Mutex
-	dimLocks        map[int]*sync.Mutex
-	lastAttempt     atomic.Int64
+	db                     *gorm.DB
+	maintenanceDB          *gorm.DB
+	authz                  Authorizer
+	models                 ModelCatalog
+	embedderFactory        EmbedderFactory
+	writer                 Writer
+	indexer                IndexEnsurer
+	publisher              Publisher
+	batchSize              int
+	buildHeartbeatInterval time.Duration
+	indexMu                sync.Mutex
+	dimBuilders            map[int]string
+	lastAttempt            atomic.Int64
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
@@ -134,18 +138,25 @@ func (s *Service) maintDB() *gorm.DB {
 	return s.db
 }
 
-func (s *Service) dimensionMutex(dimension int) *sync.Mutex {
+func (s *Service) tryAcquireDimBuild(dimension int, migrationID string) (acquired bool, sameMigration bool) {
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
-	if s.dimLocks == nil {
-		s.dimLocks = make(map[int]*sync.Mutex)
+	if s.dimBuilders == nil {
+		s.dimBuilders = make(map[int]string)
 	}
-	mu, ok := s.dimLocks[dimension]
-	if !ok {
-		mu = &sync.Mutex{}
-		s.dimLocks[dimension] = mu
+	if activeID, busy := s.dimBuilders[dimension]; busy {
+		return false, activeID == migrationID
 	}
-	return mu
+	s.dimBuilders[dimension] = migrationID
+	return true, false
+}
+
+func (s *Service) releaseDimBuild(dimension int, migrationID string) {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if s.dimBuilders[dimension] == migrationID {
+		delete(s.dimBuilders, dimension)
+	}
 }
 
 func NewService(options Options) (*Service, error) {
@@ -162,10 +173,15 @@ func NewService(options Options) (*Service, error) {
 	if batchSize <= 0 {
 		batchSize = defaultBatchSize
 	}
+	heartbeatInterval := options.BuildHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = defaultBuildHeartbeatInterval
+	}
 	return &Service{
 		db: options.DB, authz: options.Authz, models: options.Models,
 		embedderFactory: options.EmbedderFactory, writer: options.Writer,
 		indexer: options.Indexer, publisher: options.Publisher, batchSize: batchSize,
+		buildHeartbeatInterval: heartbeatInterval,
 	}, nil
 }
 
@@ -214,7 +230,7 @@ func (s *Service) Start(ctx context.Context, principal authz.Principal, knowledg
 	if err != nil {
 		return models.EmbeddingMigration{}, err
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	job := models.EmbeddingMigration{
 		ID: id, TenantID: principal.TenantID, KnowledgeBaseID: knowledgeBaseID, Status: StatusPending,
 		SourceModel: source.Model, SourceDimension: source.Dimension,
@@ -356,13 +372,65 @@ func (s *Service) buildTargetIndexAndAdvance(ctx context.Context, job models.Emb
 	return s.enqueueNext(ctx, job, s.nextStepAttempt(updatedAt))
 }
 
-func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID string, dimension int) (bool, time.Time, error) {
-	dimMu := s.dimensionMutex(dimension)
-	dimMu.Lock()
-	defer dimMu.Unlock()
+func (s *Service) heartbeatInterval() time.Duration {
+	if s != nil && s.buildHeartbeatInterval > 0 {
+		return s.buildHeartbeatInterval
+	}
+	return defaultBuildHeartbeatInterval
+}
 
-	if s.db.Dialector.Name() == "postgres" {
-		sqlDB, err := s.db.DB()
+func (s *Service) startBuildHeartbeat(ctx context.Context, migrationID, tenantID string) func() {
+	interval := s.heartbeatInterval()
+	if interval <= 0 {
+		return func() {}
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				tickCtx, tickCancel := context.WithTimeout(hbCtx, 5*time.Second)
+				_ = tenantdb.InTx(tickCtx, s.db, tenantID, func(tx *gorm.DB) error {
+					return tenantdb.MustScoped(tx, tenantID).Model(&models.EmbeddingMigration{}).
+						Where("id = ? AND status = ?", migrationID, StatusBuilding).
+						Update("updated_at", time.Now().UTC()).Error
+				})
+				tickCancel()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
+func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID string, dimension int) (bool, time.Time, error) {
+	acquired, sameMigration := s.tryAcquireDimBuild(dimension, migrationID)
+	if !acquired {
+		if sameMigration {
+			// Idempotent duplicate delivery for the same migration already
+			// building in-process: acknowledge without queuing a duplicate.
+			return false, time.Time{}, nil
+		}
+		// Another KB's migration is building this dimension's index: return a
+		// retryable error so the queue retries with normal backoff instead of
+		// stranding this migration until stalled-job reconciliation.
+		return false, time.Time{}, fmt.Errorf("embedding_index_lock_busy: dimension %d index build already in progress", dimension)
+	}
+	defer s.releaseDimBuild(dimension, migrationID)
+
+	if maint := s.maintDB(); maint != nil && maint.Dialector != nil && maint.Dialector.Name() == "postgres" {
+		sqlDB, err := maint.DB()
 		if err != nil {
 			return false, time.Time{}, fmt.Errorf("acquire db handle for index lock: %w", err)
 		}
@@ -370,15 +438,26 @@ func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID 
 		if err != nil {
 			return false, time.Time{}, fmt.Errorf("acquire db connection for index lock: %w", err)
 		}
-		defer func() { _ = conn.Close() }()
 		lockKey := fmt.Sprintf("%s:%d", ensureIndexLockToken, dimension)
-		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", lockKey); err != nil {
+		var pgAcquired bool
+		if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", lockKey).Scan(&pgAcquired); err != nil {
+			_ = conn.Close()
 			return false, time.Time{}, fmt.Errorf("acquire embedding index lock: %w", err)
+		}
+		if !pgAcquired {
+			_ = conn.Close()
+			return false, time.Time{}, fmt.Errorf("embedding_index_lock_busy: dimension %d index build already in progress", dimension)
 		}
 		defer func() {
 			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(hashtextextended($1, 0))", lockKey)
+			var unlocked bool
+			if err := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock(hashtextextended($1, 0))", lockKey).Scan(&unlocked); err != nil || !unlocked {
+				// Discard the physical connection so a session that may still
+				// hold the advisory lock is never returned to database/sql's pool.
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+			_ = conn.Close()
 		}()
 	}
 
@@ -393,7 +472,11 @@ func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID 
 		return false, time.Time{}, nil
 	}
 
-	if err := s.indexer.EnsureIndex(ctx, dimension); err != nil {
+	stopHeartbeat := s.startBuildHeartbeat(ctx, migrationID, tenantID)
+	defer stopHeartbeat()
+	err := s.indexer.EnsureIndex(ctx, dimension)
+	stopHeartbeat()
+	if err != nil {
 		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_, _, _ = s.transitionStatus(revertCtx, migrationID, tenantID, StatusBuilding, func(now time.Time) map[string]any {
@@ -416,7 +499,7 @@ func (s *Service) ReconcileStalled(ctx context.Context, staleAfter time.Duration
 	if staleAfter <= 0 {
 		staleAfter = defaultStaleAfter
 	}
-	cutoff := time.Now().Add(-staleAfter)
+	cutoff := time.Now().UTC().Add(-staleAfter)
 	var stalled []models.EmbeddingMigration
 	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "embedding migration reconcile: re-enqueue stalled jobs across tenants").
 		Where("status IN ? AND updated_at <= ?", []string{StatusPending, StatusBuilding, StatusReembedding, StatusVerifying}, cutoff).
@@ -426,7 +509,18 @@ func (s *Service) ReconcileStalled(ctx context.Context, staleAfter time.Duration
 	}
 	requeued := 0
 	for _, job := range stalled {
-		if err := s.enqueueNext(ctx, job, s.nextStepAttempt(time.Now())); err != nil {
+		now := monotonicNow(job.UpdatedAt)
+		res := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "embedding migration reconcile: claim stalled job before re-enqueue").
+			Model(&models.EmbeddingMigration{}).
+			Where("id = ? AND status = ? AND updated_at = ?", job.ID, job.Status, job.UpdatedAt).
+			Update("updated_at", now)
+		if res.Error != nil {
+			return requeued, fmt.Errorf("claim stalled migration %s: %w", job.ID, res.Error)
+		}
+		if res.RowsAffected == 0 {
+			continue
+		}
+		if err := s.enqueueNext(ctx, job, s.nextStepAttempt(now)); err != nil {
 			return requeued, fmt.Errorf("re-enqueue stalled migration %s: %w", job.ID, err)
 		}
 		requeued++
@@ -532,7 +626,7 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 	if latest.Status != StatusReembedding || latest.CursorChunkID != job.CursorChunkID {
 		return false, false, time.Time{}, nil
 	}
-	if err := s.writer.WriteVariants(ctx, job.TargetModel, records); err != nil {
+	if err := s.writer.WriteVariants(tenantdb.WithTenant(ctx, job.TenantID), job.TargetModel, records); err != nil {
 		return false, false, time.Time{}, err
 	}
 	last := chunks[len(chunks)-1].ID
@@ -616,7 +710,7 @@ func (s *Service) enqueueNext(ctx context.Context, job models.EmbeddingMigration
 		return nil
 	}
 	if attempt <= 0 {
-		attempt = s.nextStepAttempt(time.Now())
+		attempt = s.nextStepAttempt(time.Now().UTC())
 	}
 	return s.publisher.EnqueueEmbeddingMigration(ctx, job.TenantID, job.ID, attempt)
 }
@@ -680,7 +774,7 @@ func (s *Service) Cutover(ctx context.Context, principal authz.Principal, knowle
 		if missing > 0 {
 			return fmt.Errorf("%w: %d chunks are still missing target embeddings for %s", apperror.ErrConflict, missing, job.TargetModel)
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		if err := tx.Model(&models.KnowledgeBase{}).Where("id = ? AND tenant_id = ?", knowledgeBaseID, principal.TenantID).
 			Updates(map[string]any{"embedding_model": job.TargetModel, "embedding_dimension": job.TargetDimension, "updated_at": now}).Error; err != nil {
 			return err
@@ -729,7 +823,7 @@ func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowl
 		if job.Status != StatusCutover {
 			return apperror.Invalidf("migration is %s, only a cut-over migration can be rolled back", job.Status)
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		if err := tx.Model(&models.KnowledgeBase{}).Where("id = ? AND tenant_id = ?", knowledgeBaseID, principal.TenantID).
 			Updates(map[string]any{"embedding_model": job.SourceModel, "embedding_dimension": job.SourceDimension, "updated_at": now}).Error; err != nil {
 			return err
@@ -787,7 +881,7 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowled
 		if job.TargetModel != job.SourceModel {
 			cleanupModel = job.TargetModel
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusCancelled, "finished_at": now, "updated_at": now}).Error; err != nil {
 			return err
@@ -838,7 +932,7 @@ func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowl
 		if job.TargetModel != job.SourceModel {
 			cleanupModel = job.SourceModel
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusFinalized, "finished_at": now, "updated_at": now}).Error; err != nil {
 			return err

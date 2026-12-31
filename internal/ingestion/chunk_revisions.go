@@ -586,8 +586,9 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 	}
 
 	var postCommitErr error
+	indexCtx := tenantdb.WithTenant(ctx, principal.TenantID)
 	if len(vector) > 0 && !hasTxWriter && s.index != nil {
-		if err := s.index.WriteEmbeddings(ctx, "", modelName, []EmbeddingRecord{{ChunkID: updatedChunk.ID, Vector: vector}}); err != nil {
+		if err := s.index.WriteEmbeddings(indexCtx, "", modelName, []EmbeddingRecord{{ChunkID: updatedChunk.ID, Vector: vector}}); err != nil {
 			slog.Warn("chunk_revision_post_commit_embedding_failed",
 				"tenant_id", principal.TenantID,
 				"knowledge_base_id", target.document.KnowledgeBaseID,
@@ -604,7 +605,7 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 		}
 	}
 	if postCommitErr == nil && s.index != nil {
-		if err := s.index.IndexChunks(ctx, updatedChunk.DocumentVersionID, []ChunkDocument{{
+		if err := s.index.IndexChunks(indexCtx, updatedChunk.DocumentVersionID, []ChunkDocument{{
 			ID:          updatedChunk.ID,
 			ParentID:    updatedChunk.ParentID,
 			Ordinal:     updatedChunk.Ordinal,

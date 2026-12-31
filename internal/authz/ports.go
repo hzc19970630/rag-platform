@@ -73,6 +73,7 @@ type ResourceFolderResolver interface {
 // ResourceAccessMeta carries both folder ownership and D4 source-ACL status
 // for one chunk or document resolved in a batched query.
 type ResourceAccessMeta struct {
+	KnowledgeBaseID   string
 	FolderID          string
 	SourceACLEnforced bool
 	SourceACLAllowed  bool

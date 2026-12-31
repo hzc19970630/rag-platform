@@ -28,7 +28,9 @@ COPY contracts/proto/docreader/v1/docreader.proto /tmp/docreader.proto
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --timeout 60 --retries 3 -r requirements.txt \
     && if [ "${INSTALL_RAPIDOCR}" = "1" ]; then \
-        pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --timeout 120 --retries 3 rapidocr-onnxruntime==1.4.4; \
+        pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --timeout 120 --retries 3 rapidocr-onnxruntime==1.4.4 \
+        && pip uninstall -y opencv-python \
+        && pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --timeout 120 --retries 3 opencv-python-headless; \
     fi \
     && mkdir -p /app/generated \
     && python -m grpc_tools.protoc -I/tmp --python_out=/app/generated --grpc_python_out=/app/generated /tmp/docreader.proto \

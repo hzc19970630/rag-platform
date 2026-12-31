@@ -2,6 +2,7 @@ package wiki
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,11 +12,14 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/evidence"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 )
 
@@ -28,11 +32,20 @@ const (
 	PageTypeOverview = "overview"
 )
 
+// BudgetGovernance enforces tenant/KB model budgets and records token usage
+// for wiki generation LLM calls.
+type BudgetGovernance interface {
+	CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
+	ReleaseBudgetReservation(ctx context.Context, tenantID, knowledgeBaseID, requestID string)
+}
+
 type Generator struct {
 	chatter       Chatter
 	template      string
 	promptVersion string
 	cache         projectioncache.Cache
+	governance    BudgetGovernance
 }
 
 // GenerateStats reports package-level cache effectiveness for one run.
@@ -44,6 +57,14 @@ type GenerateStats struct {
 // SetCache enables per-package generation caching. A nil cache keeps the
 // previous full-generation behavior.
 func (g *Generator) SetCache(cache projectioncache.Cache) { g.cache = cache }
+
+// SetGovernance attaches optional model budget enforcement and usage metering
+// for wiki generation calls.
+func (g *Generator) SetGovernance(gov BudgetGovernance) {
+	if g != nil {
+		g.governance = gov
+	}
+}
 
 type GeneratedPage struct {
 	PageType   string
@@ -293,6 +314,28 @@ func (g *Generator) block(ctx context.Context, pkg evidence.Package, pageTitle, 
 		ids = append(ids, chunk.ID)
 	}
 	query := strings.TrimSpace(strings.Join(queryParts, " "))
+	var (
+		budgetReserved bool
+		usageRecorded  bool
+		reqID          string
+	)
+	tenantID := strings.TrimSpace(pkg.TenantID)
+	if g.governance != nil && tenantID != "" {
+		reqID = newWikiBudgetRequestID()
+		checkRes, budgetErr := g.governance.CheckBudget(ctx, tenantID, pkg.KnowledgeBaseID, "wiki_generation", reqID, "system")
+		if budgetErr != nil {
+			return models.WikiBlock{}, fmt.Errorf("wiki generation budget check: %w", budgetErr)
+		}
+		if strings.TrimSpace(checkRes.ReservationID) != "" {
+			reqID = checkRes.ReservationID
+		}
+		budgetReserved = true
+		defer func() {
+			if budgetReserved && !usageRecorded {
+				g.governance.ReleaseBudgetReservation(context.WithoutCancel(ctx), tenantID, pkg.KnowledgeBaseID, reqID)
+			}
+		}()
+	}
 	response, err := g.chatter.Complete(ctx, model.ChatRequest{
 		ContextTemplate: g.template,
 		Query:           query,
@@ -301,6 +344,35 @@ func (g *Generator) block(ctx context.Context, pkg evidence.Package, pageTitle, 
 	})
 	if err != nil {
 		return models.WikiBlock{}, fmt.Errorf("wiki generation call failed: %w", err)
+	}
+	if g.governance != nil && tenantID != "" {
+		usedModel := strings.TrimSpace(response.Model)
+		if usedModel == "" {
+			usedModel = strings.TrimSpace(g.chatter.Name())
+		}
+		promptTokens := response.PromptTokens
+		completionTokens := response.CompletionTokens
+		if promptTokens == 0 && completionTokens == 0 {
+			promptTokens = token.Estimate(query)
+			for _, item := range evidence {
+				promptTokens += token.Estimate(item.HeadingPath) + token.Estimate(item.Text)
+			}
+			completionTokens = token.Estimate(response.Text)
+		}
+		if recordErr := g.governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
+			TenantID:         tenantID,
+			KnowledgeBaseID:  pkg.KnowledgeBaseID,
+			Operation:        "wiki_generation",
+			Model:            usedModel,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+			RequestID:        reqID,
+			ActorID:          "system",
+		}); recordErr != nil {
+			slog.Warn("wiki_generation_usage_record_failed", "tenant_id", tenantID, "knowledge_base_id", pkg.KnowledgeBaseID, "model", usedModel, "error", recordErr)
+		} else if usedModel != "" {
+			usageRecorded = true
+		}
 	}
 	content := strings.TrimSpace(response.Text)
 	if content == "" {
@@ -432,4 +504,12 @@ func truncateRunes(value string, limit int) string {
 		return value
 	}
 	return strings.TrimSpace(string(runes[:limit])) + "…"
+}
+
+func newWikiBudgetRequestID() string {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err == nil {
+		return "wiki:" + hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("wiki:%d", time.Now().UTC().UnixNano())
 }

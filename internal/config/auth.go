@@ -94,7 +94,7 @@ type OIDCConfig struct {
 }
 
 func (a AuthConfig) Validate(appEnv string) error {
-	if err := a.validateSigningKeys(); err != nil {
+	if err := a.validateSigningKeysForEnv(appEnv); err != nil {
 		return err
 	}
 	if a.SessionTTLSeconds <= 0 {
@@ -117,6 +117,28 @@ func (a AuthConfig) Validate(appEnv string) error {
 	}
 	if appEnv == "production" {
 		return a.validateProduction()
+	}
+	return nil
+}
+
+func (a AuthConfig) validateSigningKeysForEnv(appEnv string) error {
+	if err := a.validateSigningKeys(); err != nil {
+		return err
+	}
+	if appEnv != "production" {
+		return nil
+	}
+	if !a.SigningKeysExplicit {
+		return fmt.Errorf("JWT_SIGNING_KEYS must be set explicitly in production")
+	}
+	for _, entry := range a.SigningKeys {
+		kid, secret, _ := strings.Cut(entry, ":")
+		if isRepositoryDefaultSecret(secret) {
+			return fmt.Errorf("JWT_SIGNING_KEYS entry %q uses a repository default secret in production", kid)
+		}
+		if len(secret) < 32 {
+			return fmt.Errorf("JWT signing secrets must be at least 32 characters in production")
+		}
 	}
 	return nil
 }
@@ -205,15 +227,6 @@ func (a AuthConfig) validateLocalAdmin() error {
 }
 
 func (a AuthConfig) validateProduction() error {
-	if !a.SigningKeysExplicit {
-		return fmt.Errorf("JWT_SIGNING_KEYS must be set explicitly in production")
-	}
-	for _, entry := range a.SigningKeys {
-		kid, secret, _ := strings.Cut(entry, ":")
-		if isRepositoryDefaultSecret(secret) {
-			return fmt.Errorf("JWT_SIGNING_KEYS entry %q uses a repository default secret in production", kid)
-		}
-	}
 	if isRepositoryDefaultSecret(a.APIKeyPepper) {
 		return fmt.Errorf("API_KEY_PEPPER must not use a repository default value in production")
 	}
@@ -228,12 +241,6 @@ func (a AuthConfig) validateProduction() error {
 	}
 	if a.OIDC.Enabled && a.OIDC.ClientSecret == "" {
 		return fmt.Errorf("OIDC_CLIENT_SECRET is required in production")
-	}
-	for _, entry := range a.SigningKeys {
-		_, secret, _ := strings.Cut(entry, ":")
-		if len(secret) < 32 {
-			return fmt.Errorf("JWT signing secrets must be at least 32 characters in production")
-		}
 	}
 	return nil
 }

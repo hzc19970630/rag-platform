@@ -27,7 +27,11 @@ const (
 
 // DefaultChunking is used only when a caller constructs a worker without an
 // explicit chunker. Production wiring resolves the policy from configuration.
-var DefaultChunking = NewRuneChunker(RuneChunkerOptions{Size: 900, Overlap: 120})
+var DefaultChunking = NewTokenAwareChunker(TokenAwareChunkerOptions{
+	ChunkSize:    900,
+	OverlapRunes: 120,
+	Strategy:     StrategyTokenAware,
+})
 
 type PipelineWorker struct {
 	db                 *gorm.DB
@@ -264,11 +268,14 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 	}
 	// The lease can expire while a slow stage runs. Another worker then owns the
 	// row, so this attempt must not write stage or inbox outcomes over it.
-	if leaseLost() {
+	if leaseLost() || errors.Is(processErr, pipeline.ErrLeaseLost) {
 		return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
 	}
 	if processErr != nil && errors.Is(processErr, apperror.ErrVersionSuperseded) {
 		if err := w.cancelSupersededStage(ctx, task); err != nil {
+			if errors.Is(err, pipeline.ErrLeaseLost) {
+				return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+			}
 			return err
 		}
 		return w.finishInbox(ctx, task.IdempotencyKey, inboxSucceeded, nil)
@@ -288,7 +295,13 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 		retainOnReturn = true
 		return processErr
 	}
-	return w.completeStage(ctx, task)
+	if err := w.completeStage(ctx, task); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+		}
+		return err
+	}
+	return nil
 }
 
 // readNormalizedDocument decodes the stored normalized document as a stream.

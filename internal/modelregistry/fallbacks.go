@@ -123,10 +123,6 @@ func (r *Registry) validateFallbacks(ctx context.Context, tenantID string, reque
 	// 2 batched queries instead of N+1 per-candidate lookups.
 	toLoad := make([]string, 0, len(cleaned))
 	for _, name := range cleaned {
-		if requireVision {
-			toLoad = append(toLoad, name)
-			continue
-		}
 		if _, isDeployment := r.models[name]; !isDeployment {
 			toLoad = append(toLoad, name)
 		}
@@ -137,6 +133,12 @@ func (r *Registry) validateFallbacks(ctx context.Context, tenantID string, reque
 	}
 	for _, name := range cleaned {
 		if requireVision {
+			if deployment, ok := r.models[name]; ok {
+				if !deployment.supports(model.CapabilityChat) || (!deployment.SupportsVision && name != r.deploymentVisionModel) {
+					return nil, apperror.Invalidf("model %q must be an enabled chat model with supports_vision enabled", name)
+				}
+				continue
+			}
 			entry, ok := entriesByModel[name]
 			if !ok {
 				return nil, apperror.Invalidf("model %q must be an enabled chat model with supports_vision enabled", name)
@@ -396,7 +398,7 @@ func (r *Registry) preflightChatCandidateBatch(
 		if !deployment.supports(model.CapabilityChat) {
 			return false, "unsupported_capability"
 		}
-		if requireVision && name != r.deploymentVisionModel {
+		if requireVision && !deployment.SupportsVision && name != r.deploymentVisionModel {
 			return false, "vision_unsupported"
 		}
 		healthy, timedOut := r.probeHealth(ctx, deployment)

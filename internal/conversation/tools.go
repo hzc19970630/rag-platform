@@ -79,6 +79,10 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	toolEvidence := false
 	activeModel := chatModel
 	activeCall := call
+	// Retain the single in-flight budget reservation across all tool rounds,
+	// final synthesis, and any citation retry; the outer Ask/RunAnswer defer
+	// owns final release once the entire multi-turn execution finishes.
+	activeCall.keepReservation = true
 	totalPromptTokens := 0
 	totalCompletionTokens := 0
 	forceTool := tableqa.ShouldForceTool(query)
@@ -87,6 +91,11 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 		maxRounds = 1
 	}
 	for round := 0; round < maxRounds; round++ {
+		if round > 0 {
+			if err := s.checkModelBudget(ctx, activeCall.principal, activeCall.knowledgeBaseID, activeCall.requestID); err != nil {
+				return model.ChatResponse{}, evidence, err
+			}
+		}
 		toolChoice := "auto"
 		if round == 0 && forceTool {
 			// High-confidence table/aggregate questions must go through the
@@ -209,6 +218,9 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	// The tool budget ran out while the model was still calling tools. Ask once
 	// more without tools so the answer is text built from the collected rows
 	// instead of an empty tool-call response the citation validator rejects.
+	if err := s.checkModelBudget(ctx, activeCall.principal, activeCall.knowledgeBaseID, activeCall.requestID); err != nil {
+		return model.ChatResponse{}, evidence, err
+	}
 	final, _, finalErr := s.completeWithFallback(ctx, activeCall, model.ChatRequest{
 		SystemInstruction: instruction,
 		History:           append([]model.Turn(nil), current...),
@@ -247,6 +259,9 @@ func reorderCandidatesFrom(candidates []string, active string) []string {
 // worse than asking once more with the available indexes spelled out.
 func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, instruction, chatModel string, history []model.Turn, response model.ChatResponse, toolEvidence bool, evidence retrieval.EvidenceSet, call chatCallContext, totalPrompt, totalCompletion *int) model.ChatResponse {
 	if !toolEvidence || !shouldRetryCitation(response.Text, evidence) {
+		return response
+	}
+	if err := s.checkModelBudget(ctx, call.principal, call.knowledgeBaseID, call.requestID); err != nil {
 		return response
 	}
 	retryNote := citationRetryInstruction

@@ -150,6 +150,126 @@ func columnarWhere(header []string, filters []TableFilter) (string, []any, error
 	return strings.Join(clauses, " AND "), params, nil
 }
 
+const maxColumnarConcatColumns = 128
+
+func unusedSearchTextAlias(columns []string) string {
+	used := make(map[string]struct{}, len(columns)+1)
+	used["__row_number"] = struct{}{}
+	for _, col := range columns {
+		used[strings.ToLower(col)] = struct{}{}
+	}
+	candidate := "__rag_search_text"
+	for suffix := 2; ; suffix++ {
+		if _, exists := used[strings.ToLower(candidate)]; !exists {
+			return candidate
+		}
+		candidate = fmt.Sprintf("__rag_search_text_%d", suffix)
+	}
+}
+
+type columnarLookupPlan struct {
+	LookupSQL   string
+	LookupArgs  []any
+	CountSQL    string
+	CountArgs   []any
+	CTEPrefix   string
+	SourceTable string
+	Where       string
+	SearchAlias string
+	ColumnCount int
+}
+
+func buildColumnarLookupPlan(header []string, question, whereFilters string, filterParams []any, maxTokens, limit int) columnarLookupPlan {
+	plainWhere := combineWhere(whereFilters)
+	plainPlan := func() columnarLookupPlan {
+		return columnarLookupPlan{
+			LookupSQL:   "SELECT * FROM t" + plainWhere + " ORDER BY __row_number LIMIT " + strconv.Itoa(limit),
+			LookupArgs:  append([]any(nil), filterParams...),
+			CountSQL:    "SELECT COUNT(*) AS value FROM t" + plainWhere,
+			CountArgs:   append([]any(nil), filterParams...),
+			SourceTable: "t",
+			Where:       plainWhere,
+		}
+	}
+	if maxTokens <= 0 {
+		return plainPlan()
+	}
+	tokens := tableqa.Tokens(question)
+	if len(tokens) > maxTokens {
+		tokens = tokens[:maxTokens]
+	}
+	columns := tableqa.SQLColumnNames(header)
+	if len(tokens) == 0 || len(columns) == 0 {
+		return plainPlan()
+	}
+
+	searchAlias := unusedSearchTextAlias(columns)
+	whereClauses := make([]string, 0, len(tokens))
+	keywordParams := make([]any, 0, len(tokens))
+	orderParts := make([]string, 0, len(tokens))
+	scoreParams := make([]any, 0, len(tokens))
+	for _, token := range tokens {
+		pattern := "%" + escapeLikeValue(token) + "%"
+		whereClauses = append(whereClauses, searchAlias+" LIKE ? ESCAPE '!'")
+		keywordParams = append(keywordParams, pattern)
+		orderParts = append(orderParts, "CASE WHEN "+searchAlias+" LIKE ? ESCAPE '!' THEN 1 ELSE 0 END")
+		scoreParams = append(scoreParams, pattern)
+	}
+	whereKeyword := "(" + strings.Join(whereClauses, " OR ") + ")"
+	scoreOrder := "(" + strings.Join(orderParts, " + ") + ") DESC"
+	where := combineWhere(whereFilters, whereKeyword)
+	order := scoreOrder + ", __row_number"
+
+	cteOpen := "WITH __s AS (SELECT *, LOWER(concat_ws(' ', "
+	cteClose := ")) AS " + searchAlias + " FROM t) "
+	lookupTail := "SELECT * EXCLUDE (" + searchAlias + ") FROM __s" + where + " ORDER BY " + order + " LIMIT " + strconv.Itoa(limit)
+	countTail := "SELECT COUNT(*) AS value FROM __s" + where
+	maxTailLen := len(lookupTail)
+	if len(countTail) > maxTailLen {
+		maxTailLen = len(countTail)
+	}
+	colBudget := maxTableSQLLength - len(cteOpen) - len(cteClose) - maxTailLen
+
+	var colList strings.Builder
+	included := 0
+	for _, column := range columns {
+		if included >= maxColumnarConcatColumns {
+			break
+		}
+		quoted := quoteSQL(column)
+		addLen := len(quoted)
+		if included > 0 {
+			addLen += 2
+		}
+		if colList.Len()+addLen > colBudget {
+			break
+		}
+		if included > 0 {
+			colList.WriteString(", ")
+		}
+		colList.WriteString(quoted)
+		included++
+	}
+	if included == 0 {
+		return plainPlan()
+	}
+
+	ctePrefix := cteOpen + colList.String() + cteClose
+	countArgs := append(append([]any{}, filterParams...), keywordParams...)
+	lookupArgs := append(append([]any{}, countArgs...), scoreParams...)
+	return columnarLookupPlan{
+		LookupSQL:   ctePrefix + lookupTail,
+		LookupArgs:  lookupArgs,
+		CountSQL:    ctePrefix + countTail,
+		CountArgs:   countArgs,
+		CTEPrefix:   ctePrefix,
+		SourceTable: "__s",
+		Where:       where,
+		SearchAlias: searchAlias,
+		ColumnCount: included,
+	}
+}
+
 func columnarKeywordClause(header []string, question string) (string, []any, string, []any) {
 	return columnarKeywordClauseWithLimit(header, question, 8)
 }
@@ -162,10 +282,13 @@ func columnarKeywordClauseWithLimit(header []string, question string, maxTokens 
 	if len(tokens) > maxTokens {
 		tokens = tokens[:maxTokens]
 	}
-	if len(tokens) == 0 {
+	columns := tableqa.SQLColumnNames(header)
+	if len(tokens) == 0 || len(columns) == 0 {
 		return "", nil, "", nil
 	}
-	columns := tableqa.SQLColumnNames(header)
+	if len(columns) > maxColumnarConcatColumns {
+		columns = columns[:maxColumnarConcatColumns]
+	}
 	quoted := make([]string, 0, len(columns))
 	for _, column := range columns {
 		quoted = append(quoted, quoteSQL(column))
@@ -199,8 +322,12 @@ func combineWhere(parts ...string) string {
 }
 
 func (s *Service) columnarCount(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, where string, params []any) (int64, error) {
+	return s.columnarCountSQL(ctx, principal, knowledgeBaseID, asset, "SELECT COUNT(*) AS value FROM t"+where, params)
+}
+
+func (s *Service) columnarCountSQL(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, sql string, params []any) (int64, error) {
 	result, err := s.QueryTableSQL(ctx, principal, knowledgeBaseID, TableSQLQuery{
-		AssetID: asset.ID, SQL: "SELECT COUNT(*) AS value FROM t" + where, Params: params, Limit: 1,
+		AssetID: asset.ID, SQL: sql, Params: params, Limit: 1,
 	})
 	if err != nil {
 		return 0, err
@@ -304,18 +431,9 @@ func (s *Service) lookupColumnar(ctx context.Context, principal authz.Principal,
 	if maxKeywordTokens < 0 {
 		maxKeywordTokens = 0
 	}
-	whereKeyword, keywordParams, scoreOrder, scoreParams := columnarKeywordClauseWithLimit(header, input.Question, maxKeywordTokens)
-	params := append(append([]any{}, filterParams...), keywordParams...)
-	where := combineWhere(whereFilters, whereKeyword)
 	limit := normalizeLimit(input.Limit, 20, 200)
-	order := "__row_number"
-	allParams := params
-	if scoreOrder != "" {
-		order = scoreOrder + ", __row_number"
-		allParams = append(append([]any{}, params...), scoreParams...)
-	}
-	sql := "SELECT * FROM t" + where + " ORDER BY " + order + " LIMIT " + strconv.Itoa(limit)
-	result, err := s.executeColumnarSQL(ctx, principal, knowledgeBaseID, asset, sql, allParams, false, limit)
+	lookup := buildColumnarLookupPlan(header, input.Question, whereFilters, filterParams, maxKeywordTokens, limit)
+	result, err := s.executeColumnarSQL(ctx, principal, knowledgeBaseID, asset, lookup.LookupSQL, lookup.LookupArgs, false, limit)
 	if err != nil {
 		return TableAskResult{}, err
 	}
@@ -345,7 +463,7 @@ func (s *Service) lookupColumnar(ctx context.Context, principal authz.Principal,
 		StorageMode: asset.StorageMode, ParseStatus: asset.ParseStatus, Truncated: asset.Truncated,
 		Rows: []TableRowView{},
 	}
-	count, err := s.columnarCount(ctx, principal, knowledgeBaseID, asset, where, params)
+	count, err := s.columnarCountSQL(ctx, principal, knowledgeBaseID, asset, lookup.CountSQL, lookup.CountArgs)
 	if err != nil {
 		return TableAskResult{}, err
 	}

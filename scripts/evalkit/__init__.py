@@ -15,7 +15,7 @@ from .auth import (
     parse_actor_keys,
 )
 from .client import Client, DEV_HEADERS, DEV_TENANT_ID, DEV_USER_ID, dev_headers, parse_sse
-from .dataset import DatasetError, load_set, validate_common
+from .dataset import DatasetError, load_set, marker_matches_content, validate_common
 from .metrics import mean, percentile, rate
 from .probes import PERMISSION_PROBES, run_permission_probes
 from .report import base_url_for_report, resolve_report_path, write_report
@@ -48,6 +48,7 @@ __all__ = [
     "evaluate_integrity",
     "extract_key_facts",
     "load_set",
+    "marker_matches_content",
     "mean",
     "normalize_answer_text",
     "parse_actor_keys",

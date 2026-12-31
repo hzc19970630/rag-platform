@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -32,10 +33,17 @@ from common import (  # noqa: E402
     PluginHTTPServer,
     PluginItem,
     TokenCache,
+    UpstreamHTTPError,
     decode_cursor,
     encode_cursor,
+    http_bytes_request,
+    http_json_request,
+    is_updated_since,
+    parse_timestamp_utc,
     safe_path_segment,
+    serve_plugin,
     sign_request,
+    url_origin,
     validate_upstream_url,
     verify_signature,
 )
@@ -302,7 +310,7 @@ class TestConnectorPluginsV2(unittest.TestCase):
             self.assertEqual(status, 401)
 
             # Valid signed request -> 200
-            status, _, _ = srv.request("POST", "/v2/test", {"connectorId": "c1"})
+            status, _, _ = srv.request("POST", "/v2/test", {"connectorId": "c1", "config": {"useDemoData": True}})
             self.assertEqual(status, 200)
 
         # Deterministic canonical vector matching Go SignPluginRequest.
@@ -905,6 +913,7 @@ class TestConnectorPluginsV2(unittest.TestCase):
         hardened = PluginHTTPServer(
             ("127.0.0.1", 0),
             _SlowTestPlugin(),
+            allow_insecure_no_auth=True,
             request_timeout=0.2,
             max_workers=1,
         )
@@ -1069,6 +1078,901 @@ class TestConnectorPluginsV2(unittest.TestCase):
         unresolved_acl = page.items[4]["acl"]
         self.assertEqual(unresolved_acl["groups"], ["confluence:restricted:unresolved"])
         self.assertNotIn("confluence:space:ENG", unresolved_acl["groups"])
+
+    def test_p1_10_pinned_dns_rebinding_sni_and_proxy_bypass(self) -> None:
+        # 1. DNS rebinding TOCTOU: getaddrinfo is called ONCE and socket dials that exact IP,
+        #    never re-resolving to a rebound loopback IP on a 2nd lookup.
+        class _FakePinnedSocket:
+            def __init__(self, family: int, socktype: int, proto: int) -> None:
+                self.family = family
+                self.socktype = socktype
+                self.proto = proto
+                self.connected_to: Optional[Any] = None
+                self.closed = False
+                self._buf = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+                self._pos = 0
+
+            def settimeout(self, _t: Any) -> None:
+                pass
+
+            def bind(self, _addr: Any) -> None:
+                pass
+
+            def connect(self, sockaddr: Any) -> None:
+                self.connected_to = sockaddr
+
+            def sendall(self, _data: bytes) -> None:
+                pass
+
+            def makefile(self, mode: str = "rb", *_args: Any, **_kwargs: Any) -> Any:
+                import io
+
+                return io.BytesIO(self._buf)
+
+            def close(self) -> None:
+                self.closed = True
+
+        dialed: List[Any] = []
+        created_sockets: List[_FakePinnedSocket] = []
+
+        def _fake_socket_ctor(family: int, socktype: int, proto: int = 0) -> _FakePinnedSocket:
+            s = _FakePinnedSocket(family, socktype, proto)
+            orig_connect = s.connect
+
+            def _track(addr: Any) -> None:
+                dialed.append(addr)
+                orig_connect(addr)
+
+            s.connect = _track  # type: ignore[method-assign]
+            created_sockets.append(s)
+            return s
+
+        rebind_answers = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))],
+        ]
+        prev_proxy = os.environ.get("HTTP_PROXY")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:9999"
+        try:
+            with mock.patch("common.socket.getaddrinfo", side_effect=rebind_answers) as mock_dns, mock.patch(
+                "common.socket.socket", side_effect=_fake_socket_ctor
+            ):
+                body, ct = http_bytes_request("GET", "http://rebind.example/doc", allow_private=False)
+                self.assertEqual(body, b"ok")
+                self.assertEqual(ct, "text/plain")
+                self.assertEqual(mock_dns.call_count, 1, "DNS must be resolved exactly once per request")
+                self.assertEqual(dialed, [("93.184.216.34", 80)])
+        finally:
+            if prev_proxy is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = prev_proxy
+
+        # 2. Mixed DNS answer containing ANY private/loopback IP must fail closed BEFORE dialing.
+        dialed.clear()
+        mixed_dns = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+        with mock.patch("common.socket.getaddrinfo", return_value=mixed_dns), mock.patch(
+            "common.socket.socket", side_effect=_fake_socket_ctor
+        ):
+            with self.assertRaises(ValueError):
+                http_bytes_request("GET", "https://dual-evil.example/api", allow_private=False)
+            self.assertEqual(dialed, [], "must never dial socket when any resolved IP is blocked")
+
+        # 3. _PinnedHTTPSConnection dials pinned IP directly and passes original hostname as TLS server_hostname.
+        dialed.clear()
+        sni_hosts: List[str] = []
+
+        class _FakeSSLContext:
+            verify_mode = ssl.CERT_REQUIRED
+            check_hostname = True
+
+            def wrap_socket(self, sock: Any, *, server_hostname: str = "") -> Any:
+                sni_hosts.append(server_hostname)
+                return sock
+
+        public_v4 = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with mock.patch("common.socket.getaddrinfo", return_value=public_v4) as mock_dns, mock.patch(
+            "common.socket.socket", side_effect=_fake_socket_ctor
+        ):
+            conn = plugin_common._PinnedHTTPSConnection(
+                "api.example.com", 443, allow_private=False, context=_FakeSSLContext()  # type: ignore[arg-type]
+            )
+            conn.connect()
+            self.assertEqual(mock_dns.call_count, 1)
+            self.assertEqual(dialed, [("93.184.216.34", 443)])
+            self.assertEqual(sni_hosts, ["api.example.com"])
+
+    def test_p1_10_fail_closed_auth_and_empty_secret(self) -> None:
+        # 1. verify_signature fails closed on empty/whitespace secret.
+        for empty_sec in ("", "   "):
+            ok, reason = verify_signature(empty_sec, "1735571846", "POST", "/v2/test", b"{}", "sha256=deadbeef")
+            self.assertFalse(ok)
+            self.assertTrue(reason)
+
+        # 2. PluginHTTPServer fails closed without configured auth unless allow_insecure_no_auth=True.
+        plugin = FeishuConnectorPlugin()
+        with self.assertRaises(ValueError):
+            PluginHTTPServer(("127.0.0.1", 0), plugin)
+
+        # Partial static auth (header without secret or secret without header) must raise ValueError.
+        with self.assertRaises(ValueError):
+            PluginHTTPServer(("127.0.0.1", 0), plugin, auth_header="X-Plugin-Auth", auth_secret="")
+        with self.assertRaises(ValueError):
+            PluginHTTPServer(("127.0.0.1", 0), plugin, auth_header="", auth_secret="secret-only")
+        with self.assertRaises(ValueError):
+            PluginHTTPServer(("127.0.0.1", 0), plugin, auth_header="X-Plugin-Auth", allow_insecure_no_auth=True)
+
+        # Signing-secret-only, static-header-only, and explicit opt-in all construct cleanly.
+        for kwargs in (
+            {"signing_secret": "hmac-only"},
+            {"auth_header": "X-Auth", "auth_secret": "tok-only"},
+            {"allow_insecure_no_auth": True},
+        ):
+            srv = PluginHTTPServer(("127.0.0.1", 0), plugin, **kwargs)  # type: ignore[arg-type]
+            srv.server_close()
+
+        # 3. serve_plugin fails fast (SystemExit code 2) when auth env vars are absent without --allow-insecure-no-auth.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("CONNECTOR_PLUGIN_SIGNING_SECRET", "CONNECTOR_PLUGIN_AUTH_HEADER", "CONNECTOR_PLUGIN_AUTH_SECRET")
+        }
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(sys, "argv", ["plugin.py"]):
+            with self.assertRaises(SystemExit) as exit_ctx:
+                serve_plugin(plugin, default_port=9999)
+            self.assertEqual(exit_ctx.exception.code, 2)
+
+    def test_p1_10_upstream_http_error_mapping_and_token_cache_invalidation(self) -> None:
+        # 1. TokenCache.invalidate and invalidate_if_matches semantics.
+        clock = [10.0]
+        cache = TokenCache(now_fn=lambda: clock[0])
+        cache.set("k1", "tok-old", 300.0)
+        self.assertFalse(cache.invalidate_if_matches("k1", "tok-wrong"))
+        self.assertEqual(cache.get("k1"), "tok-old")
+        self.assertTrue(cache.invalidate_if_matches("k1", "tok-old"))
+        self.assertIsNone(cache.get("k1"))
+
+        cache.set("k2", "tok-a", 300.0)
+        cache.invalidate("k2")
+        self.assertIsNone(cache.get("k2"))
+
+        # 2. UpstreamHTTPError raised from http_bytes_request + mapped in PluginHTTPServer.do_POST without leaking secrets.
+        class _StatusUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                code = int(self.path.strip("/") or "500")
+                body = b'{"secret_token":"LEAK_ME_NOT_999"}'
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                if code == 429:
+                    self.send_header("Retry-After", "42")
+                elif code == 503:
+                    self.send_header("Retry-After", "15")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), _StatusUpstream)
+        t = threading.Thread(target=up.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{up.server_port}"
+
+        class _ProxyErrPlugin(BaseConnectorPlugin):
+            plugin_type = "proxy_err_test"
+
+            def config_schema(self) -> Dict[str, Any]:
+                return {"type": "object", "properties": {}}
+
+            def test_connection(self, connector_id: str, config: Dict[str, Any], credential: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                code = config.get("code")
+                if code == "timeout":
+                    raise UpstreamHTTPError(504, "upstream timeout secret=ABC")
+                http_bytes_request("GET", f"{base_url}/{code}", allow_private=True)
+                return {"ok": True}
+
+            def fetch_manifest_page(self, *args: Any, **kwargs: Any) -> ManifestPage:
+                return ManifestPage(items=[])
+
+            def fetch_file(self, *args: Any, **kwargs: Any) -> Tuple[bytes, str]:
+                return b"", "text/plain"
+
+        try:
+            with _RunningPlugin(_ProxyErrPlugin()) as srv:
+                cases = [
+                    (401, 401, None),
+                    (403, 403, None),
+                    (404, 404, None),
+                    (429, 429, "42"),
+                    (500, 502, None),
+                    (503, 503, "15"),
+                    ("timeout", 504, None),
+                ]
+                for upstream_code, expected_status, expected_ra in cases:
+                    payload = json.dumps({"connectorId": "c1", "config": {"code": upstream_code}}).encode("utf-8")
+                    ts = str(int(time.time()))
+                    sig = sign_request(srv.signing_secret, ts, "POST", "/v2/test", payload)
+                    req = urllib.request.Request(
+                        srv.base_url + "/v2/test",
+                        data=payload,
+                        headers={
+                            "Content-Type": "application/json",
+                            srv.auth_header: srv.auth_secret,
+                            SIGNATURE_TIMESTAMP_HEADER: ts,
+                            SIGNATURE_HEADER: sig,
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=5)
+                    err = ctx.exception
+                    raw = err.read().decode("utf-8")
+                    self.assertEqual(err.code, expected_status, f"upstream={upstream_code}")
+                    self.assertNotIn("LEAK_ME_NOT_999", raw)
+                    if expected_ra is not None:
+                        self.assertEqual(err.headers.get("Retry-After"), expected_ra)
+        finally:
+            up.shutdown()
+            up.server_close()
+            t.join(timeout=5)
+
+    def test_p1_10_token_refresh_retry_once_feishu_wecom_dingtalk(self) -> None:
+        state = {
+            "feishu_mints": 0,
+            "wecom_mints": 0,
+            "dingtalk_mints": 0,
+            "fail_all": False,
+        }
+
+        class _RefreshingUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def _json(self, status: int, obj: Dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == "/open-apis/auth/v3/tenant_access_token/internal":
+                    state["feishu_mints"] += 1
+                    self._json(200, {"code": 0, "tenant_access_token": f"t-f-{state['feishu_mints']}", "expire": 7200})
+                    return
+                if parsed.path == "/v1.0/oauth2/accessToken":
+                    state["dingtalk_mints"] += 1
+                    self._json(200, {"accessToken": f"dt-{state['dingtalk_mints']}", "expireIn": 7200})
+                    return
+                if parsed.path == "/cgi-bin/wedoc/document/get":
+                    tok = (qs.get("access_token") or [""])[0]
+                    if state["fail_all"] or tok == "wc-1":
+                        self._json(200, {"errcode": 42001, "errmsg": "access_token expired"})
+                        return
+                    self._json(200, {"errcode": 0, "document": {"title": "Refreshed WeCom Doc"}})
+                    return
+                self._json(404, {})
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/open-apis/docx/v1/documents/doc1/raw_content":
+                    auth = self.headers.get("Authorization", "")
+                    if state["fail_all"] or auth == "Bearer t-f-1":
+                        self._json(200, {"code": 99991663, "msg": "tenant_access_token invalid"})
+                        return
+                    self._json(200, {"code": 0, "data": {"content": "# Refreshed Feishu"}})
+                    return
+                if parsed.path == "/cgi-bin/gettoken":
+                    state["wecom_mints"] += 1
+                    self._json(200, {"errcode": 0, "access_token": f"wc-{state['wecom_mints']}", "expires_in": 7200})
+                    return
+                if parsed.path == "/v1.0/doc/workspaces/ws1/docs/n1":
+                    tok = self.headers.get("x-acs-dingtalk-access-token", "")
+                    if state["fail_all"] or tok == "dt-1":
+                        self._json(401, {"code": "InvalidAuthentication"})
+                        return
+                    self._json(200, {"content": "# Refreshed DingTalk"})
+                    return
+                self._json(404, {})
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), _RefreshingUpstream)
+        t = threading.Thread(target=up.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{up.server_port}"
+        prev_allow = os.environ.get("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM")
+        try:
+            os.environ["CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM"] = "1"
+
+            # 1. Feishu: expired code 99991663 invalidates cached token and retries once -> succeeds.
+            feishu = FeishuConnectorPlugin()
+            f_cfg = {"apiBaseUrl": base_url, "appId": "cli_1", "spaceIds": ["spc1"], "useDemoData": False}
+            f_cred = {"token": "sec-1"}
+            raw_f, _ = feishu.fetch_file("c1", f_cfg, f_cred, {"id": "feishu:wiki:spc1:doc1"})
+            self.assertEqual(raw_f, b"# Refreshed Feishu")
+            self.assertEqual(state["feishu_mints"], 2)
+
+            # 2. WeCom: errcode 42001 invalidates cached token and retries once -> succeeds.
+            wecom = WeComConnectorPlugin()
+            w_cfg = {"apiBaseUrl": base_url, "corpId": "ww1", "spaceIds": ["sp1"], "useDemoData": False}
+            w_cred = {"token": "wsec-1"}
+            raw_w, _ = wecom.fetch_file("c2", w_cfg, w_cred, {"id": "wecom:wedoc:sp1:d1"})
+            self.assertIn(b"Refreshed WeCom Doc", raw_w)
+            self.assertEqual(state["wecom_mints"], 2)
+
+            # 3. DingTalk: HTTP 401 invalidates cached token and retries once -> succeeds.
+            dt = DingTalkConnectorPlugin()
+            d_cfg = {"apiBaseUrl": base_url, "appKey": "dk1", "operatorId": "op1", "workspaceIds": ["ws1"], "useDemoData": False}
+            d_cred = {"token": "dsec-1"}
+            raw_d, _ = dt.fetch_file("c3", d_cfg, d_cred, {"id": "dingtalk:ws1:n1"})
+            self.assertEqual(raw_d, b"# Refreshed DingTalk")
+            self.assertEqual(state["dingtalk_mints"], 2)
+
+            # 4. If retry ALSO fails with 401 / expired code, all 3 propagate UpstreamHTTPError(401) (no infinite loop).
+            state["fail_all"] = True
+            with self.assertRaises(UpstreamHTTPError) as f_err:
+                feishu.fetch_file("c1", f_cfg, f_cred, {"id": "feishu:wiki:spc1:doc1"})
+            self.assertEqual(f_err.exception.status, 401)
+            self.assertEqual(state["feishu_mints"], 3)
+
+            with self.assertRaises(UpstreamHTTPError) as w_err:
+                wecom.fetch_file("c2", w_cfg, w_cred, {"id": "wecom:wedoc:sp1:d1"})
+            self.assertEqual(w_err.exception.status, 401)
+            self.assertEqual(state["wecom_mints"], 3)
+
+            with self.assertRaises(UpstreamHTTPError) as d_err:
+                dt.fetch_file("c3", d_cfg, d_cred, {"id": "dingtalk:ws1:n1"})
+            self.assertEqual(d_err.exception.status, 401)
+            self.assertEqual(state["dingtalk_mints"], 3)
+        finally:
+            if prev_allow is None:
+                os.environ.pop("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM", None)
+            else:
+                os.environ["CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM"] = prev_allow
+            up.shutdown()
+            up.server_close()
+            t.join(timeout=5)
+
+    def test_p1_10_live_cursor_pagination_and_bounded_test_connection(self) -> None:
+        calls: Dict[str, List[Any]] = {"feishu": [], "wecom": [], "dingtalk": []}
+
+        class _PagedUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def _json(self, obj: Dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == "/open-apis/wiki/v2/spaces/s1/nodes":
+                    pt = (qs.get("page_token") or [""])[0]
+                    ps = int((qs.get("page_size") or ["50"])[0])
+                    calls["feishu"].append(("s1", pt, ps))
+                    if not pt:
+                        self._json({
+                            "code": 0,
+                            "data": {
+                                "items": [{"obj_token": "f1", "obj_type": "docx", "title": "F1", "obj_edit_time": "1"}],
+                                "has_more": True,
+                                "page_token": "tok_p2",
+                            },
+                        })
+                    else:
+                        self._json({
+                            "code": 0,
+                            "data": {
+                                "items": [{"obj_token": "f2", "obj_type": "docx", "title": "F2", "obj_edit_time": "2"}],
+                                "has_more": False,
+                            },
+                        })
+                    return
+                if parsed.path == "/open-apis/wiki/v2/spaces/s2/nodes":
+                    ps = int((qs.get("page_size") or ["50"])[0])
+                    calls["feishu"].append(("s2", "", ps))
+                    self._json({
+                        "code": 0,
+                        "data": {
+                            "items": [{"obj_token": "f3", "obj_type": "docx", "title": "F3", "obj_edit_time": "3"}],
+                            "has_more": False,
+                        },
+                    })
+                    return
+                if parsed.path.startswith("/open-apis/drive/v1/permissions/"):
+                    self._json({"code": 0, "data": {"items": []}})
+                    return
+                if parsed.path == "/cgi-bin/gettoken":
+                    self._json({"errcode": 0, "access_token": "wc-tok", "expires_in": 7200})
+                    return
+                if parsed.path.startswith("/v2.0/wiki/workspaces/"):
+                    self._json({"members": []})
+                    return
+                if parsed.path == "/v2.0/wiki/nodes":
+                    ws = (qs.get("parentNodeId") or [""])[0]
+                    nt = (qs.get("nextToken") or [""])[0]
+                    mr = int((qs.get("maxResults") or ["50"])[0])
+                    calls["dingtalk"].append((ws, nt, mr))
+                    if ws == "w1" and not nt:
+                        self._json({"nodes": [{"nodeId": "d1", "name": "D1", "type": "DOC"}], "nextToken": "dt_p2"})
+                    elif ws == "w1":
+                        self._json({"nodes": [{"nodeId": "d2", "name": "D2", "type": "DOC"}]})
+                    else:
+                        self._json({"nodes": [{"nodeId": "d3", "name": "D3", "type": "DOC"}]})
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/open-apis/auth/v3/tenant_access_token/internal":
+                    self._json({"code": 0, "tenant_access_token": "t-feishu", "expire": 7200})
+                    return
+                if parsed.path == "/v1.0/oauth2/accessToken":
+                    self._json({"accessToken": "dt-tok", "expireIn": 7200})
+                    return
+                if parsed.path == "/cgi-bin/wedrive/space_info":
+                    self._json({"errcode": 0, "space_info": {"auth_list": {"auth_info": []}}})
+                    return
+                if parsed.path == "/cgi-bin/wedrive/file_list":
+                    sp = body["spaceid"]
+                    start = body["start"]
+                    lim = body["limit"]
+                    calls["wecom"].append((sp, start, lim))
+                    if sp == "sp1" and start == 0:
+                        self._json({
+                            "errcode": 0,
+                            "has_more": True,
+                            "next_start": 1,
+                            "file_list": {"item": [{"fileid": "w1", "file_name": "a.md", "file_type": 2, "mtime": 1}]},
+                        })
+                    elif sp == "sp1":
+                        self._json({
+                            "errcode": 0,
+                            "has_more": False,
+                            "file_list": {"item": [{"fileid": "w2", "file_name": "b.md", "file_type": 2, "mtime": 2}]},
+                        })
+                    else:
+                        self._json({
+                            "errcode": 0,
+                            "has_more": False,
+                            "file_list": {"item": [{"fileid": "w3", "file_name": "c.md", "file_type": 2, "mtime": 3}]},
+                        })
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), _PagedUpstream)
+        t = threading.Thread(target=up.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{up.server_port}"
+        prev_allow = os.environ.get("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM")
+        try:
+            os.environ["CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM"] = "1"
+
+            # 1. Feishu single-page live pagination across 2 spaces (3 pages total) + bounded test_connection.
+            feishu = FeishuConnectorPlugin()
+            f_cfg = {"apiBaseUrl": base_url, "appId": "cli_1", "spaceIds": ["s1", "s2"], "useDemoData": False}
+            f_cred = {"token": "sec"}
+            test_f = feishu.test_connection("c1", f_cfg, f_cred)
+            self.assertTrue(test_f["ok"])
+            self.assertEqual(test_f["sampleCount"], 1)
+            self.assertEqual(calls["feishu"], [("s1", "", 5)], "test_connection must fetch only 1 bounded page")
+
+            calls["feishu"].clear()
+            f_ids: List[str] = []
+            cursor = ""
+            for page_no in range(3):
+                p = feishu.fetch_manifest_page("c1", f_cfg, f_cred, cursor=cursor, page_size=10, since="", max_items=10)
+                self.assertEqual(len(calls["feishu"]), page_no + 1, "each manifest call must fetch only 1 upstream page")
+                f_ids.extend(it["id"] for it in p.items)
+                if page_no < 2:
+                    self.assertTrue(p.has_more)
+                    dec = decode_cursor(p.next_cursor)
+                    self.assertIn("spaceIdx", dec)
+                    self.assertIn("pageToken", dec)
+                    cursor = p.next_cursor
+                else:
+                    self.assertFalse(p.has_more)
+                    self.assertEqual(p.next_cursor, "")
+            self.assertEqual(f_ids, ["feishu:wiki:s1:f1", "feishu:wiki:s1:f2", "feishu:wiki:s2:f3"])
+
+            # 2. WeCom single-page live pagination across 2 spaces (3 pages total) + bounded test_connection.
+            wecom = WeComConnectorPlugin()
+            w_cfg = {"apiBaseUrl": base_url, "corpId": "ww1", "spaceIds": ["sp1", "sp2"], "useDemoData": False}
+            w_cred = {"token": "sec"}
+            test_w = wecom.test_connection("c2", w_cfg, w_cred)
+            self.assertTrue(test_w["ok"])
+            self.assertEqual(test_w["sampleCount"], 1)
+            self.assertEqual(calls["wecom"], [("sp1", 0, 5)], "test_connection must fetch only 1 bounded page")
+
+            calls["wecom"].clear()
+            w_ids: List[str] = []
+            cursor = ""
+            for page_no in range(3):
+                p = wecom.fetch_manifest_page("c2", w_cfg, w_cred, cursor=cursor, page_size=10, since="", max_items=10)
+                self.assertEqual(len(calls["wecom"]), page_no + 1, "each manifest call must fetch only 1 upstream page")
+                w_ids.extend(it["id"] for it in p.items)
+                if page_no < 2:
+                    self.assertTrue(p.has_more)
+                    dec = decode_cursor(p.next_cursor)
+                    self.assertIn("spaceIdx", dec)
+                    self.assertIn("start", dec)
+                    cursor = p.next_cursor
+                else:
+                    self.assertFalse(p.has_more)
+            self.assertEqual(w_ids, ["wecom:wedrive:sp1:w1", "wecom:wedrive:sp1:w2", "wecom:wedrive:sp2:w3"])
+
+            # 3. DingTalk single-page live pagination across 2 workspaces (3 pages total) + bounded test_connection.
+            dt = DingTalkConnectorPlugin()
+            d_cfg = {
+                "apiBaseUrl": base_url,
+                "appKey": "dk1",
+                "operatorId": "op1",
+                "workspaceIds": ["w1", "w2"],
+                "useDemoData": False,
+            }
+            d_cred = {"token": "sec"}
+            test_d = dt.test_connection("c3", d_cfg, d_cred)
+            self.assertTrue(test_d["ok"])
+            self.assertEqual(test_d["sampleCount"], 1)
+            self.assertEqual(calls["dingtalk"], [("w1", "", 5)], "test_connection must fetch only 1 bounded page")
+
+            calls["dingtalk"].clear()
+            d_ids: List[str] = []
+            cursor = ""
+            for page_no in range(3):
+                p = dt.fetch_manifest_page("c3", d_cfg, d_cred, cursor=cursor, page_size=10, since="", max_items=10)
+                self.assertEqual(len(calls["dingtalk"]), page_no + 1, "each manifest call must fetch only 1 upstream page")
+                d_ids.extend(it["id"] for it in p.items)
+                if page_no < 2:
+                    self.assertTrue(p.has_more)
+                    dec = decode_cursor(p.next_cursor)
+                    self.assertIn("wsIdx", dec)
+                    self.assertIn("nextToken", dec)
+                    cursor = p.next_cursor
+                else:
+                    self.assertFalse(p.has_more)
+            self.assertEqual(d_ids, ["dingtalk:w1:d1", "dingtalk:w1:d2", "dingtalk:w2:d3"])
+
+            # 4. Confluence & SharePoint clamp page_size = min(page_size, max_items).
+            csp = ConfluenceSharePointPlugin()
+            seen_urls: List[str] = []
+
+            def _capture_json(_method: str, url: str, **_kwargs: Any) -> Dict[str, Any]:
+                seen_urls.append(url)
+                return {"results": [], "value": [], "_links": {}}
+
+            with mock.patch("confluence_sharepoint_plugin.validate_upstream_url"), mock.patch(
+                "confluence_sharepoint_plugin.http_json_request", side_effect=_capture_json
+            ):
+                csp.fetch_manifest_page(
+                    "c4",
+                    {"provider": "confluence", "baseUrl": "https://wiki.example.com", "useDemoData": False},
+                    {"type": "bearer", "token": "tok"},
+                    cursor="",
+                    page_size=100,
+                    since="",
+                    max_items=7,
+                )
+                csp.fetch_manifest_page(
+                    "c5",
+                    {"provider": "sharepoint", "baseUrl": "https://graph.microsoft.com", "siteId": "s1", "useDemoData": False},
+                    {"type": "bearer", "token": "tok"},
+                    cursor="",
+                    page_size=100,
+                    since="",
+                    max_items=7,
+                )
+            self.assertIn("limit=7", seen_urls[0])
+            self.assertIn("%24top=7", seen_urls[1])
+        finally:
+            if prev_allow is None:
+                os.environ.pop("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM", None)
+            else:
+                os.environ["CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM"] = prev_allow
+            up.shutdown()
+            up.server_close()
+            t.join(timeout=5)
+
+    def test_p1_10_use_demo_data_defaults_false_and_fails_closed(self) -> None:
+        plugins: List[Tuple[BaseConnectorPlugin, Dict[str, Any]]] = [
+            (FeishuConnectorPlugin(), {}),
+            (WeComConnectorPlugin(), {}),
+            (DingTalkConnectorPlugin(), {}),
+            (ConfluenceSharePointPlugin(), {"provider": "confluence"}),
+            (ConfluenceSharePointPlugin(), {"provider": "sharepoint"}),
+        ]
+        for plugin, base_cfg in plugins:
+            schema = plugin.config_schema()
+            self.assertIs(
+                schema["properties"]["useDemoData"]["default"],
+                False,
+                f"{plugin.plugin_type} schema useDemoData default must be False",
+            )
+            # Without explicit useDemoData=True and without live credentials, all 3 operations fail closed (HTTP 400).
+            with _RunningPlugin(plugin) as srv:
+                for bad_cfg in (base_cfg, {**base_cfg, "useDemoData": False}, {**base_cfg, "useDemoData": "true"}):
+                    st_test, _, _ = srv.request("POST", "/v2/test", {"connectorId": "c1", "config": bad_cfg})
+                    self.assertEqual(st_test, 400, f"{plugin.plugin_type} /v2/test must fail closed for {bad_cfg}")
+                    st_man, _, _ = srv.request("POST", "/v2/manifest", {"connectorId": "c1", "config": bad_cfg})
+                    self.assertEqual(st_man, 400, f"{plugin.plugin_type} /v2/manifest must fail closed for {bad_cfg}")
+                    st_fetch, _, _ = srv.request(
+                        "POST",
+                        "/v2/fetch",
+                        {"connectorId": "c1", "config": bad_cfg, "item": {"id": "some:item:1"}},
+                    )
+                    self.assertEqual(st_fetch, 400, f"{plugin.plugin_type} /v2/fetch must fail closed for {bad_cfg}")
+
+    def test_p1_10_adversarial_review_fixes(self) -> None:
+        # 1. High #9: IPv6 zone-ID IMDS bypass blocked (even allow_private=True), while [::1] works under allow_private=True.
+        for zone_url in (
+            "http://[fe80::1%25eth0]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254%25lo]/latest/meta-data/",
+            "http://[fe80::1%eth0]/",
+        ):
+            with self.assertRaises(ValueError, msg=f"zone URL must be blocked: {zone_url}"):
+                validate_upstream_url(zone_url, allow_private=True)
+
+        parsed_v6_lo = validate_upstream_url("http://[::1]:8080/api", allow_private=True)
+        self.assertEqual(parsed_v6_lo.hostname, "::1")
+        with self.assertRaises(ValueError):
+            validate_upstream_url("http://[::1]:8080/api", allow_private=False)
+
+        # 2. Medium #13 & Low #15: invalid ports, url_origin default-port normalization, TokenCache NaN/inf/clamp.
+        for bad_port_url in ("https://example.com:99999/api", "https://example.com:abc/api"):
+            with self.assertRaises(ValueError):
+                validate_upstream_url(bad_port_url, resolve_dns=False)
+        self.assertEqual(url_origin("https://open.feishu.cn:443/x"), url_origin("https://open.feishu.cn/y"))
+        self.assertEqual(url_origin("http://api.example.com:80/x"), url_origin("http://api.example.com/y"))
+
+        clock = [100.0]
+        cache = TokenCache(now_fn=lambda: clock[0])
+        cache.set("nan-k", "tok", float("nan"))
+        cache.set("inf-k", "tok", float("inf"))
+        self.assertIsNone(cache.get("nan-k"))
+        self.assertIsNone(cache.get("inf-k"))
+        cache.set("big-k", "tok-clamped", 10_000_000.0)
+        clock[0] = 100.0 + 86400.0
+        self.assertIsNone(cache.get("big-k"), "TTL must be clamped to <= 86400s")
+
+        # 3. High #8: parse_timestamp_utc & is_updated_since compare Unix sec/ms against ISO-8601 cleanly.
+        self.assertIsNotNone(parse_timestamp_utc("2026-03-01T00:00:00Z"))
+        self.assertFalse(is_updated_since("1700000000", "2026-01-01T00:00:00Z"))
+        self.assertTrue(is_updated_since("1772342400", "2026-01-01T00:00:00Z"))
+        self.assertTrue(is_updated_since(1772342400000, "2026-01-01T00:00:00Z"))
+        self.assertFalse(is_updated_since(1700000000000, "2026-01-01T00:00:00Z"))
+
+        # 4. Critical #4, High #8, High #9, Medium #13/#14, Low #16 end-to-end against mock upstream.
+        mode = {"feishu_nodes_code": 0, "feishu_perm_code": 0, "feishu_doc_code": 0, "wecom_list_err": 0, "wecom_info_err": 0}
+
+        class _AdversarialUpstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def _json(self, obj: Any, status: int = 200) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/bad-json":
+                    body = b"<html>not json</html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path == "/json-array":
+                    self._json([1, 2, 3])
+                    return
+                if parsed.path == "/open-apis/wiki/v2/spaces/s1/nodes":
+                    if mode["feishu_nodes_code"]:
+                        self._json({"code": mode["feishu_nodes_code"], "msg": "SECRET_INTERNAL_FEISHU_ERR"})
+                        return
+                    self._json({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {"obj_token": "old_doc", "obj_type": "docx", "title": "Old", "obj_edit_time": "1700000000"},
+                                {"obj_token": "new_doc", "obj_type": "docx", "title": "New", "obj_edit_time": "1772342400"},
+                            ],
+                            "has_more": False,
+                        },
+                    })
+                    return
+                if parsed.path.startswith("/open-apis/drive/v1/permissions/"):
+                    if mode["feishu_perm_code"]:
+                        self._json({"code": mode["feishu_perm_code"], "msg": "SECRET_PERM_ERR"})
+                        return
+                    self._json({"code": 0, "data": {"items": []}})
+                    return
+                if parsed.path == "/open-apis/docx/v1/documents/new_doc/raw_content":
+                    if mode["feishu_doc_code"]:
+                        self._json({"code": mode["feishu_doc_code"], "msg": "SECRET_DOC_ERR"})
+                        return
+                    self._json({"code": 0, "data": {"content": "# ok"}})
+                    return
+                if parsed.path == "/cgi-bin/gettoken":
+                    self._json({"errcode": 0, "access_token": "wc-tok", "expires_in": 7200})
+                    return
+                if parsed.path == "/redirect-to-evil":
+                    self.send_response(302)
+                    self.send_header("Location", "https://attacker.example/steal.bin")
+                    self.end_headers()
+                    return
+                self._json({}, status=404)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/open-apis/auth/v3/tenant_access_token/internal":
+                    self._json({"code": 0, "tenant_access_token": "t-f-adv", "expire": 7200})
+                    return
+                if parsed.path == "/cgi-bin/wedrive/space_info":
+                    if mode["wecom_info_err"]:
+                        self._json({"errcode": mode["wecom_info_err"], "errmsg": "SECRET_WECOM_INFO"})
+                        return
+                    self._json({"errcode": 0, "space_info": {"auth_list": {"auth_info": []}}})
+                    return
+                if parsed.path == "/cgi-bin/wedrive/file_list":
+                    if mode["wecom_list_err"]:
+                        self._json({"errcode": mode["wecom_list_err"], "errmsg": "SECRET_WECOM_LIST"})
+                        return
+                    self._json({
+                        "errcode": 0,
+                        "has_more": False,
+                        "next_start": "",
+                        "file_list": {
+                            "item": [
+                                {"fileid": "old_f", "file_name": "old.md", "file_type": 2, "mtime": 1700000000},
+                                {"fileid": "new_f", "file_name": "new.md", "file_type": 2, "mtime": 1772342400},
+                            ]
+                        },
+                    })
+                    return
+                if parsed.path == "/cgi-bin/wedrive/file_download":
+                    host = self.headers.get("Host")
+                    self._json({"errcode": 0, "download_url": f"http://{host}/redirect-to-evil"})
+                    return
+                self._json({}, status=404)
+
+        up = ThreadingHTTPServer(("127.0.0.1", 0), _AdversarialUpstream)
+        t = threading.Thread(target=up.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{up.server_port}"
+        prev_allow = os.environ.get("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM")
+        try:
+            os.environ["CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM"] = "1"
+
+            # Medium #13: Non-JSON and non-object JSON raise UpstreamHTTPError(502).
+            for path in ("/bad-json", "/json-array"):
+                with self.assertRaises(UpstreamHTTPError) as je:
+                    http_json_request("GET", f"{base_url}{path}", allow_private=True)
+                self.assertEqual(je.exception.status, 502)
+
+            # High #8 + Low #16: Feishu filters Unix epoch obj_edit_time against ISO-8601 `since` & omits demo default_acl.
+            feishu = FeishuConnectorPlugin()
+            self.assertNotIn("folderTokens", feishu.config_schema()["properties"])
+            f_cfg = {"apiBaseUrl": base_url, "appId": "cli_1", "spaceIds": ["s1"], "useDemoData": False}
+            f_cred = {"token": "sec"}
+            f_page = feishu.fetch_manifest_page(
+                "c1", f_cfg, f_cred, cursor="", page_size=10, since="2026-01-01T00:00:00Z", max_items=10
+            )
+            self.assertEqual([it["id"] for it in f_page.items], ["feishu:wiki:s1:new_doc"])
+            self.assertIsNone(f_page.default_acl, "live Feishu manifest must not emit demo placeholder default_acl")
+
+            # Critical #4: Feishu HTTP 200 non-zero codes raise UpstreamHTTPError with mapped status & no secret leak.
+            mode["feishu_nodes_code"] = 99991400
+            with self.assertRaises(UpstreamHTTPError) as fn_err:
+                feishu.fetch_manifest_page("c1", f_cfg, f_cred, cursor="", page_size=10, since="", max_items=10)
+            self.assertEqual(fn_err.exception.status, 429)
+            self.assertNotIn("SECRET_INTERNAL_FEISHU_ERR", str(fn_err.exception))
+            mode["feishu_nodes_code"] = 0
+
+            mode["feishu_perm_code"] = 99991672
+            with self.assertRaises(UpstreamHTTPError) as fp_err:
+                feishu.fetch_manifest_page("c1", f_cfg, f_cred, cursor="", page_size=10, since="", max_items=10)
+            self.assertEqual(fp_err.exception.status, 403)
+            self.assertNotIn("SECRET_PERM_ERR", str(fp_err.exception))
+            mode["feishu_perm_code"] = 0
+
+            mode["feishu_doc_code"] = 1770002
+            with self.assertRaises(UpstreamHTTPError) as fd_err:
+                feishu.fetch_file("c1", f_cfg, f_cred, {"id": "feishu:wiki:s1:new_doc"})
+            self.assertEqual(fd_err.exception.status, 404)
+            mode["feishu_doc_code"] = 0
+
+            # High #8 + Low #16: WeCom filters mtime against ISO-8601 `since` & handles next_start="" defensively.
+            wecom = WeComConnectorPlugin()
+            w_cfg = {"apiBaseUrl": base_url, "corpId": "ww1", "spaceIds": ["sp1"], "useDemoData": False}
+            w_cred = {"token": "sec"}
+            w_page = wecom.fetch_manifest_page(
+                "c2", w_cfg, w_cred, cursor="", page_size=10, since="2026-01-01T00:00:00Z", max_items=10
+            )
+            self.assertEqual([it["id"] for it in w_page.items], ["wecom:wedrive:sp1:new_f"])
+
+            # Critical #4: WeCom HTTP 200 non-zero errcode raises UpstreamHTTPError with mapped status & no secret leak.
+            mode["wecom_list_err"] = 45009
+            with self.assertRaises(UpstreamHTTPError) as wl_err:
+                wecom.fetch_manifest_page("c2", w_cfg, w_cred, cursor="", page_size=10, since="", max_items=10)
+            self.assertEqual(wl_err.exception.status, 429)
+            self.assertNotIn("SECRET_WECOM_LIST", str(wl_err.exception))
+            mode["wecom_list_err"] = 0
+
+            mode["wecom_info_err"] = 60011
+            with self.assertRaises(UpstreamHTTPError) as wi_err:
+                wecom.fetch_manifest_page("c2", w_cfg, w_cred, cursor="", page_size=10, since="", max_items=10)
+            self.assertEqual(wi_err.exception.status, 403)
+            mode["wecom_info_err"] = 0
+
+            # High #9: WeCom & SharePoint download_url redirecting to unapproved host is blocked by redirect_validator.
+            with self.assertRaisesRegex(ValueError, "not permitted"):
+                wecom.fetch_file("c2", w_cfg, w_cred, {"id": "wecom:wedrive:sp1:new_f"})
+
+            sp = ConfluenceSharePointPlugin()
+            sp_cfg = {"provider": "sharepoint", "baseUrl": base_url, "siteId": "s1", "useDemoData": False}
+            with self.assertRaisesRegex(ValueError, "not permitted"):
+                sp.fetch_file("c3", sp_cfg, {"type": "bearer", "token": "tok"}, {"id": "sharepoint:s1:i1", "url": f"{base_url}/redirect-to-evil"})
+
+            # Medium #14: invalid apiBaseUrl, non-list spaceIds/workspaceIds, empty live spaceIds rejected fail-closed.
+            with self.assertRaises(ValueError):
+                feishu.fetch_manifest_page(
+                    "c1", {"apiBaseUrl": "http://169.254.169.254", "spaceIds": ["s1"]}, f_cred, cursor="", page_size=5, since="", max_items=5
+                )
+            with self.assertRaises(ValueError):
+                feishu.fetch_manifest_page(
+                    "c1", {"apiBaseUrl": base_url, "spaceIds": "not-a-list"}, f_cred, cursor="", page_size=5, since="", max_items=5
+                )
+            with self.assertRaises(ValueError):
+                feishu.fetch_manifest_page(
+                    "c1", {"apiBaseUrl": base_url, "spaceIds": []}, f_cred, cursor="", page_size=5, since="", max_items=5
+                )
+            with self.assertRaises(ValueError):
+                wecom.fetch_manifest_page(
+                    "c2", {"apiBaseUrl": base_url, "corpId": "ww1", "spaceIds": []}, w_cred, cursor="", page_size=5, since="", max_items=5
+                )
+            with self.assertRaises(ValueError):
+                DingTalkConnectorPlugin().fetch_manifest_page(
+                    "c3",
+                    {"apiBaseUrl": base_url, "appKey": "k", "operatorId": "o", "workspaceIds": "bad"},
+                    {"token": "sec"},
+                    cursor="",
+                    page_size=5,
+                    since="",
+                    max_items=5,
+                )
+        finally:
+            if prev_allow is None:
+                os.environ.pop("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM", None)
+            else:
+                os.environ["CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM"] = prev_allow
+            up.shutdown()
+            up.server_close()
+            t.join(timeout=5)
 
 
 if __name__ == "__main__":

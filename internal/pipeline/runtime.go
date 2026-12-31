@@ -169,6 +169,47 @@ func retainFailedInbox(ctx context.Context, db *gorm.DB, key, owner, message str
 	return run(db.WithContext(ctx))
 }
 
+// VerifyLeaseTx verifies inside an existing transaction that this runtime still
+// owns the active PROCESSING inbox lease for key, locking the task_inbox row
+// FOR UPDATE on PostgreSQL so a concurrent takeover cannot commit while the
+// transaction is open. When the runtime has not claimed a lease (owner == ""),
+// it is a no-op so direct unit tests continue to pass.
+func (r *Runtime) VerifyLeaseTx(tx *gorm.DB, ctx context.Context, key string) error {
+	if r == nil || tx == nil {
+		return nil
+	}
+	return r.verifyLeaseTx(tx, ctx, key, r.owner.Peek())
+}
+
+// CheckLease verifies outside a write transaction (e.g. before issuing an
+// external index or object-store mutation) that this runtime still owns the
+// active PROCESSING inbox lease for key. When owner == "", it is a no-op.
+func (r *Runtime) CheckLease(ctx context.Context, key string) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	owner := r.owner.Peek()
+	if owner == "" || key == "" {
+		return nil
+	}
+	return r.inTx(ctx, func(tx *gorm.DB) error {
+		query := tx.Model(&models.TaskInbox{})
+		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+			query = tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{})
+		}
+		var row models.TaskInbox
+		if err := query.Select("idempotency_key").
+			Where("idempotency_key = ? AND status = ? AND lease_owner = ? AND (lease_until IS NULL OR lease_until > ?)", key, InboxProcessing, owner, time.Now()).
+			Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrLeaseLost
+			}
+			return err
+		}
+		return nil
+	})
+}
+
 func (r *Runtime) verifyLeaseTx(tx *gorm.DB, ctx context.Context, key, owner string) error {
 	if owner == "" || key == "" {
 		return nil
@@ -177,7 +218,7 @@ func (r *Runtime) verifyLeaseTx(tx *gorm.DB, ctx context.Context, key, owner str
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
 		query = tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{})
 	}
-	query = query.Where("idempotency_key = ? AND status = ? AND lease_owner = ?", key, InboxProcessing, owner)
+	query = query.Where("idempotency_key = ? AND status = ? AND lease_owner = ? AND (lease_until IS NULL OR lease_until > ?)", key, InboxProcessing, owner, time.Now())
 	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
@@ -219,6 +260,9 @@ func (r *Runtime) Complete(ctx context.Context, key string, stage Stage) error {
 	now := time.Now()
 	owner := r.owner.Peek()
 	return r.inTx(ctx, func(tx *gorm.DB) error {
+		if err := r.verifyLeaseTx(tx, ctx, key, owner); err != nil {
+			return err
+		}
 		var events []models.OutboxEvent
 		if multi, ok := stage.(MultiStage); ok {
 			next, err := multi.SucceedMany(tx, now)
