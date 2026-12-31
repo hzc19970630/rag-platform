@@ -15,6 +15,28 @@ export type FolderList = components["schemas"]["FolderList"];
 export type KnowledgeBase = components["schemas"]["KnowledgeBase"];
 export type KnowledgeBaseCreateRequest = components["schemas"]["KnowledgeBaseCreateRequest"];
 export type KnowledgeBaseList = components["schemas"]["KnowledgeBaseList"];
+export type OpenAIUsage = components["schemas"]["OpenAIUsage"];
+export type OpenAIChatDelta = {
+  role?: string;
+  content?: string;
+};
+export type OpenAIChatChunkChoice = {
+  index: number;
+  delta: OpenAIChatDelta;
+  finish_reason: string | null;
+};
+export type OpenAIChatCompletionChunk = {
+  id: string;
+  object: string;
+  created: number;
+  model: string;
+  choices: OpenAIChatChunkChoice[];
+  usage?: OpenAIUsage;
+  rag_status?: string;
+  rag_request_id?: string;
+  rag_session_id?: string;
+  rag_citations?: Citation[];
+};
 export type OpenAIChatCompletionRequest = components["schemas"]["OpenAIChatCompletionRequest"];
 export type OpenAIChatCompletionResponse = components["schemas"]["OpenAIChatCompletionResponse"];
 export type OpenAIModelList = components["schemas"]["OpenAIModelList"];
@@ -471,7 +493,7 @@ export class RagClient {
     signal?: AbortSignal,
   ): Promise<OpenAIChatCompletionResponse> {
     if ((input as { stream?: boolean }).stream) {
-      throw new Error("chatCompletions() only supports non-streaming responses (stream: false)");
+      throw new Error("use chatCompletionsStream() when stream is true");
     }
     const payload = { ...input, stream: false };
     const response = await this.fetchUrlWithRetry(
@@ -482,6 +504,69 @@ export class RagClient {
       signal,
     );
     return (await response.json()) as OpenAIChatCompletionResponse;
+  }
+
+  async *chatCompletionsStream(
+    input: Omit<OpenAIChatCompletionRequest, "stream"> & { stream?: true },
+    signal?: AbortSignal,
+  ): AsyncGenerator<OpenAIChatCompletionChunk, void, void> {
+    const payload = { ...input, stream: true };
+    const response = await this.fetchUrlWithRetry(
+      "POST",
+      `${this.openAIBaseUrl}/chat/completions`,
+      "text/event-stream",
+      payload,
+      signal,
+    );
+    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+      throw new RagPlatformError(
+        response.status,
+        "invalid_content_type",
+        `expected an event stream, got ${response.headers.get("content-type")}`,
+      );
+    }
+    if (!response.body) throw new Error("event stream has no body");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finished = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          finished = true;
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
+        let separator = buffer.indexOf("\n\n");
+        while (separator >= 0) {
+          const block = buffer.slice(0, separator);
+          buffer = buffer.slice(separator + 2);
+          const parsed = parseOpenAISseBlock(block);
+          if (parsed === "DONE") {
+            return;
+          }
+          if (parsed) {
+            yield parsed;
+          }
+          separator = buffer.indexOf("\n\n");
+        }
+      }
+      buffer += decoder.decode();
+      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      if (buffer.trim() !== "") {
+        const parsed = parseOpenAISseBlock(buffer);
+        if (parsed && parsed !== "DONE") {
+          yield parsed;
+        }
+      }
+    } finally {
+      if (!finished) {
+        await reader.cancel().catch(() => {});
+      }
+      reader.releaseLock();
+    }
   }
 
   // --- Internal Transport Helpers ---
@@ -719,6 +804,31 @@ function parseSseBlock(block: string): StreamEvent | null {
     event.event_id = eventId;
   }
   return event;
+}
+
+function parseOpenAISseBlock(block: string): OpenAIChatCompletionChunk | "DONE" | null {
+  const dataLines: string[] = [];
+  for (const line of block.split("\n")) {
+    if (line === "" || line.startsWith(":")) continue;
+    if (line.startsWith("data:")) {
+      dataLines.push(stripSingleLeadingSpace(line.slice(5)));
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join("\n");
+  if (payload.trim() === "") return null;
+  if (payload.trim() === "[DONE]") return "DONE";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new RagPlatformError(0, "invalid_sse_event", `failed to parse OpenAI SSE JSON: ${detail}`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RagPlatformError(0, "invalid_sse_event", "OpenAI SSE JSON payload must be an object");
+  }
+  return parsed as OpenAIChatCompletionChunk;
 }
 
 async function toApiError(response: Response): Promise<RagApiError> {

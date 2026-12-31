@@ -418,6 +418,17 @@ test("enterprise KB, document upload, folders, tags, federated search, sessions,
       return Promise.resolve(Response.json({ object: "list", data: [{ id: "kb:kb1", object: "model", created: 1, owned_by: "t1" }] }));
     }
     if (method === "POST" && p === "/v1/chat/completions") {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
+      if (reqBody.stream) {
+        const sse =
+          'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n' +
+          'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"content":"hi [1]"}}]}\n\n' +
+          'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"rag_status":"COMPLETED"}\n\n' +
+          "data: [DONE]\n\n";
+        return Promise.resolve(
+          new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+        );
+      }
       return Promise.resolve(
         Response.json({
           id: "chatcmpl-1",
@@ -482,4 +493,25 @@ test("enterprise KB, document upload, folders, tags, federated search, sessions,
   });
   assert.equal(completion.choices[0]?.message.content, "hi [1]");
   assert.equal(completion.rag_status, "COMPLETED");
+
+  await assert.rejects(
+    () =>
+      api.chatCompletions({
+        model: "kb:kb1",
+        messages: [{ role: "user", content: "hello" }],
+        stream: true as unknown as false,
+      }),
+    /chatCompletionsStream/,
+  );
+
+  const chunks = [];
+  for await (const chunk of api.chatCompletionsStream({
+    model: "kb:kb1",
+    messages: [{ role: "user", content: "hello" }],
+  })) {
+    chunks.push(chunk);
+  }
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[1]?.choices[0]?.delta.content, "hi [1]");
+  assert.equal(chunks[2]?.rag_status, "COMPLETED");
 });

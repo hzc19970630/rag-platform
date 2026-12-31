@@ -17,6 +17,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -256,14 +257,16 @@ func dlpRedisOptions(cfg config.Config) dlp.RedisInvalidationOptions {
 
 // wirePolicyInvalidation attaches a shared Redis/Sentinel Pub/Sub client to
 // both DLP and Compliance services so policy mutations invalidate peer replica
-// caches immediately without waiting for the local TTL.
-func wirePolicyInvalidation(startupCtx context.Context, cfg config.Config, dlpService *dlp.Service, complianceService *compliance.Service, stack *closerStack) error {
-	if !cfg.RedisTargetConfigured() || (dlpService == nil && complianceService == nil) {
-		return nil
+// caches immediately without waiting for the local TTL. It returns the shared
+// client and runtime context so conversation answer cancellation can reuse the
+// exact same Pub/Sub connection and LIFO shutdown sequence.
+func wirePolicyInvalidation(startupCtx context.Context, cfg config.Config, dlpService *dlp.Service, complianceService *compliance.Service, stack *closerStack) (redis.UniversalClient, context.Context, error) {
+	if !cfg.RedisTargetConfigured() {
+		return nil, nil, nil
 	}
 	client, err := dlp.NewRedisClient(startupCtx, dlpRedisOptions(cfg))
 	if err != nil || client == nil {
-		return err
+		return nil, nil, err
 	}
 	runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
 	cleanup := true
@@ -282,13 +285,13 @@ func wirePolicyInvalidation(startupCtx context.Context, cfg config.Config, dlpSe
 	if dlpService != nil {
 		dlpService.SetInvalidationClient(client)
 		if err := dlpService.StartInvalidationSubscriber(runtimeCtx); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	if complianceService != nil {
 		complianceService.SetInvalidationClient(client)
 		if err := complianceService.StartInvalidationSubscriber(runtimeCtx); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	cleanup = false
@@ -303,5 +306,5 @@ func wirePolicyInvalidation(startupCtx context.Context, cfg config.Config, dlpSe
 			stack.add(func() error { complianceService.StopInvalidationSubscriber(); return nil })
 		}
 	}
-	return nil
+	return client, runtimeCtx, nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/compliance"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/contracts/vectorindex"
+	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
@@ -168,8 +169,8 @@ func TestWirePolicyInvalidation(t *testing.T) {
 
 	// 1. Unconfigured Redis is a clean no-op.
 	emptyStack := &closerStack{}
-	if err := wirePolicyInvalidation(context.Background(), config.Config{}, dlpSvc, compSvc, emptyStack); err != nil {
-		t.Fatalf("wirePolicyInvalidation(empty) = %v, want nil", err)
+	if client, runtimeCtx, err := wirePolicyInvalidation(context.Background(), config.Config{}, dlpSvc, compSvc, emptyStack); err != nil || client != nil || runtimeCtx != nil {
+		t.Fatalf("wirePolicyInvalidation(empty) = (%v, %v, %v), want (nil, nil, nil)", client, runtimeCtx, err)
 	}
 	if len(emptyStack.closers) != 0 {
 		t.Fatalf("expected 0 closers when Redis unconfigured, got %d", len(emptyStack.closers))
@@ -178,20 +179,27 @@ func TestWirePolicyInvalidation(t *testing.T) {
 	// 2. Unreachable Redis reports error cleanly.
 	failCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := wirePolicyInvalidation(failCtx, config.Config{RedisAddr: "127.0.0.1:1"}, dlpSvc, compSvc, &closerStack{}); err == nil {
+	if _, _, err := wirePolicyInvalidation(failCtx, config.Config{RedisAddr: "127.0.0.1:1"}, dlpSvc, compSvc, &closerStack{}); err == nil {
 		t.Fatal("wirePolicyInvalidation(unreachable) = nil, want error")
 	}
 
-	// 3. Live Redis wires both DLP and Compliance invalidation subscribers and registers LIFO stop hooks.
+	// 3. Live Redis wires DLP, Compliance, and shared answer-cancel Pub/Sub subscribers with LIFO stop hooks.
 	addr, stop := startMinimalPubSubRedis(t)
 	defer stop()
 	liveStack := &closerStack{}
-	if err := wirePolicyInvalidation(context.Background(), config.Config{RedisAddr: addr}, dlpSvc, compSvc, liveStack); err != nil {
-		t.Fatalf("wirePolicyInvalidation(live) = %v", err)
+	pubsubClient, pubsubCtx, err := wirePolicyInvalidation(context.Background(), config.Config{RedisAddr: addr}, dlpSvc, compSvc, liveStack)
+	if err != nil || pubsubClient == nil || pubsubCtx == nil {
+		t.Fatalf("wirePolicyInvalidation(live) = (%v, %v, %v)", pubsubClient, pubsubCtx, err)
 	}
 	if len(liveStack.closers) != 4 {
 		t.Fatalf("expected 4 closers (client, runtimeCtx, dlpSub, complianceSub), got %d", len(liveStack.closers))
 	}
+	convSvc := &conversation.Service{}
+	convSvc.SetCancelClient(pubsubClient)
+	if err := convSvc.StartCancelSubscriber(pubsubCtx); err != nil {
+		t.Fatalf("conversation.StartCancelSubscriber: %v", err)
+	}
+	liveStack.add(func() error { convSvc.StopCancelSubscriber(); return nil })
 	if err := liveStack.closeAll(); err != nil {
 		t.Fatalf("liveStack.closeAll() = %v", err)
 	}

@@ -55,6 +55,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/tenant"
 	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
 	"github.com/hzc19970630/rag-platform/internal/toolruntime"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -240,6 +241,8 @@ type infraDeps struct {
 	limiter                  ratelimit.Limiter
 	dlpService               *dlp.Service
 	complianceService        *compliance.Service
+	pubsubClient             redis.UniversalClient
+	pubsubCtx                context.Context
 	egressGuard              *egress.Guard
 	cryptoProfile            cryptoagile.Profile
 	sm2Signer                *cryptoagile.SM2Signer
@@ -422,7 +425,8 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		SM2PublicKeyFingerprint: sm2Fingerprint,
 		Metrics:                 recorder,
 	})
-	if err := wirePolicyInvalidation(startupCtx, cfg, dlpService, complianceService, stack); err != nil {
+	pubsubClient, pubsubCtx, err := wirePolicyInvalidation(startupCtx, cfg, dlpService, complianceService, stack)
+	if err != nil {
 		return nil, err
 	}
 	egressGuard := egress.NewGuard(baseEgress, complianceService, complianceService.RecordEgressDecision)
@@ -542,6 +546,8 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		limiter:           limiter,
 		dlpService:        dlpService,
 		complianceService: complianceService,
+		pubsubClient:      pubsubClient,
+		pubsubCtx:         pubsubCtx,
 		egressGuard:       egressGuard,
 		cryptoProfile:     cryptoProfile,
 		sm2Signer:         sm2Signer,
@@ -717,6 +723,15 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	})
 
 	conversationService.SetDLPGuard(dlpGuard)
+	if infra.pubsubClient != nil {
+		conversationService.SetCancelClient(infra.pubsubClient)
+		if err := conversationService.StartCancelSubscriber(infra.pubsubCtx); err != nil {
+			return nil, err
+		}
+		if stack != nil {
+			stack.add(func() error { conversationService.StopCancelSubscriber(); return nil })
+		}
+	}
 
 	return &Application{
 		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
