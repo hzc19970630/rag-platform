@@ -1,0 +1,1694 @@
+
+<!doctype html>
+<html lang="zh" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="多租户、证据驱动的企业知识库平台">
+      
+      
+      
+        <link rel="canonical" href="https://hzc19970630.github.io/rag-platform/xinchuang-and-gm/">
+      
+      
+        <link rel="prev" href="../compliance-assessment/">
+      
+      
+        <link rel="next" href="../contributing/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>国密与信创适配 - RAG Platform</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#sm2sm3sm4gmt-0024" class="md-skip">
+          跳转至
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="页眉">
+    <a href=".." title="RAG Platform" class="md-header__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            RAG Platform
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              国密与信创适配
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到深色模式"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="切换到深色模式" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到浅色模式"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="切换到浅色模式" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="搜索" placeholder="搜索" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="查找">
+        
+        <button type="reset" class="md-search__icon md-icon" title="清空当前内容" aria-label="清空当前内容" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            正在初始化搜索引擎
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="导航栏" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="RAG Platform" class="md-nav__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    RAG Platform
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    首页
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    快速开始
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    故障排查
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    测试
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../evaluation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    评测方法与复现
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    搜索引擎后端
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../m8-migration-checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    M8 存储迁移清单
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP 与 SDK
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    运维
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ha-postgresql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PostgreSQL 高可用部署
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocr-and-parsing-benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCR 与文档解析基准指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kubernetes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Kubernetes 与 Helm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    发布与回滚
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../comparison/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    竞品对比
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../demo/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Demo
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    安全策略
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compliance-assessment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    合规与差距评估
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    国密与信创适配
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    国密与信创适配
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#crypto_profilesm" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        一、加密敏捷层与国密算法分工（CRYPTO_PROFILE=sm）
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="一、加密敏捷层与国密算法分工（CRYPTO_PROFILE=sm）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tablehouse-parquet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tablehouse 列式 Parquet 加密边界（诚实说明）
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        二、标准模式向国密模式无停机切换指南
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="二、标准模式向国密模式无停机切换指南">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-sm2-kms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. 生成 SM2 密钥对（生产环境建议由密码机/KMS 签发或托管）
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-env-helm-secret" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. 更新 .env 或 Helm Secret
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. 滚动重启与存量凭据一键轮换
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tlsgmt-0024-tlcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        三、传输层国密 TLS（GM/T 0024 / TLCP）网关部署与实测
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        四、信创 CPU / 国产操作系统基线与现场走查清单
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="四、信创 CPU / 国产操作系统基线与现场走查清单">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-vs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 多架构编译与容器验证矩阵（诚实区分本地已验证 vs 现场走查）
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-kylin-v10-sp2sp3-uos-v20" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 客户信创现场走查清单（Kylin V10 SP2/SP3 · UOS V20）
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#opengauss-kingbasees" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        五、国产数据库（openGauss / KingbaseES）诚实兼容性评估矩阵
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#20-gmt-0054" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        六、等保 2.0 三级与商用密码应用安全性评估（密评 GM/T 0054）差距报告
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        七、密钥生命周期与轮换操作手册（SOP）
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    贡献指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../licensing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    许可证
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../object-storage-migration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    对象存储迁移指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0001-relationstore-port/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构决策
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#crypto_profilesm" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        一、加密敏捷层与国密算法分工（CRYPTO_PROFILE=sm）
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="一、加密敏捷层与国密算法分工（CRYPTO_PROFILE=sm）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tablehouse-parquet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        tablehouse 列式 Parquet 加密边界（诚实说明）
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        二、标准模式向国密模式无停机切换指南
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="二、标准模式向国密模式无停机切换指南">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#1-sm2-kms" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. 生成 SM2 密钥对（生产环境建议由密码机/KMS 签发或托管）
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#2-env-helm-secret" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. 更新 .env 或 Helm Secret
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#3" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. 滚动重启与存量凭据一键轮换
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#tlsgmt-0024-tlcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        三、传输层国密 TLS（GM/T 0024 / TLCP）网关部署与实测
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#cpu" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        四、信创 CPU / 国产操作系统基线与现场走查清单
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="四、信创 CPU / 国产操作系统基线与现场走查清单">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-vs" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 多架构编译与容器验证矩阵（诚实区分本地已验证 vs 现场走查）
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-kylin-v10-sp2sp3-uos-v20" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 客户信创现场走查清单（Kylin V10 SP2/SP3 · UOS V20）
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#opengauss-kingbasees" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        五、国产数据库（openGauss / KingbaseES）诚实兼容性评估矩阵
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#20-gmt-0054" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        六、等保 2.0 三级与商用密码应用安全性评估（密评 GM/T 0054）差距报告
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        七、密钥生命周期与轮换操作手册（SOP）
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="sm2sm3sm4gmt-0024">国密适配（SM2/SM3/SM4、GM/T 0024）与信创基线评估<a class="headerlink" href="#sm2sm3sm4gmt-0024" title="Permanent link">&para;</a></h1>
+<p>本文档记录 RAG Platform <strong>B31（国密与信创适配）</strong> 的工程架构、配置与无停机切换指南、GM/T 0024（TLCP）网关层国密 TLS 实测方法、多架构与国产 OS/CPU 走查清单、国产数据库（openGauss / KingbaseES）诚实兼容性矩阵、密钥生命周期轮换手册，以及等保 2.0 三级与商用密码应用安全性评估（密评 GM/T 0054）差距评估报告。</p>
+<blockquote>
+<p>[!NOTE]
+本文档为工程技术基线与差距评估材料，<strong>不构成正式密评报告、等保测评结论或硬件兼容性认证</strong>。进入强监管/政企/金融医疗生产环境前，仍须在客户真实信创硬件与持牌测评机构监督下完成现场复核。</p>
+</blockquote>
+<hr />
+<h2 id="crypto_profilesm">一、加密敏捷层与国密算法分工（<code>CRYPTO_PROFILE=sm</code>）<a class="headerlink" href="#crypto_profilesm" title="Permanent link">&para;</a></h2>
+<p>平台通过 <code>internal/platform/cryptoagile</code> 提供算法敏捷抽象，底层引入 MIT 协议的常量时间 Go 国密库 <code>github.com/emmansun/gmsm</code>（内置 GM/T 0002 / 0003 / 0004 自检与 <code>amd64</code>/<code>arm64</code> 汇编加速），并通过单一配置 <code>CRYPTO_PROFILE=standard|sm</code> 切换：</p>
+<table>
+<thead>
+<tr>
+<th>保护域</th>
+<th><code>standard</code>（默认，零回归）</th>
+<th><code>sm</code>（国密套件）</th>
+<th>存储/接口兼容性</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>审计单行哈希链 (<code>audit_logs.entry_hash</code>)</td>
+<td><code>sha256</code> / <code>hmac-sha256</code></td>
+<td><code>sm3</code> / <code>hmac-sm3</code>（64 字符十六进制）</td>
+<td>复用既有 <code>VARCHAR(64)</code>，<strong>零 DB 迁移</strong>；<code>VerifyEntry</code> 按行 <code>hash_alg</code> $O(1)$ 分派，无缝验链历史 <code>standard</code> + 新 <code>sm</code> 混合记录</td>
+</tr>
+<tr>
+<td>审计与 W3C PROV-O 导出摘要与签章</td>
+<td><code>X-*-SHA256</code> + <code>sha256</code> / <code>hmac-sha256</code></td>
+<td><code>X-*-Digest-Alg: sm3</code> + <code>X-*-Digest</code>；配置 SM2 私钥时自动升级为 <strong><code>sm2-sm3</code></strong> 非对称抗抵赖签章（否则 <code>hmac-sm3</code> / <code>sm3</code>），不输出标准 SHA-256</td>
+<td>离线脚本 <code>scripts/verify_audit_export.py</code> 与 <code>scripts/verify_provo_export.py</code> 内置纯 Python $O(n)$ <code>scripts/gm_verify.py</code>，零第三方依赖离线验签</td>
+</tr>
+<tr>
+<td>审计链头校验回执</td>
+<td><code>POST /api/v1/audit/verify</code> 返回头哈希</td>
+<td>额外附带 <code>headSignature</code>（<code>sm2-sm3</code>）与 <code>headSignatureKeyId</code></td>
+<td>审计员仅持 SM2 公钥即可校验链头抗抵赖签章</td>
+</tr>
+<tr>
+<td>eDiscovery 证据包与下载令牌</td>
+<td><code>manifest.sha256</code> + HMAC-SHA256</td>
+<td><code>manifest.sm3</code> + 可选 <code>manifest.sig.json</code>（<code>sm2-sm3</code>）+ HMAC-SM3</td>
+<td>导出 ZIP 随附 SM3 清单，对象存储落盘同步走 SM4-GCM</td>
+</tr>
+<tr>
+<td>连接器凭据与模型 API Key 信封</td>
+<td><code>v2:&lt;kid&gt;:</code> / <code>v3:&lt;provider&gt;:&lt;kid&gt;:</code>（AES-256-GCM，32B DEK）</td>
+<td><code>v2-sm4:&lt;kid&gt;:</code> / <code>v3-sm4:&lt;provider&gt;:&lt;kid&gt;:</code>（<strong>SM4-GCM</strong>，16B DEK，SM3 缓存键）；支持 <code>local</code>、<code>vault</code>、<code>http</code> 与 <strong><code>KMS_PROVIDER=sm2</code></strong>（SM2 C1C3C2 非对称 DEK 封装）</td>
+<td>解密兼容读取历史 <code>v1:</code>/<code>v2:</code>/<code>v3:</code>；<code>NeedsRotation()</code> $O(1)$ 识别旧信封，通过 <code>POST /api/v1/compliance/kms/rotate-credentials</code> 一键 $O(n)$ 轮换</td>
+</tr>
+<tr>
+<td>对象存储静态加密（S3/MinIO/OSS/OBS）</td>
+<td><code>S3_SSE_MODE=none\|s3\|kms</code></td>
+<td>未显式指定时自动默认 <strong><code>S3_SSE_MODE=sm4</code></strong>（流式分帧 <code>RAGSM401</code> SM4-GCM，64 KiB 帧，每对象随机 16B DEK 经 <code>secrets.Cipher</code> 封装，AAD 绑定 <code>key\|chunkIdx\|isFinal</code>）；禁止误配 <code>S3_SSE_MODE=s3</code>（AES-256）</td>
+<td>读取时按首 8 字节魔数自动透明读取历史明文对象；大文件分片上传自动关闭浏览器直传、切换 API 代理流式分片加密，<strong>全程零明文落盘 S3</strong></td>
+</tr>
+<tr>
+<td>会话 / JWT 令牌签名</td>
+<td>现有算法</td>
+<td><strong>保持现有算法</strong>（按 <code>MILESTONES.md</code> B31 明确边界，SM2 会话令牌另立子项）</td>
+<td>无客户端登录兼容风险</td>
+</tr>
+</tbody>
+</table>
+<h3 id="tablehouse-parquet"><code>tablehouse</code> 列式 Parquet 加密边界（诚实说明）<a class="headerlink" href="#tablehouse-parquet" title="Permanent link">&para;</a></h3>
+<p><code>services/tablehouse</code> 通过 PyArrow + DuckDB 对 S3 Parquet 执行列式范围扫描，无法直接消费应用层分帧密文 <code>RAGSM401</code>。当 <code>S3_SSE_MODE=sm4</code> 时：
+- Go 服务管理的全部对象（原始文档、解析归一化文本、OCR 渲染页图、eDiscovery 导出包）均使用应用层流式 <strong>SM4-GCM (<code>RAGSM401</code>)</strong> 加密；
+- <code>tablehouse</code> 优雅兼容 <code>S3_SSE_MODE=sm4</code>：若同时配置了支持国密 SM4 KMS 的存储网关 <code>S3_SSE_KMS_KEY_ID</code>，会自动透传 <code>aws:kms</code> 头部；否则 Parquet 对象依赖底层存储桶默认加密或宿主机盘级加密（LUKS / 云盘 KMS）。在要求全对象仅限应用层 SM4 的极端密评场景中，可通过清空 <code>TABLEHOUSE_URL</code> 关闭列式表查询子服务。</p>
+<hr />
+<h2 id="_1">二、标准模式向国密模式无停机切换指南<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
+<h3 id="1-sm2-kms">1. 生成 SM2 密钥对（生产环境建议由密码机/KMS 签发或托管）<a class="headerlink" href="#1-sm2-kms" title="Permanent link">&para;</a></h3>
+<p>支持 PKCS#8 / SEC1 PEM 或 64 位十六进制私钥标量，也可临时使用 Go 测试工具或 Tongsuo 生成：</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># 示例：使用 Tongsuo 生成 SM2 私钥与公钥（仅测试/演示；生产请存入 Secret Manager / Vault）</span>
+docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>--entrypoint<span class="w"> </span>sh<span class="w"> </span>ghcr.io/alibaba/tengine:latest<span class="w"> </span>-c<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span><span class="s1">'/usr/local/tongsuo/bin/openssl ecparam -name SM2 -genkey -noout'</span>
+</code></pre></div>
+<h3 id="2-env-helm-secret">2. 更新 <code>.env</code> 或 Helm Secret<a class="headerlink" href="#2-env-helm-secret" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code>CRYPTO_PROFILE=sm
+CRYPTO_SM2_KEY_ID=sm2-prod-v1
+CRYPTO_SM2_PRIVATE_KEY=&lt;从安全介质注入，严禁入库或写入日志&gt;
+# 可选：用于验证轮换前的历史 SM2 签名，格式 kid1=hex_or_pem,kid2=...
+CRYPTO_SM2_VERIFY_KEYS=
+
+# 凭据封装：sm2（本地 SM2 非对称封装）/ vault / http / local
+KMS_PROVIDER=sm2
+# 对象存储加密：CRYPTO_PROFILE=sm 下默认自动为 sm4
+S3_SSE_MODE=sm4
+# 可选：升级单行审计链为 hmac-sm3（否则为 sm3）
+AUDIT_HMAC_KEY=&lt;独立 32+ 字节随机密钥&gt;
+AUDIT_HMAC_KID=hmac-sm3-v1
+</code></pre></div>
+<h3 id="3">3. 滚动重启与存量凭据一键轮换<a class="headerlink" href="#3" title="Permanent link">&para;</a></h3>
+<ol>
+<li>滚动重启 <code>api</code> 与 <code>worker</code>（进程启动时自动执行 <code>cryptoagile.SelfTest()</code>，验证 SM2/SM3/SM4 算法正确性后才对外服务）。</li>
+<li>访问管理台「组织管理 → 合规加固」或调用 <code>GET /api/v1/compliance/status</code>，确认：</li>
+<li><code>cryptoProfile: "sm"</code>、<code>credentialCipher: "sm4-gcm"</code>、<code>objectCipher: "sm4-gcm-v1"</code>；</li>
+<li><code>sm2SigningEnabled: true</code> 与 <code>sm2PublicKeyFingerprint: "sm3:..."</code>（不含私钥明文）。</li>
+<li>组织 Owner 点击「重封装本组织凭据」或调用 <code>POST /api/v1/compliance/kms/rotate-credentials</code>，单遍 $O(n)$ 将历史 <code>v1:</code>/<code>v2:</code>/<code>v3:</code> AES 凭据迁移为 <code>v2-sm4:</code> 或 <code>v3-sm4:</code>。</li>
+<li>调用 <code>POST /api/v1/audit/verify</code> 验证「历史 SHA-256/HMAC-SHA256 + 新增 SM3/HMAC-SM3」混合审计链完整通过。</li>
+</ol>
+<hr />
+<h2 id="tlsgmt-0024-tlcp">三、传输层国密 TLS（GM/T 0024 / TLCP）网关部署与实测<a class="headerlink" href="#tlsgmt-0024-tlcp" title="Permanent link">&para;</a></h2>
+<p>应用进程不内置国密 TLS 协议栈，避免与客户商用国密网关/负载均衡器重复终止；平台在 <code>deploy/tls/gm/</code> 提供基于 <strong>Tengine + Tongsuo（Apache-2.0）</strong> 的参考反向代理模板与实测脚本：</p>
+<ul>
+<li>代理配置：<code>deploy/tls/gm/tengine-gm.conf</code>（启用 <code>enable_ntls on;</code>，配置 SM2 签名证书 <code>ssl_sign_certificate</code> 与加密证书 <code>ssl_enc_certificate</code>，强制国密套件 <code>ECC-SM2-SM4-GCM-SM3:ECDHE-SM2-SM4-GCM-SM3:ECC-SM2-SM4-CBC-SM3:ECDHE-SM2-SM4-CBC-SM3</code>，保留 <code>/api/</code> SSE 零缓冲配置）</li>
+<li>Compose 叠加文件：<code>deploy/tls/gm/gm-tls.compose.example.yml</code></li>
+<li>测试双证书生成：<code>scripts/gen_gm_certs.sh</code>（生成自签名 SM2 CA、<code>server_sign.crt/key</code>、<code>server_enc.crt/key</code> 到已 gitignore 的 <code>deploy/tls/gm/certs/</code>）</li>
+<li>实测握手探针：<code>scripts/verify_gm_tls.sh</code></li>
+</ul>
+<div class="highlight"><pre><span></span><code><span class="c1"># 1. 生成本地测试 SM2 双证书（GM/T 0009 distid=1234567812345678；生产请替换为持牌 CA 双证书）</span>
+./scripts/gen_gm_certs.sh
+
+<span class="c1"># 2. 叠加启动国密网关（Tengine 3.2 + Tongsuo 8.5）</span>
+docker<span class="w"> </span>compose<span class="w"> </span>--env-file<span class="w"> </span>.env<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-f<span class="w"> </span>deploy/docker-compose/docker-compose.yml<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-f<span class="w"> </span>deploy/tls/gm/gm-tls.compose.example.yml<span class="w"> </span>up<span class="w"> </span>-d<span class="w"> </span>--no-deps<span class="w"> </span>api<span class="w"> </span>worker<span class="w"> </span>gm-proxy
+
+<span class="c1"># 3. 实测 GM/T 0024 (TLCPv1.1) 握手、双证书链校验与 /healthz 透传</span>
+./scripts/verify_gm_tls.sh<span class="w"> </span><span class="m">127</span>.0.0.1:8443<span class="w"> </span>deploy/tls/gm/certs/ca.crt<span class="w"> </span>localhost<span class="w"> </span>/healthz
+</code></pre></div>
+<p><code>verify_gm_tls.sh</code> 通过独立探测模块 <code>scripts/gmprobe</code>（不打包进主应用 <code>go.mod</code>）向 Tengine + Tongsuo 网关发起严格 GM/T 0024（TLCP 1.1）握手，断言：协商协议为 <code>TLCPv1.1 (0x0101)</code>、密码套件为 <code>ECC_SM4_GCM_SM3</code>（或 <code>ECDHE_SM4_GCM_SM3</code>）、服务端返回双证书（签名证书 + 加密证书）并通过 SM2 CA 链校验、且经国密加密通道访问 <code>/healthz</code> 返回 <code>HTTP 200</code>。</p>
+<hr />
+<h2 id="cpu">四、信创 CPU / 国产操作系统基线与现场走查清单<a class="headerlink" href="#cpu" title="Permanent link">&para;</a></h2>
+<h3 id="41-vs">4.1 多架构编译与容器验证矩阵（诚实区分本地已验证 vs 现场走查）<a class="headerlink" href="#41-vs" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>目标架构 / 信创路线</th>
+<th>对应典型国产 CPU</th>
+<th>Go 应用镜像 (<code>api</code>/<code>worker</code>/<code>mcp</code>)</th>
+<th>前端镜像 (<code>web</code>)</th>
+<th>Python 服务 (<code>docreader</code>/<code>tablehouse</code>)</th>
+<th>验证状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>linux/amd64</code> (x86_64)</td>
+<td>海光（Hygon）、兆芯（Zhaoxin）</td>
+<td><code>CGO_ENABLED=0 GOARCH=amd64</code> 静态构建（含 <code>gmsm</code> amd64 汇编路径）</td>
+<td>静态资源 + <code>nginx-unprivileged</code></td>
+<td><code>python:3.12-slim</code>（<code>tesseract-ocr</code> + <code>pyarrow</code>/<code>duckdb</code> manylinux wheel）</td>
+<td><strong>本机/CI 已验证编译与运行</strong></td>
+</tr>
+<tr>
+<td><code>linux/arm64</code> (aarch64)</td>
+<td>鲲鹏（Kunpeng 920）、飞腾（Phytium FT/S 系列）</td>
+<td><code>CGO_ENABLED=0 GOARCH=arm64</code> 静态构建（含 <code>gmsm</code> arm64 汇编路径）</td>
+<td>静态资源 + <code>nginx-unprivileged</code></td>
+<td><code>python:3.12-slim</code>（<code>arm64</code> 原生 wheel 与 Debian <code>tesseract-ocr</code>）</td>
+<td><strong>本机已验证交叉编译；真实国产物理机待现场走查</strong></td>
+</tr>
+<tr>
+<td><code>linux/loong64</code> / <code>sw64</code></td>
+<td>龙芯（LoongArch64）、申威</td>
+<td>需 LoongArch Go 1.26 工具链与底层基础镜像重编</td>
+<td>静态产物架构无关</td>
+<td><code>pypdfium2</code> / <code>duckdb</code> / <code>pyarrow</code> 需专用信创源轮子</td>
+<td><strong>当前未覆盖（按需立项）</strong></td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>[!IMPORTANT]
+本项目 Go 核心二进制均以 <code>CGO_ENABLED=0</code> 静态链接编译（无 glibc 版本耦合），在银河麒麟 Kylin V10 与统信 UOS V20 的容器环境中具备高移植性；但在<strong>未实际接入真实鲲鹏/飞腾/海光 + Kylin/UOS 物理机前，不宣称已完成物理机兼容认证</strong>。</p>
+</blockquote>
+<h3 id="42-kylin-v10-sp2sp3-uos-v20">4.2 客户信创现场走查清单（Kylin V10 SP2/SP3 · UOS V20）<a class="headerlink" href="#42-kylin-v10-sp2sp3-uos-v20" title="Permanent link">&para;</a></h3>
+<p>交付团队进入客户信创环境时，按以下清单逐项检查并留存输出：</p>
+<ol>
+<li><strong>宿主机与内核</strong>：记录 <code>uname -a</code>、<code>cat /etc/os-release</code>、<code>lscpu</code>，确认内核 ≥ <code>4.19</code> 且启用 <code>cgroup v2</code>（或正确配置容器运行时 cgroupfs）及 <code>overlay2</code> 存储驱动。</li>
+<li><strong>容器运行时</strong>：核验 Docker / containerd / iSulad 版本与离线私有镜像仓库（Harbor）推送消化值一致。</li>
+<li><strong>强制访问控制</strong>：若开启 SELinux / KYSEC（麒麟安全模块），为挂载的数据卷目录设置正确标签或放行策略，避免 PostgreSQL / 对象存储权限拒绝。</li>
+<li><strong>纯内网离线依赖</strong>：验证 <code>docreader</code> 内嵌 Tesseract 5 (<code>chi_sim</code>/<code>eng</code>) 离线解析 PDF/扫描件无任何外网 DNS 请求；核验 <code>MODEL_EGRESS_MODE=enforce</code> 仅放行内网大模型网关。</li>
+<li><strong>端到端基线复跑</strong>：在目标信创宿主机上执行 <code>make b31-acceptance</code> 与 <code>make m13-rls-acceptance</code>，留存验收日志。</li>
+</ol>
+<hr />
+<h2 id="opengauss-kingbasees">五、国产数据库（openGauss / KingbaseES）诚实兼容性评估矩阵<a class="headerlink" href="#opengauss-kingbasees" title="Permanent link">&para;</a></h2>
+<p>当前官方支持的数据库基线为 <strong>PostgreSQL 16/17 + <code>pgvector</code> + 可选关键词检索后端（默认 ParadeDB <code>pg_search</code> BM25，或零扩展标准 SQL <code>SEARCH_BACKEND=postgres_fts</code> / 外置 <code>opensearch</code>）</strong>。平台<strong>不承诺</strong>现有迁移脚本直接无修改跑通 openGauss 或人大金仓 KingbaseES；下表给出逐项诚实评估与定制替代路径，供信创项目评审评估改造工作量：</p>
+<table>
+<thead>
+<tr>
+<th>平台数据库能力</th>
+<th>PostgreSQL 17（当前基线）</th>
+<th>openGauss（PG 9.2 分支演进）</th>
+<th>KingbaseES V8/V9（PG 兼容模式）</th>
+<th>差距等级与推荐改造路径</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>基础表结构、JSONB、事务与唯一约束</td>
+<td>原生支持</td>
+<td>大部分兼容；部分 <code>ALTER TABLE ... ADD COLUMN IF NOT EXISTS</code> / <code>CREATE UNIQUE INDEX ... WHERE</code> 细节需按目标小版本回归</td>
+<td>PG 兼容模式下兼容性高；少量保留字与类型隐式转换需校验</td>
+<td><strong>低</strong>（按目标库版本做 SQL 迁移适配分支）</td>
+</tr>
+<tr>
+<td>76 张受保护表（72 租户表 + 4 子表）<code>ENABLE + FORCE ROW LEVEL SECURITY</code></td>
+<td>原生支持（含 <code>NOBYPASSRLS</code> 角色隔离与影子违规触发器）</td>
+<td>支持基础 RLS，但 <code>FORCE ROW LEVEL SECURITY</code>、<code>current_setting(..., true)</code> 缺失键行为及策略下推性能存在版本差异</td>
+<td>V8R6/V9 支持 RLS，需实测 <code>FORCE RLS</code> 与触发器交互及 <code>SET LOCAL app.tenant_id</code> 连接池复用语义</td>
+<td><strong>中</strong>（必须针对目标库重跑 <code>m13-rls-acceptance</code> 全量隔离验证）</td>
+</tr>
+<tr>
+<td>向量检索（<code>pgvector</code> HNSW + 维度检查）</td>
+<td><code>pgvector</code> <code>vector(N)</code> + HNSW</td>
+<td>无原生 <code>pgvector</code>，需改接 openGauss <strong>DataVec</strong>（语法与算子操作符 <code>&lt;=&gt;</code>、<code>hnsw</code> 索引参数不同）</td>
+<td>需启用 KingbaseES 向量插件（兼容 <code>pgvector</code> 子集，需核验维度上限与 HNSW 参数）</td>
+<td><strong>高</strong>（通过 <code>internal/platform/vector</code> 适配器抽象隔离，需新增目标库驱动实现）</td>
+</tr>
+<tr>
+<td>关键词全文检索（<code>SEARCH_BACKEND</code> 端口）</td>
+<td>默认 ParadeDB <code>pg_search</code> BM25；支持零扩展 <code>postgres_fts</code> 与外置 <code>opensearch</code></td>
+<td><strong>已提供零扩展路径</strong>：启用 <code>SEARCH_BACKEND=postgres_fts</code>（标准 SQL GIN <code>to_tsvector('simple', ...)</code> + CJK 双字 <code>strpos</code> 回退，见迁移 <code>0063</code>）或外接 <code>opensearch</code></td>
+<td><strong>已提供零扩展路径</strong>：启用 <code>SEARCH_BACKEND=postgres_fts</code> 或外接 <code>opensearch</code>，不再依赖 ParadeDB Rust 扩展</td>
+<td><strong>低/中</strong>（<a href="../search-backends/">docs/search-backends.md</a> 已落地标准 SQL 与 OpenSearch 双路径；仅需在目标国产库回归 <code>0063</code> GIN 索引与 CJK 召回性能）</td>
+</tr>
+<tr>
+<td>并发锁（<code>pg_advisory_xact_lock</code>）与审计不可变触发器</td>
+<td>原生支持</td>
+<td><code>pg_advisory_xact_lock</code> 与 PL/pgSQL 触发器基本兼容，需验证 <code>CREATE OR REPLACE FUNCTION</code> 权限与事务回滚行为</td>
+<td>基本兼容，需实测并发审计链插入无死锁</td>
+<td><strong>中低</strong></td>
+</tr>
+<tr>
+<td>驱动与 GORM 方言</td>
+<td><code>pgx/v5</code> + <code>gorm.io/driver/postgres</code></td>
+<td>需评估 <code>opengauss-driver-go</code> 或 PG 兼容协议开关（密码认证需支持 <code>sha256</code>/SM3 <code>scram</code>）</td>
+<td>需使用金仓官方 Go 驱动或 PG 协议兼容模式</td>
+<td><strong>中</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>诚实结论</strong>：随着 <code>SEARCH_BACKEND=postgres_fts</code> / <code>opensearch</code> 的落地，原最大的“ParadeDB 不可用”障碍已被消除；若客户信创项目强制要求替换 PostgreSQL 为 openGauss / KingbaseES，剩余核心改造量聚焦在 <strong><code>vector</code> 端口适配器（DataVec / 金仓向量插件）+ 目标库迁移方言与 <code>0063</code> 索引回归 + RLS 隔离复核</strong>（业务域代码因 <code>cmd/checkdeps</code> 已强制解耦底层存储驱动，无需改写业务层）；在完成目标库真机适配与 <code>m13-rls-acceptance</code> 全量通过前，生产建议保持 PostgreSQL 16/17 基线。</p>
+<hr />
+<h2 id="20-gmt-0054">六、等保 2.0 三级与商用密码应用安全性评估（密评 GM/T 0054）差距报告<a class="headerlink" href="#20-gmt-0054" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>密评层面 / 等保要求</th>
+<th>对应指标</th>
+<th>当前覆盖状态</th>
+<th>平台已落地能力</th>
+<th>剩余差距与补救计划</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>物理和环境安全</strong></td>
+<td>电子门禁记录、视频监控完整性保护</td>
+<td><strong>基础设施/机房责任</strong></td>
+<td>非应用软件边界</td>
+<td>由客户机房物理安全与门禁系统满足</td>
+</tr>
+<tr>
+<td><strong>网络和通信安全</strong></td>
+<td>通信实体身份鉴别、机密性与完整性（GM/T 0024）</td>
+<td><strong>部分满足（应用入口已覆盖）</strong></td>
+<td>提供 Tengine + Tongsuo GM/T 0024（TLCP）双证书反代模板、<code>gen_gm_certs.sh</code> 与实测握手探针 <code>verify_gm_tls.sh</code></td>
+<td>① 生产需采购持牌 CA 签发的国密双证书替换测试证书；② 跨机房/运维管理通道需部署合规国密 SSL VPN / IPsec VPN 网关；③ 集群内东西向 Pod 间加密由 K8s CNI / Service Mesh（如 Cilium/Istio 国密插件）承担</td>
+</tr>
+<tr>
+<td><strong>设备和计算安全</strong></td>
+<td>宿主机/数据库/堡垒机身份鉴别与审计日志保护</td>
+<td><strong>基础设施共担</strong></td>
+<td>平台不直接接管宿主机登录</td>
+<td>宿主机、K8s 节点与数据库管理口须接入客户国密堡垒机与合规审计系统</td>
+</tr>
+<tr>
+<td><strong>应用和数据安全 — 身份鉴别</strong></td>
+<td>重要用户登录采用国密算法进行身份鉴别</td>
+<td><strong>明确差距（留待后续子项）</strong></td>
+<td>支持企业 OIDC / LDAP 统一认证（可对接客户支持国密 UKey/SM2 证书的统一身份认证网关 IAM）</td>
+<td>平台内置本地账号口令与会话/JWT 令牌签名按 B31 范围暂保留现有算法；<strong>补救计划</strong>：① 生产优先通过 OIDC 对接客户已过密评的国密 IAM/UKey 门户；② 后续立项 B31-b 补齐 SM2 会话令牌与 SM3 挑战-响应登录</td>
+</tr>
+<tr>
+<td><strong>应用和数据安全 — 重要数据存储机密性</strong></td>
+<td>敏感凭据与文档静态采用 SM4 加密</td>
+<td><strong>已覆盖（软件密码模块）</strong></td>
+<td><code>CRYPTO_PROFILE=sm</code> 启用 SM4-GCM 凭据信封（<code>v2-sm4:</code>/<code>v3-sm4:</code>）与对象存储流式 SM4-GCM（<code>RAGSM401</code>），全链路零明文落盘 S3</td>
+<td>① PostgreSQL 数据卷/表空间透明加密（TDE）与 <code>tablehouse</code> Parquet 需由底层存储加密或关闭 <code>tablehouse</code> 兜底；② 密评三级通常要求<strong>经检测认证的密码模块（硬件密码机 HSM / 签名验签服务器）</strong>——见下方密钥管理补救</td>
+</tr>
+<tr>
+<td><strong>应用和数据安全 — 重要数据完整性与不可否认性</strong></td>
+<td>审计日志、溯源证据防篡改与抗抵赖</td>
+<td><strong>已覆盖</strong></td>
+<td>租户级 <code>sm3</code>/<code>hmac-sm3</code> 哈希链 + PG 不可变触发器 + 审计/PROV-O/链头 <strong><code>sm2-sm3</code></strong> 非对称签章 + 零依赖离线验签工具</td>
+<td>若需更高强度司法级抗抵赖，可将 SM2 签名操作委托给客户签名验签服务器（对接 <code>SM2Signer</code> / KMS 端口）</td>
+</tr>
+<tr>
+<td><strong>密钥管理全生命周期</strong></td>
+<td>生成、存储、分发、使用、备份恢复、轮换、销毁</td>
+<td><strong>软件层已覆盖；HSM 留待现场</strong></td>
+<td>独立 <code>KeyManager</code> 端口支持 <code>local</code>/<code>vault</code>/<code>http</code>/<code>sm2</code>，一键零停机重封装，<strong>密钥零明文泄漏门禁</strong>（日志/状态接口/错误堆栈/导出包均屏蔽）</td>
+<td><strong>关键密评差距</strong>：软件内存中持有 SM2 私钥/本地主密钥无法直接满足密评三级「密钥全生命周期在二级以上硬件密码模块内」的最高要求；<strong>补救计划</strong>：通过 <code>KMS_PROVIDER=http</code>（或新增 PKCS#11/SDF 插件）对接客户现场商密硬件密码机/KMS（如三未信安、卫士通、江南天安等）实现主密钥永不出机</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="sop">七、密钥生命周期与轮换操作手册（SOP）<a class="headerlink" href="#sop" title="Permanent link">&para;</a></h2>
+<ol>
+<li><strong>生成（Generation）</strong>：</li>
+<li>本地/软密模式使用操作系统 CSPRNG（<code>crypto/rand</code>）生成 16B/32B 对称主密钥与 SM2 P-256 密钥对；</li>
+<li>强合规生产环境由外部 KMS（Vault Transit / 企业 HTTP KMS / 硬件密码机）内部生成 KEK，平台仅生成每条记录/每个对象的临时 16B SM4 DEK。</li>
+<li><strong>存储与零明文泄漏（Storage &amp; Zero Leakage）</strong>：</li>
+<li>所有敏感密钥（<code>CRYPTO_SM2_PRIVATE_KEY</code>、<code>AUDIT_HMAC_KEY</code>、<code>CONNECTOR_ENCRYPTION_KEY(S)</code>、<code>KMS_*_TOKEN</code>）仅通过 K8s Secret / Vault Agent 注入环境变量；</li>
+<li>严禁出现在日志输出、<code>GET /api/v1/compliance/status</code>、<code>GET /api/v1/config/preview</code>、错误信息与任何导出包（由自动化单测与 <code>make b31-acceptance</code> 强制门禁校验）。</li>
+<li><strong>定期轮换（Rotation）</strong>：</li>
+<li><strong>本地密钥环 / 外部 KMS 轮换</strong>：新增新密钥并切换 <code>CONNECTOR_ENCRYPTION_ACTIVE_KID</code>（或升级外部 KMS 密钥版本），重启后调用 <code>POST /api/v1/compliance/kms/rotate-credentials</code> 零停机重封装；旧密钥保留直至所有历史对象与凭据完成轮换。</li>
+<li><strong>SM2 签章密钥轮换</strong>：将旧 SM2 公钥追加至 <code>CRYPTO_SM2_VERIFY_KEYS="sm2-v1=&lt;oldPubHex&gt;"</code>，更新 <code>CRYPTO_SM2_KEY_ID=sm2-v2</code> 与新 <code>CRYPTO_SM2_PRIVATE_KEY</code>，重启后新导出使用 <code>sm2-v2</code> 签章，历史 <code>sm2-v1</code> 导出仍可 $O(1)$ 查表验签。</li>
+<li><strong>审计 HMAC 密钥升级</strong>：在 <code>standard</code> 或 <code>sm</code> 下配置 <code>AUDIT_HMAC_KEY</code> 自动将新增行升级为 <code>hmac-sha256</code> / <code>hmac-sm3</code>，历史行按 <code>hash_alg</code> 保持可验。</li>
+<li><strong>销毁（Destruction）</strong>：</li>
+<li>租户退场或文档硬删除时，通过覆盖/吊销对应密钥版本实现加密擦除（Crypto-Shredding），并审计留痕。</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  回到页面顶部
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.top", "content.code.copy", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "\u5df2\u590d\u5236", "clipboard.copy": "\u590d\u5236", "search.result.more.one": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.more.other": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 # \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.none": "\u6ca1\u6709\u627e\u5230\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.one": "\u627e\u5230 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.other": "# \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.placeholder": "\u952e\u5165\u4ee5\u5f00\u59cb\u641c\u7d22", "search.result.term.missing": "\u7f3a\u5c11", "select.version": "\u9009\u62e9\u5f53\u524d\u7248\u672c"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

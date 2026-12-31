@@ -1,0 +1,1438 @@
+
+<!doctype html>
+<html lang="zh" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="多租户、证据驱动的企业知识库平台">
+      
+      
+      
+        <link rel="canonical" href="https://hzc19970630.github.io/rag-platform/ha-postgresql/">
+      
+      
+        <link rel="prev" href="../operations/">
+      
+      
+        <link rel="next" href="../ocr-and-parsing-benchmark/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>PostgreSQL 高可用部署 - RAG Platform</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#production-postgresql-high-availability-guide" class="md-skip">
+          跳转至
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="页眉">
+    <a href=".." title="RAG Platform" class="md-header__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            RAG Platform
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              PostgreSQL 高可用部署
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到深色模式"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="切换到深色模式" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到浅色模式"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="切换到浅色模式" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="搜索" placeholder="搜索" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="查找">
+        
+        <button type="reset" class="md-search__icon md-icon" title="清空当前内容" aria-label="清空当前内容" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            正在初始化搜索引擎
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="导航栏" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="RAG Platform" class="md-nav__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    RAG Platform
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    首页
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    快速开始
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    故障排查
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    测试
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../evaluation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    评测方法与复现
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    搜索引擎后端
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../m8-migration-checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    M8 存储迁移清单
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP 与 SDK
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    运维
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PostgreSQL 高可用部署
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PostgreSQL 高可用部署
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-production-automatic-failover-vs-hacomposeyml-drill-harness" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Production Automatic Failover vs ha.compose.yml Drill Harness
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-search-backend-zero-reindex-automatic-failover" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Search Backend &amp; Zero-REINDEX Automatic Failover
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-rls-role-separation-zero-overhead-enforce-triggers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. RLS Role Separation &amp; Zero-Overhead Enforce Triggers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-rto-rpo-tuning-connection-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. RTO / RPO Tuning &amp; Connection Resilience
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. RTO / RPO Tuning &amp; Connection Resilience">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#rpo-recovery-point-objective" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RPO (Recovery Point Objective)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#rto-recovery-time-objective" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RTO (Recovery Time Objective)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-integrating-with-helm-values-prodyaml" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Integrating with Helm values-prod.yaml
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Integrating with Helm values-prod.yaml">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#step-1-deploy-the-ha-postgresql-cluster" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 1: Deploy the HA PostgreSQL Cluster
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-point-rag-platform-secrets-at-the-ha-read-write-endpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 2: Point rag-platform-secrets at the HA Read-Write Endpoint
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-install-or-upgrade-the-helm-release" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 3: Install or Upgrade the Helm Release
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocr-and-parsing-benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCR 与文档解析基准指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kubernetes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Kubernetes 与 Helm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    发布与回滚
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../comparison/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    竞品对比
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../demo/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Demo
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    安全策略
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compliance-assessment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    合规与差距评估
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../xinchuang-and-gm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    国密与信创适配
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    贡献指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../licensing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    许可证
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../object-storage-migration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    对象存储迁移指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0001-relationstore-port/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构决策
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-production-automatic-failover-vs-hacomposeyml-drill-harness" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Production Automatic Failover vs ha.compose.yml Drill Harness
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-search-backend-zero-reindex-automatic-failover" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Search Backend &amp; Zero-REINDEX Automatic Failover
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-rls-role-separation-zero-overhead-enforce-triggers" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. RLS Role Separation &amp; Zero-Overhead Enforce Triggers
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-rto-rpo-tuning-connection-resilience" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. RTO / RPO Tuning &amp; Connection Resilience
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. RTO / RPO Tuning &amp; Connection Resilience">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#rpo-recovery-point-objective" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RPO (Recovery Point Objective)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#rto-recovery-time-objective" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        RTO (Recovery Time Objective)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-integrating-with-helm-values-prodyaml" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Integrating with Helm values-prod.yaml
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. Integrating with Helm values-prod.yaml">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#step-1-deploy-the-ha-postgresql-cluster" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 1: Deploy the HA PostgreSQL Cluster
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-2-point-rag-platform-secrets-at-the-ha-read-write-endpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 2: Point rag-platform-secrets at the HA Read-Write Endpoint
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#step-3-install-or-upgrade-the-helm-release" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Step 3: Install or Upgrade the Helm Release
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="production-postgresql-high-availability-guide">Production PostgreSQL High Availability Guide<a class="headerlink" href="#production-postgresql-high-availability-guide" title="Permanent link">&para;</a></h1>
+<p>This guide describes how to deploy a production, unattended High-Availability (HA) PostgreSQL cluster for RAG Platform using <strong>CloudNativePG</strong> (Kubernetes) or <strong>Patroni + etcd + HAProxy</strong> (VM / bare-metal / on-prem), and explains how it differs from the single-host Docker Compose failover drill harness.</p>
+<hr />
+<h2 id="1-production-automatic-failover-vs-hacomposeyml-drill-harness">1. Production Automatic Failover vs <code>ha.compose.yml</code> Drill Harness<a class="headerlink" href="#1-production-automatic-failover-vs-hacomposeyml-drill-harness" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Capability</th>
+<th><code>deploy/docker-compose/ha.compose.yml</code> (Drill Harness)</th>
+<th>CloudNativePG (<code>deploy/ha/cnpg-cluster.yaml</code>)</th>
+<th>Patroni (<code>deploy/ha/patroni-reference.yaml</code>)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Intended Use</strong></td>
+<td>Local / CI single-host HA acceptance (<code>make b1-acceptance</code>)</td>
+<td>Production Kubernetes clusters</td>
+<td>Production VMs, bare-metal, or air-gapped on-prem</td>
+</tr>
+<tr>
+<td><strong>Consensus / Leader Election</strong></td>
+<td>None (manual <code>promote-standby.sh</code>)</td>
+<td>Kubernetes API leases (operator-managed quorum)</td>
+<td>3-node <code>etcd3</code> DCS quorum + Linux watchdog fencing</td>
+</tr>
+<tr>
+<td><strong>Automatic Failover</strong></td>
+<td>No (operator-triggered promotion drill)</td>
+<td><strong>Yes</strong> (typically 10–30 s RTO)</td>
+<td><strong>Yes</strong> (typically 15–30 s RTO)</td>
+</tr>
+<tr>
+<td><strong>Old Primary Rejoin</strong></td>
+<td>Re-initialized manually</td>
+<td>Automatic (<code>pg_rewind</code> / fast clone)</td>
+<td>Automatic (<code>use_pg_rewind: true</code> + <code>wal_log_hints: on</code>)</td>
+</tr>
+<tr>
+<td><strong>Client Routing</strong></td>
+<td>Multi-host libpq <code>target_session_attrs=read-write</code></td>
+<td>Managed <code>-rw</code> Service (<code>rag-platform-pg-rw</code>)</td>
+<td>HAProxy <code>/primary</code> (<code>:5000</code>) &amp; <code>/replica</code> (<code>:5001</code>) + VIP</td>
+</tr>
+<tr>
+<td><strong>Backup &amp; PITR</strong></td>
+<td>Local WAL archive volume</td>
+<td>Barman S3 continuous WAL + <code>ScheduledBackup</code></td>
+<td><code>pgBackRest</code> / <code>WAL-G</code> S3 continuous WAL archiving</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>Important</strong>: Never run <code>deploy/docker-compose/ha.compose.yml</code> in production. Use a managed HA PostgreSQL service (RDS Multi-AZ, Aurora, Cloud SQL HA) or one of the automated failover topologies under <code>deploy/ha/</code>.</p>
+</blockquote>
+<hr />
+<h2 id="2-search-backend-zero-reindex-automatic-failover">2. Search Backend &amp; Zero-REINDEX Automatic Failover<a class="headerlink" href="#2-search-backend-zero-reindex-automatic-failover" title="Permanent link">&para;</a></h2>
+<p>RAG Platform supports three keyword search backends (<code>SEARCH_BACKEND</code>, see <a href="../search-backends/">search-backends.md</a>):</p>
+<ol>
+<li><strong><code>paradedb</code> (ParadeDB <code>pg_search</code> BM25)</strong> — Custom Tantivy BM25 index segments are <strong>not WAL-replicated</strong> across PostgreSQL physical streaming standbys. After standby promotion, every BM25 index must be rebuilt with <code>REINDEX INDEX</code> (see <code>deploy/postgres/ha/promote-standby.sh</code>). On large corpora, rebuilding BM25 indexes blocks search recovery for minutes and is unsuitable for unattended sub-minute HA failover.</li>
+<li><strong><code>postgres_fts</code> (Recommended for Self-Contained HA / Zero-AGPL)</strong> — Uses standard PostgreSQL GIN expression indexes (<code>migrations/postgres/0063_postgres_fts_indexes.sql</code>) plus <code>pgvector</code> HNSW/IVFFlat indexes. Both GIN and <code>pgvector</code> indexes are <strong>100% WAL-replicated</strong> to streaming standbys, delivering <strong>zero-REINDEX automatic failover</strong> on vanilla PostgreSQL 17, CloudNativePG, Patroni, AWS RDS/Aurora, openGauss, and KingbaseES.</li>
+<li><strong><code>opensearch</code> (Recommended for Multi-Million-Chunk Scale-Out HA)</strong> — Offloads keyword recall to a dedicated multi-node OpenSearch / Elasticsearch cluster while PostgreSQL handles transactional metadata and vector recall, giving both zero-REINDEX PostgreSQL failover and independent search compute scaling.</li>
+</ol>
+<p><strong>Production HA Recommendation</strong>: Set <code>SEARCH_BACKEND=postgres_fts</code> or <code>SEARCH_BACKEND=opensearch</code> together with standard PostgreSQL 17 + <code>pgvector</code> + <code>pg_trgm</code>.</p>
+<hr />
+<h2 id="3-rls-role-separation-zero-overhead-enforce-triggers">3. RLS Role Separation &amp; Zero-Overhead Enforce Triggers<a class="headerlink" href="#3-rls-role-separation-zero-overhead-enforce-triggers" title="Permanent link">&para;</a></h2>
+<p>RAG Platform separates database privileges across three roles (see <code>deploy/docker-compose/initdb/01-roles.sh</code>, <code>deploy/ha/cnpg-cluster.yaml</code>, and <code>deploy/ha/patroni-reference.yaml</code>):</p>
+<ul>
+<li><strong><code>rag_app</code> (<code>DATABASE_URL</code>, <code>NOBYPASSRLS</code>)</strong>: Runtime role for API and Worker tenant-scoped traffic under <code>TENANT_RLS_MODE=enforce</code> (<code>FORCE ROW LEVEL SECURITY</code> across all 76 RLS tables).</li>
+<li><strong><code>rag_maintenance</code> (<code>MAINTENANCE_DATABASE_URL</code>, <code>BYPASSRLS</code>)</strong>: Pre-tenant authentication (<code>Authenticate</code>, <code>Login*</code>, <code>AuthenticateAPIKey</code>, <code>AuthenticateSCIMToken</code>), retention sweeps, and cross-tenant reconciliation jobs.</li>
+<li><strong><code>rag_platform</code> (<code>ADMIN_DATABASE_URL</code>, schema owner)</strong>: Used exclusively by <code>cmd/migrate</code> (including non-transactional <code>CREATE INDEX CONCURRENTLY</code> migrations) and offline <code>cmd/adminctl</code>.</li>
+</ul>
+<p>Migration <code>0065_disable_enforce_rls_shadow_triggers.sql</code> disables the shadow-mode <code>rls_shadow_write</code> per-row audit triggers on all 76 RLS tables in <code>enforce</code> mode so production writes incur <strong>zero per-row PL/pgSQL trigger overhead</strong> while keeping trigger definitions intact for <code>scripts/m13_rls_mode.sh shadow</code>.</p>
+<hr />
+<h2 id="4-rto-rpo-tuning-connection-resilience">4. RTO / RPO Tuning &amp; Connection Resilience<a class="headerlink" href="#4-rto-rpo-tuning-connection-resilience" title="Permanent link">&para;</a></h2>
+<h3 id="rpo-recovery-point-objective">RPO (Recovery Point Objective)<a class="headerlink" href="#rpo-recovery-point-objective" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Zero Data Loss (<code>RPO = 0</code>)</strong>: Enable synchronous replication across at least 2 Availability Zones:</li>
+<li><strong>CloudNativePG</strong>: keep <code>spec.postgresql.synchronous</code> (<code>method: any</code>, <code>number: 1</code>, <code>dataDurability: required</code>) and <code>synchronous_commit: "on"</code>.</li>
+<li><strong>Patroni</strong>: keep <code>synchronous_mode: true</code>, <code>synchronous_node_count: 1</code>, <code>synchronous_commit: "on"</code>, and <code>maximum_lag_on_failover: 1048576</code>.</li>
+<li><strong>Lowest Write Latency (<code>RPO &lt; 1 s</code>)</strong>: Disable synchronous replication (async streaming) and retain continuous S3 WAL archiving (<code>archive_timeout: 60</code> / Barman <code>wal.compression: gzip</code>) for Point-in-Time Recovery (PITR).</li>
+</ul>
+<h3 id="rto-recovery-time-objective">RTO (Recovery Time Objective)<a class="headerlink" href="#rto-recovery-time-objective" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>CloudNativePG</strong>: <code>failoverDelay: 0</code> with 3 instances across zones typically completes primary election and <code>-rw</code> Service endpoint switch in <strong>10–25 seconds</strong>.</li>
+<li><strong>Patroni + HAProxy</strong>: <code>ttl: 30</code>, <code>loop_wait: 10</code>, <code>retry_timeout: 10</code>, combined with HAProxy <code>inter 3s fall 3</code> and <code>on-marked-down shutdown-sessions</code> (immediately severing stale connections to a demoted primary), typically completes failover in <strong>15–30 seconds</strong>.</li>
+<li><strong>Application Pool Hygiene</strong>:</li>
+<li>Keep <code>DATABASE_CONN_MAX_LIFETIME_SECONDS=60</code> so pooled connections cycle cleanly after topology changes.</li>
+<li>RAG Platform's <code>tenantdb</code> transaction layer automatically detects and sweeps stale/read-only pooled sockets (<code>isStalePoolConnError</code>) before executing tenant SQL.</li>
+<li>Use <code>connect_timeout=3</code> in DSNs when using multi-host <code>target_session_attrs=read-write</code>.</li>
+</ul>
+<hr />
+<h2 id="5-integrating-with-helm-values-prodyaml">5. Integrating with Helm <code>values-prod.yaml</code><a class="headerlink" href="#5-integrating-with-helm-values-prodyaml" title="Permanent link">&para;</a></h2>
+<h3 id="step-1-deploy-the-ha-postgresql-cluster">Step 1: Deploy the HA PostgreSQL Cluster<a class="headerlink" href="#step-1-deploy-the-ha-postgresql-cluster" title="Permanent link">&para;</a></h3>
+<p>For Kubernetes with CloudNativePG:
+<div class="highlight"><pre><span></span><code>kubectl<span class="w"> </span>create<span class="w"> </span>namespace<span class="w"> </span>rag-platform
+
+<span class="c1"># Create role &amp; backup credentials (replace placeholders with strong random passwords)</span>
+kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>generic<span class="w"> </span>rag-platform-pg-owner<span class="w"> </span>-n<span class="w"> </span>rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--type<span class="o">=</span>kubernetes.io/basic-auth<span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">username</span><span class="o">=</span>rag_platform<span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">password</span><span class="o">=</span><span class="s1">'&lt;owner-pw&gt;'</span>
+kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>generic<span class="w"> </span>rag-platform-pg-app<span class="w"> </span>-n<span class="w"> </span>rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--type<span class="o">=</span>kubernetes.io/basic-auth<span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">username</span><span class="o">=</span>rag_app<span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">password</span><span class="o">=</span><span class="s1">'&lt;app-pw&gt;'</span>
+kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>generic<span class="w"> </span>rag-platform-pg-maintenance<span class="w"> </span>-n<span class="w"> </span>rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--type<span class="o">=</span>kubernetes.io/basic-auth<span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">username</span><span class="o">=</span>rag_maintenance<span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">password</span><span class="o">=</span><span class="s1">'&lt;maint-pw&gt;'</span>
+kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>generic<span class="w"> </span>rag-platform-pg-backup-s3<span class="w"> </span>-n<span class="w"> </span>rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">ACCESS_KEY_ID</span><span class="o">=</span><span class="s1">'&lt;backup-ak&gt;'</span><span class="w"> </span>--from-literal<span class="o">=</span><span class="nv">ACCESS_SECRET_KEY</span><span class="o">=</span><span class="s1">'&lt;backup-sk&gt;'</span>
+
+kubectl<span class="w"> </span>apply<span class="w"> </span>-f<span class="w"> </span>deploy/ha/cnpg-cluster.yaml
+kubectl<span class="w"> </span><span class="nb">wait</span><span class="w"> </span>--for<span class="o">=</span><span class="nv">condition</span><span class="o">=</span>Ready<span class="w"> </span>cluster/rag-platform-pg<span class="w"> </span>-n<span class="w"> </span>rag-platform<span class="w"> </span>--timeout<span class="o">=</span>300s
+</code></pre></div></p>
+<h3 id="step-2-point-rag-platform-secrets-at-the-ha-read-write-endpoint">Step 2: Point <code>rag-platform-secrets</code> at the HA Read-Write Endpoint<a class="headerlink" href="#step-2-point-rag-platform-secrets-at-the-ha-read-write-endpoint" title="Permanent link">&para;</a></h3>
+<p>Use the CloudNativePG <code>-rw</code> Service (<code>rag-platform-pg-rw.rag-platform.svc:5432</code>) or your Patroni HAProxy VIP (<code>pg-haproxy.internal:5000</code>):</p>
+<div class="highlight"><pre><span></span><code>kubectl<span class="w"> </span>create<span class="w"> </span>secret<span class="w"> </span>generic<span class="w"> </span>rag-platform-secrets<span class="w"> </span>-n<span class="w"> </span>rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">DATABASE_URL</span><span class="o">=</span><span class="s1">'postgres://rag_app:&lt;app-pw&gt;@rag-platform-pg-rw.rag-platform.svc:5432/rag_platform?sslmode=require'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">MAINTENANCE_DATABASE_URL</span><span class="o">=</span><span class="s1">'postgres://rag_maintenance:&lt;maint-pw&gt;@rag-platform-pg-rw.rag-platform.svc:5432/rag_platform?sslmode=require'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">ADMIN_DATABASE_URL</span><span class="o">=</span><span class="s1">'postgres://rag_platform:&lt;owner-pw&gt;@rag-platform-pg-rw.rag-platform.svc:5432/rag_platform?sslmode=require'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">S3_ACCESS_KEY</span><span class="o">=</span><span class="s1">'&lt;ak&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">S3_SECRET_KEY</span><span class="o">=</span><span class="s1">'&lt;sk&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">CONNECTOR_ENCRYPTION_KEYS</span><span class="o">=</span><span class="s1">'v1:&lt;32b-base64&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">CONNECTOR_ENCRYPTION_ACTIVE_KID</span><span class="o">=</span><span class="s1">'v1'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">JWT_SIGNING_KEYS</span><span class="o">=</span><span class="s1">'prod-v1:&lt;64b-secret&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">JWT_ACTIVE_KID</span><span class="o">=</span><span class="s1">'prod-v1'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">API_KEY_PEPPER</span><span class="o">=</span><span class="s1">'&lt;64b-secret&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">TABLEHOUSE_AUTH_TOKEN</span><span class="o">=</span><span class="s1">'&lt;64b-secret&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">OIDC_CLIENT_SECRET</span><span class="o">=</span><span class="s1">'&lt;oidc-secret&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">CHAT_API_KEY</span><span class="o">=</span><span class="s1">'&lt;llm-key&gt;'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--from-literal<span class="o">=</span><span class="nv">EMBEDDING_API_KEY</span><span class="o">=</span><span class="s1">'&lt;embed-key&gt;'</span>
+</code></pre></div>
+<h3 id="step-3-install-or-upgrade-the-helm-release">Step 3: Install or Upgrade the Helm Release<a class="headerlink" href="#step-3-install-or-upgrade-the-helm-release" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code>helm<span class="w"> </span>upgrade<span class="w"> </span>--install<span class="w"> </span>rag-platform<span class="w"> </span>deploy/helm/rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-n<span class="w"> </span>rag-platform<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-f<span class="w"> </span>deploy/helm/rag-platform/values-prod.yaml<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--set<span class="w"> </span>app.search.backend<span class="o">=</span>postgres_fts
+</code></pre></div>
+<p>The pre-upgrade <code>migrate-job</code> runs <code>cmd/migrate</code> using <code>ADMIN_DATABASE_URL</code> (schema owner), applies migrations including <code>0063_postgres_fts_indexes.sql</code> and <code>0065_disable_enforce_rls_shadow_triggers.sql</code>, and starts the active-active API and Worker replicas against <code>rag_app</code> (<code>DATABASE_URL</code>) and <code>rag_maintenance</code> (<code>MAINTENANCE_DATABASE_URL</code>).</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  回到页面顶部
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.top", "content.code.copy", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "\u5df2\u590d\u5236", "clipboard.copy": "\u590d\u5236", "search.result.more.one": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.more.other": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 # \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.none": "\u6ca1\u6709\u627e\u5230\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.one": "\u627e\u5230 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.other": "# \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.placeholder": "\u952e\u5165\u4ee5\u5f00\u59cb\u641c\u7d22", "search.result.term.missing": "\u7f3a\u5c11", "select.version": "\u9009\u62e9\u5f53\u524d\u7248\u672c"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

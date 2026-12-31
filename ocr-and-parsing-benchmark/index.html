@@ -1,0 +1,1710 @@
+
+<!doctype html>
+<html lang="zh" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="多租户、证据驱动的企业知识库平台">
+      
+      
+      
+        <link rel="canonical" href="https://hzc19970630.github.io/rag-platform/ocr-and-parsing-benchmark/">
+      
+      
+        <link rel="prev" href="../ha-postgresql/">
+      
+      
+        <link rel="next" href="../kubernetes/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>OCR 与文档解析基准指南 - RAG Platform</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#ocr-document-parsing-selection-guide-b7a-3" class="md-skip">
+          跳转至
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="页眉">
+    <a href=".." title="RAG Platform" class="md-header__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            RAG Platform
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              OCR 与文档解析基准指南
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到深色模式"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="切换到深色模式" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到浅色模式"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="切换到浅色模式" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="搜索" placeholder="搜索" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="查找">
+        
+        <button type="reset" class="md-search__icon md-icon" title="清空当前内容" aria-label="清空当前内容" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            正在初始化搜索引擎
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="导航栏" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="RAG Platform" class="md-nav__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    RAG Platform
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    首页
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    快速开始
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    故障排查
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    测试
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../evaluation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    评测方法与复现
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    搜索引擎后端
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../m8-migration-checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    M8 存储迁移清单
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP 与 SDK
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    运维
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ha-postgresql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PostgreSQL 高可用部署
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCR 与文档解析基准指南
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCR 与文档解析基准指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-architecture-tiers-at-a-glance" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Architecture Tiers at a Glance
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-domain-playbooks-finance-vs-healthcare" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Domain Playbooks: Finance vs. Healthcare
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Domain Playbooks: Finance vs. Healthcare">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#finance-scanned-corpora" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Finance Scanned Corpora
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#healthcare-scanned-corpora" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Healthcare Scanned Corpora
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-native-c-isolation-streaming-memory-hardening-m14-b5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Native C++ Isolation &amp; Streaming Memory Hardening (M14-B5)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-reference-deployment-configurations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Reference Deployment Configurations
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Reference Deployment Configurations">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#profile-a-pure-air-gapped-cpu-intranet-zero-gpu-zero-egress" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profile A — Pure Air-Gapped CPU Intranet (Zero GPU, Zero Egress)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#profile-b-vlm-ocr-offline-cpu-fallback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profile B — VLM OCR + Offline CPU Fallback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#profile-c-heavy-layout-parser-mineru-docling-paddleocr-vl-local-sandbox-fallback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profile C — Heavy Layout Parser (MinerU / Docling / PaddleOCR-VL) + Local Sandbox Fallback
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-b7a-3-scanned-corpus-benchmark-runbook" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. B7a-3 Scanned Corpus Benchmark Runbook
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. B7a-3 Scanned Corpus Benchmark Runbook">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#51-verify-harness-offline-zero-api-keys-zero-stack" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.1 Verify Harness Offline (Zero API Keys / Zero Stack)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#52-deterministic-real-binary-corpus-direct-mode-local-docreader" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.2 Deterministic Real Binary Corpus &amp; Direct --mode local-docreader
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#53-prepare-a-custom-corpus-manifest-corpus_manifestjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.3 Prepare a Custom Corpus Manifest (corpus_manifest.json)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#54-benchmark-one-or-multiple-live-stacks-mode-live" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.4 Benchmark One or Multiple Live Stacks (--mode live)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#55-metric-definitions-suggested-enterprise-go-live-gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.5 Metric Definitions &amp; Suggested Enterprise Go-Live Gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kubernetes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Kubernetes 与 Helm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    发布与回滚
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../comparison/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    竞品对比
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../demo/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Demo
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    安全策略
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compliance-assessment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    合规与差距评估
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../xinchuang-and-gm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    国密与信创适配
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    贡献指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../licensing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    许可证
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../object-storage-migration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    对象存储迁移指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0001-relationstore-port/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构决策
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-architecture-tiers-at-a-glance" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Architecture Tiers at a Glance
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-domain-playbooks-finance-vs-healthcare" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Domain Playbooks: Finance vs. Healthcare
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Domain Playbooks: Finance vs. Healthcare">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#finance-scanned-corpora" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Finance Scanned Corpora
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#healthcare-scanned-corpora" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Healthcare Scanned Corpora
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-native-c-isolation-streaming-memory-hardening-m14-b5" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Native C++ Isolation &amp; Streaming Memory Hardening (M14-B5)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-reference-deployment-configurations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Reference Deployment Configurations
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Reference Deployment Configurations">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#profile-a-pure-air-gapped-cpu-intranet-zero-gpu-zero-egress" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profile A — Pure Air-Gapped CPU Intranet (Zero GPU, Zero Egress)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#profile-b-vlm-ocr-offline-cpu-fallback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profile B — VLM OCR + Offline CPU Fallback
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#profile-c-heavy-layout-parser-mineru-docling-paddleocr-vl-local-sandbox-fallback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Profile C — Heavy Layout Parser (MinerU / Docling / PaddleOCR-VL) + Local Sandbox Fallback
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-b7a-3-scanned-corpus-benchmark-runbook" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. B7a-3 Scanned Corpus Benchmark Runbook
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="5. B7a-3 Scanned Corpus Benchmark Runbook">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#51-verify-harness-offline-zero-api-keys-zero-stack" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.1 Verify Harness Offline (Zero API Keys / Zero Stack)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#52-deterministic-real-binary-corpus-direct-mode-local-docreader" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.2 Deterministic Real Binary Corpus &amp; Direct --mode local-docreader
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#53-prepare-a-custom-corpus-manifest-corpus_manifestjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.3 Prepare a Custom Corpus Manifest (corpus_manifest.json)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#54-benchmark-one-or-multiple-live-stacks-mode-live" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.4 Benchmark One or Multiple Live Stacks (--mode live)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#55-metric-definitions-suggested-enterprise-go-live-gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5.5 Metric Definitions &amp; Suggested Enterprise Go-Live Gates
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="ocr-document-parsing-selection-guide-b7a-3">OCR &amp; Document Parsing Selection Guide (B7a-3)<a class="headerlink" href="#ocr-document-parsing-selection-guide-b7a-3" title="Permanent link">&para;</a></h1>
+<p>This guide is a candid architecture reference for choosing, configuring, and benchmarking document parsing and OCR pipelines in <strong>RAG Platform</strong>—specifically for regulated <strong>finance</strong> and <strong>healthcare</strong> deployments with mixed digital, scanned, stamped, and table-heavy corpora.</p>
+<blockquote>
+<p><strong>Honesty note</strong>: This document summarizes architectural trade-offs and expected operational characteristics across parsing tiers. It does <strong>not</strong> publish fabricated or third-party benchmark scores. Use <code>scripts/b7a_corpus_benchmark.py</code> in <code>--mode live</code> against your own representative scanned corpus to establish procurement and release gates.</p>
+</blockquote>
+<hr />
+<h2 id="1-architecture-tiers-at-a-glance">1. Architecture Tiers at a Glance<a class="headerlink" href="#1-architecture-tiers-at-a-glance" title="Permanent link">&para;</a></h2>
+<p>RAG Platform separates <strong>safe local parsing</strong> (<code>services/docreader</code>), <strong>vision/offline OCR execution</strong>, <strong>columnar table analytics</strong> (<code>services/tablehouse</code>), and <strong>optional heavy layout routing</strong> (<code>ParserRouter</code> -&gt; <code>EXTERNAL_PARSER_PROVIDER</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Tier / Profile</th>
+<th>Engine Stack</th>
+<th>Best Corpus Fit</th>
+<th>Scan / Table / Stamp Accuracy</th>
+<th>Compute &amp; Cost</th>
+<th>Air-Gap &amp; PHI/Compliance</th>
+<th>Tablehouse Synergy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>1. Native DocReader</strong></td>
+<td><code>pypdf</code> (streaming disk-path), <code>pypdfium2</code> (isolated), OOXML/WPS/CSV/HTML/MD</td>
+<td>Born-digital PDFs, DOCX, XLSX, CSV, PPTX, domestic WPS (<code>.wps</code>/<code>.et</code>/<code>.dps</code>)</td>
+<td>Digital text &amp; spreadsheets: exact; pure scans: requires OCR tier</td>
+<td>CPU-only; lowest RAM via disk-path streaming &amp; zero heap duplication</td>
+<td>100% air-gapped, read-only container sandbox</td>
+<td><strong>Highest</strong>: streams XLSX/CSV/WPS <code>.et</code> and clean PDF tables directly into S3 Parquet + DuckDB SQL (<code>tablehouse</code>)</td>
+</tr>
+<tr>
+<td><strong>2. Air-Gapped Offline CPU OCR</strong> (<code>local_offline_tesseract</code> / <code>local_offline_rapidocr</code>)</td>
+<td>Baked Apache-2.0 <strong>Tesseract 5</strong> (<code>chi_sim+eng</code>) and optional <strong>RapidOCR ONNX</strong> (<code>INSTALL_RAPIDOCR=1</code>), subprocess-isolated</td>
+<td>Pure-intranet scanned memos, contracts, policies, clean printed clinical notes</td>
+<td>Clean CJK/Latin prose: solid (RapidOCR stronger on CJK than Tesseract); dense borderless tables &amp; heavy red stamps: moderate-to-weak</td>
+<td>CPU-only; zero per-token API cost; predictable latency per page</td>
+<td><strong>Strictest air-gap</strong>: zero network egress, zero external model endpoints, zero runtime weight downloads</td>
+<td><strong>Low–Moderate</strong>: produces flat reading-order text; complex scanned tables rarely recover exact row/column schemas</td>
+</tr>
+<tr>
+<td><strong>3. VLM OCR</strong> (<code>vlm</code>)</td>
+<td><code>OCR_VISION_MODEL</code> (<code>ocr</code> / <code>describe</code> / <code>layout</code> prompts) via OpenAI-compatible API or self-hosted vLLM/SGLang</td>
+<td>Mixed prose + diagrams, stamped invoices, complex charts, handwritten annotations, irregular forms</td>
+<td>Strong semantic understanding, seal/watermark tolerance, diagram description; occasional numeric hallucination on tiny low-DPI tables</td>
+<td>GPU (self-hosted) or per-image API tokens; highest p50/p95 latency per page</td>
+<td>External SaaS API requires egress/DLP review; <strong>private VPC vLLM/SGLang</strong> satisfies air-gap &amp; PHI rules</td>
+<td><strong>Moderate</strong>: <code>layout</code> mode emits Markdown tables; verify exact decimal cells on financial statements before SQL analytics</td>
+</tr>
+<tr>
+<td><strong>4. External Heavy Layout Parsers</strong> (<code>external_mineru</code> / <code>external_docling</code> / PaddleOCR-VL)</td>
+<td><code>ParserRouter</code> (<code>EXTERNAL_PARSER_PROVIDER=mineru\|docling\|generic_layout</code>) with automatic fallback to local <code>docreader</code></td>
+<td>Multi-column regulatory PDFs, merged-header financial statements, dense pathology/lab tables, academic &amp; clinical PDFs</td>
+<td><strong>Highest layout &amp; table-structure fidelity</strong> (multi-level merged cells, reading order, formulas, rotated scans); PaddleOCR-VL / MinerU excel on CJK + stamps</td>
+<td>Dedicated GPU node(s) (16–24 GB VRAM typical for high throughput) + extra sidecar ops footprint</td>
+<td>Self-hostable inside air-gapped VPC; enforced via <code>MODEL_EGRESS_MODE</code> + egress allowlist</td>
+<td><strong>High</strong>: structured Markdown/HTML table outputs preserve headers and cell alignment for chunking and downstream table workflows</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="2-domain-playbooks-finance-vs-healthcare">2. Domain Playbooks: Finance vs. Healthcare<a class="headerlink" href="#2-domain-playbooks-finance-vs-healthcare" title="Permanent link">&para;</a></h2>
+<h3 id="finance-scanned-corpora">Finance Scanned Corpora<a class="headerlink" href="#finance-scanned-corpora" title="Permanent link">&para;</a></h3>
+<p>Typical artifacts: audited annual reports, bond prospectuses, bank statements, stamped VAT invoices, loan agreements, regulatory filings.</p>
+<ul>
+<li><strong>Hard failure modes</strong>:</li>
+<li><strong>Decimal &amp; comma corruption</strong> (<code>128,450.60</code> misread as <code>12845060</code> or <code>128,45O.60</code>) breaks downstream numeric Q&amp;A and citations.</li>
+<li><strong>Merged multi-row headers &amp; multi-column footnotes</strong> collapse into misaligned rows under plain text OCR.</li>
+<li><strong>Red official seals &amp; diagonal watermarks</strong> degrade pure CPU Tesseract accuracy significantly.</li>
+<li><strong>Recommended production stack</strong>:</li>
+<li><strong>High-accuracy private GPU / hybrid</strong>: <code>EXTERNAL_PARSER_PROVIDER=mineru</code> (or <code>generic_layout</code> fronting <strong>PaddleOCR-VL</strong>) for <code>.pdf</code>, paired with <code>EXTERNAL_PARSER_FALLBACK_TO_LOCAL=true</code> and <code>OCR_OFFLINE_MODE=fallback</code> (<code>OCR_OFFLINE_ENGINE=auto</code>, RapidOCR + Tesseract).</li>
+<li><strong>No dedicated parser cluster, VLM available</strong>: Native DocReader + <code>OCR_VISION_MODEL</code> (self-hosted Qwen-VL / InternVL or approved private endpoint) + <code>OCR_OFFLINE_MODE=fallback</code> so transient VLM outages degrade gracefully instead of stalling ingestion.</li>
+<li><strong>Pure CPU air-gapped bank intranet</strong>: Build DocReader with <code>INSTALL_RAPIDOCR=1</code>, set <code>OCR_OFFLINE_MODE=only</code> and <code>OCR_OFFLINE_ENGINE=auto</code> (RapidOCR primary, automatic in-call fallback to Tesseract), and keep the UI <strong>OCR Review &amp; Single-Page Retry Drawer</strong> enabled for high-value stamped pages.</li>
+<li><strong>Tablehouse rule</strong>: Keep born-digital Excel/CSV/WPS <code>.et</code> ledgers routed through <strong>Native DocReader</strong> (do <strong>not</strong> route <code>.xlsx</code>/<code>.csv</code>/<code>.et</code> to external PDF layout parsers!) so full million-row tables stream untouched into <code>tablehouse</code> Parquet/DuckDB with exact row-level citations.</li>
+</ul>
+<h3 id="healthcare-scanned-corpora">Healthcare Scanned Corpora<a class="headerlink" href="#healthcare-scanned-corpora" title="Permanent link">&para;</a></h3>
+<p>Typical artifacts: scanned discharge summaries, lab panels, pathology/IHC reports, clinical trial protocols, medical device IFUs, historical paper charts.</p>
+<ul>
+<li><strong>Hard failure modes</strong>:</li>
+<li><strong>Mixed CJK diagnoses + Latin/numeric clinical tokens</strong> (<code>HbA1c</code>, <code>eGFR</code>, <code>ICD-10: E11.4</code>, <code>mL/min/1.73m2</code>, <code>500mg BID</code>) suffer high substitution rates if language packs or tokenizers drop Latin subscripts/units.</li>
+<li><strong>Strict PHI / zero-egress governance</strong>: sending patient records to public SaaS VLM APIs is normally prohibited.</li>
+<li><strong>Lab reference-range tables</strong>: shifting one cell left/right pairs a patient value with the wrong analyte or reference range—a clinical safety hazard.</li>
+<li><strong>Recommended production stack</strong>:</li>
+<li><strong>Zero-egress hospital intranet (CPU-only)</strong>: <code>OCR_OFFLINE_MODE=only</code>, <code>OCR_OFFLINE_ENGINE=auto</code> (<code>INSTALL_RAPIDOCR=1</code> + baked <code>chi_sim+eng</code> Tesseract), <code>MODEL_EGRESS_MODE=enforce</code> with empty external allowlist.</li>
+<li><strong>Zero-egress hospital intranet (VPC GPU available)</strong>: Self-hosted <strong>Docling</strong> or <strong>MinerU</strong> (<code>EXTERNAL_PARSER_PROVIDER=docling|mineru</code>, <code>EXTERNAL_PARSER_EXTENSIONS=.pdf</code>) or private VPC VLM (<code>OCR_VISION_MODEL</code>) on internal GPU nodes, with <code>OCR_OFFLINE_MODE=fallback</code> and <code>EXTERNAL_PARSER_FALLBACK_TO_LOCAL=true</code>.</li>
+<li><strong>Clinical QA safeguard</strong>: Always enforce RAG Platform's citation validation &amp; refusal gates alongside page-level <code>ocr_cache</code> review rather than trusting unverified free-form OCR prose on critical clinical tables.</li>
+</ul>
+<hr />
+<h2 id="3-native-c-isolation-streaming-memory-hardening-m14-b5">3. Native C++ Isolation &amp; Streaming Memory Hardening (M14-B5)<a class="headerlink" href="#3-native-c-isolation-streaming-memory-hardening-m14-b5" title="Permanent link">&para;</a></h2>
+<p>Native PDFium (<code>pypdfium2</code>) and ONNX Runtime (<code>rapidocr-onnxruntime</code>) execute untrusted C++ code against adversarial or malformed enterprise PDFs. DocReader hardens both CPU and memory blast radius by default:</p>
+<ol>
+<li><strong>Subprocess Isolation (<code>DOCREADER_ISOLATE_NATIVE_WORKERS=true</code>, default)</strong>:</li>
+<li>PDFium page inspection/rendering (<code>inspect_pdf_page_count_from_path</code>, <code>render_pdf_page_from_path</code>) and RapidOCR inference (<code>rapidocr_recognize_bytes</code>) execute inside clean <code>multiprocessing</code> <code>spawn</code> child processes with bounded IPC reads and a per-call timeout (<code>DOCREADER_NATIVE_WORKER_TIMEOUT_SECONDS=30</code>).</li>
+<li><strong>Crash containment</strong>: A C++ <code>SIGSEGV</code>, abort, or OOM kill in PDFium or ONNX Runtime terminates only the ephemeral child process, returning a structured <code>RuntimeError("isolated native worker crashed (exitcode=...)")</code> while keeping the gRPC server and concurrent parses completely healthy.</li>
+<li><strong>Hang containment</strong>: On timeout, DocReader executes <code>terminate()</code> -&gt; <code>0.5s</code> grace -&gt; <code>kill()</code> -&gt; <code>join()</code>, reaping stuck C++ threads with zero lock or semaphore leaks.</li>
+<li><strong>Automatic OCR resilience</strong>: Under <code>OCR_OFFLINE_ENGINE=auto</code>, if an isolated RapidOCR worker crashes or times out, DocReader automatically falls back in-call to baked <strong>Tesseract 5</strong> within the remaining deadline.</li>
+<li><strong>Streaming Disk-Path PDF Reading</strong>:</li>
+<li>When handling spooled uploads (<code>ParseDocumentStream</code>, <code>ParseDocumentBlocks</code>, <code>RenderPage</code>), <code>parse_pdf</code> and <code>render_pdf_page</code> pass the spool file path directly to both <code>pypdf.PdfReader</code> (via binary file handle) and PDFium (<code>FPDF_LoadDocument</code> inside the isolated child), eliminating duplicate 150 MiB in-heap <code>bytes</code> copies in Python.</li>
+<li><strong>Health &amp; Readiness Visibility</strong>:</li>
+<li><code>GET /healthz</code> and <code>GET /readyz</code> expose <code>"isolate_native_workers": true|false</code>, <code>"offline_ocr_engines"</code>, and <code>"stalled_producers"</code>.</li>
+</ol>
+<hr />
+<h2 id="4-reference-deployment-configurations">4. Reference Deployment Configurations<a class="headerlink" href="#4-reference-deployment-configurations" title="Permanent link">&para;</a></h2>
+<h3 id="profile-a-pure-air-gapped-cpu-intranet-zero-gpu-zero-egress">Profile A — Pure Air-Gapped CPU Intranet (Zero GPU, Zero Egress)<a class="headerlink" href="#profile-a-pure-air-gapped-cpu-intranet-zero-gpu-zero-egress" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><span class="c1"># Build docreader with optional RapidOCR ONNX baked in (or omit for slim Tesseract-only):</span>
+<span class="c1"># docker build --build-arg INSTALL_RAPIDOCR=1 -f services/docreader/Dockerfile .</span>
+<span class="nv">DOCREADER_ISOLATE_NATIVE_WORKERS</span><span class="o">=</span><span class="nb">true</span>
+<span class="nv">DOCREADER_NATIVE_WORKER_TIMEOUT_SECONDS</span><span class="o">=</span><span class="m">30</span>
+<span class="nv">OCR_OFFLINE_MODE</span><span class="o">=</span>only
+<span class="nv">OCR_OFFLINE_ENGINE</span><span class="o">=</span>auto<span class="w">          </span><span class="c1"># RapidOCR primary -&gt; automatic Tesseract fallback</span>
+<span class="nv">OCR_OFFLINE_LANGUAGES</span><span class="o">=</span>chi_sim+eng
+<span class="nv">EXTERNAL_PARSER_PROVIDER</span><span class="o">=</span>none
+</code></pre></div>
+<h3 id="profile-b-vlm-ocr-offline-cpu-fallback">Profile B — VLM OCR + Offline CPU Fallback<a class="headerlink" href="#profile-b-vlm-ocr-offline-cpu-fallback" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><span class="nv">DOCREADER_ISOLATE_NATIVE_WORKERS</span><span class="o">=</span><span class="nb">true</span>
+<span class="nv">CHAT_SOURCE</span><span class="o">=</span>remote
+<span class="nv">OCR_VISION_MODEL</span><span class="o">=</span>qwen-vl-max<span class="w">     </span><span class="c1"># or private VPC vLLM/SGLang vision model ID</span>
+<span class="nv">OCR_OFFLINE_MODE</span><span class="o">=</span>fallback<span class="w">        </span><span class="c1"># falls back to isolated RapidOCR/Tesseract on VLM error/timeout</span>
+<span class="nv">OCR_OFFLINE_ENGINE</span><span class="o">=</span>auto
+<span class="nv">OCR_OFFLINE_LANGUAGES</span><span class="o">=</span>chi_sim+eng
+<span class="nv">EXTERNAL_PARSER_PROVIDER</span><span class="o">=</span>none
+</code></pre></div>
+<h3 id="profile-c-heavy-layout-parser-mineru-docling-paddleocr-vl-local-sandbox-fallback">Profile C — Heavy Layout Parser (MinerU / Docling / PaddleOCR-VL) + Local Sandbox Fallback<a class="headerlink" href="#profile-c-heavy-layout-parser-mineru-docling-paddleocr-vl-local-sandbox-fallback" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><span class="nv">DOCREADER_ISOLATE_NATIVE_WORKERS</span><span class="o">=</span><span class="nb">true</span>
+<span class="nv">EXTERNAL_PARSER_PROVIDER</span><span class="o">=</span>mineru<span class="w">  </span><span class="c1"># mineru | docling | generic_layout (e.g. PaddleOCR-VL gateway)</span>
+<span class="nv">EXTERNAL_PARSER_ENDPOINT</span><span class="o">=</span>http://mineru-svc.internal:8000/parse
+<span class="nv">EXTERNAL_PARSER_EXTENSIONS</span><span class="o">=</span>.pdf<span class="w">  </span><span class="c1"># keep .xlsx/.csv/.et/.docx on native DocReader + Tablehouse!</span>
+<span class="nv">EXTERNAL_PARSER_TIMEOUT_SECONDS</span><span class="o">=</span><span class="m">120</span>
+<span class="nv">EXTERNAL_PARSER_FALLBACK_TO_LOCAL</span><span class="o">=</span><span class="nb">true</span>
+<span class="nv">OCR_OFFLINE_MODE</span><span class="o">=</span>fallback
+</code></pre></div>
+<hr />
+<h2 id="5-b7a-3-scanned-corpus-benchmark-runbook">5. B7a-3 Scanned Corpus Benchmark Runbook<a class="headerlink" href="#5-b7a-3-scanned-corpus-benchmark-runbook" title="Permanent link">&para;</a></h2>
+<p>Use <code>scripts/b7a_corpus_benchmark.py</code> (zero external dependencies; Python 3 stdlib only) to measure real accuracy, table fidelity, latency, and fallback rates on your own corpus before selecting a production tier.</p>
+<h3 id="51-verify-harness-offline-zero-api-keys-zero-stack">5.1 Verify Harness Offline (Zero API Keys / Zero Stack)<a class="headerlink" href="#51-verify-harness-offline-zero-api-keys-zero-stack" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><span class="c1"># 1. Run built-in unit tests (CER, CJK/Latin token F1, table cell/structure F1,</span>
+<span class="c1">#    pure-Python Zhang-Shasha TEDS/TEDS-Struct, real binary corpus manifest checks,</span>
+<span class="c1">#    p50/p95, local-docreader stub, and live mock-HTTP)</span>
+python3<span class="w"> </span>scripts/b7a_corpus_benchmark.py<span class="w"> </span>--self-test
+
+<span class="c1"># 2. Run deterministic offline dry-run across all 5 profiles and emit JSON + Markdown reports</span>
+python3<span class="w"> </span>scripts/b7a_corpus_benchmark.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--mode<span class="w"> </span>dry-run<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--out<span class="w"> </span>/tmp/b7a3-dry-run
+</code></pre></div>
+<h3 id="52-deterministic-real-binary-corpus-direct-mode-local-docreader">5.2 Deterministic Real Binary Corpus &amp; Direct <code>--mode local-docreader</code><a class="headerlink" href="#52-deterministic-real-binary-corpus-direct-mode-local-docreader" title="Permanent link">&para;</a></h3>
+<p>The repository includes a compact, deterministic, pure-stdlib real binary corpus under <code>tests/eval/b7a_corpus/</code> (<code>corpus_manifest.json</code>, reproducible via <code>python3 tests/eval/b7a_corpus/generate_corpus.py</code>):</p>
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th>Format</th>
+<th>What It Exercises</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>digital_financial_report.pdf</code></td>
+<td>2-page born-digital PDF (Base-14 Helvetica/Courier)</td>
+<td>Multi-page digital text + aligned spaced-column financial &amp; covenant tables (<code>pdf_parser._try_parse_spaced_table</code>)</td>
+</tr>
+<tr>
+<td><code>scanned_invoice_ocr.pdf</code></td>
+<td>1-page image-only scanned PDF (zero <code>/Type1</code> font / <code>Tj</code> text layer)</td>
+<td>Full-page PDFium rendering + offline Tesseract 5 OCR on crisp 200 DPI Latin/numeric invoice prose and table</td>
+</tr>
+<tr>
+<td><code>governance_policy_table.docx</code></td>
+<td>Real OOXML <code>.docx</code></td>
+<td>Headings, body paragraphs, and merged-cell table (<code>w:gridSpan</code> + <code>w:vMerge</code>) evaluated against spanned HTML ground truth</td>
+</tr>
+<tr>
+<td><code>regional_ledger.xlsx</code></td>
+<td>Real OOXML <code>.xlsx</code> (2 sheets)</td>
+<td>Multi-sheet table extraction (<code>FinancialSummary</code> + <code>SLAMetrics</code>) exercising multi-table TEDS matching without flattening</td>
+</tr>
+</tbody>
+</table>
+<p>Run real local parsing and offline CPU OCR directly against <code>services/docreader</code> (no API server or external API keys required; sets <code>mode: "local-docreader"</code> and <code>is_synthetic_dry_run: false</code>):</p>
+<div class="highlight"><pre><span></span><code><span class="c1"># Inside the built docreader container (includes pypdf, pypdfium2, Pillow, Tesseract 5):</span>
+docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-v<span class="w"> </span><span class="s2">"</span><span class="k">$(</span><span class="nb">pwd</span><span class="k">)</span><span class="s2">"</span>:/src<span class="w"> </span>-v<span class="w"> </span>/tmp:/out<span class="w"> </span>-w<span class="w"> </span>/src<span class="w"> </span>--entrypoint<span class="w"> </span>python<span class="w"> </span>docker-compose-docreader:latest<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>scripts/b7a_corpus_benchmark.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--mode<span class="w"> </span>local-docreader<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--corpus-dir<span class="w"> </span>tests/eval/b7a_corpus<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--out<span class="w"> </span>/out/b7a3-local-docreader
+</code></pre></div>
+<h3 id="53-prepare-a-custom-corpus-manifest-corpus_manifestjson">5.3 Prepare a Custom Corpus Manifest (<code>corpus_manifest.json</code>)<a class="headerlink" href="#53-prepare-a-custom-corpus-manifest-corpus_manifestjson" title="Permanent link">&para;</a></h3>
+<p>Store de-identified scanned PDFs/images/Office files and their human-verified ground truth locally (never commit customer PHI/financial documents to git). Both snake_case (<code>ground_truth_text</code>, <code>ground_truth_tables</code>) and camelCase (<code>expectedText</code>, <code>expectedTables</code> with HTML <code>&lt;table&gt;</code> / pipe reference tables for TEDS) are supported:</p>
+<div class="highlight"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"acme-finance-healthcare-b7a3-v1"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"documents"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="s2">"audit-2026-p1-3"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"file"</span><span class="p">:</span><span class="w"> </span><span class="s2">"pdfs/audit_2026_scan.pdf"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"mime_type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"application/pdf"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"domain"</span><span class="p">:</span><span class="w"> </span><span class="s2">"finance"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"category"</span><span class="p">:</span><span class="w"> </span><span class="s2">"scanned_table_cjk_latin"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"page_count"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"ground_truth_text_file"</span><span class="p">:</span><span class="w"> </span><span class="s2">"gt/audit_2026_scan.txt"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"expectedTables"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">        </span><span class="s2">"&lt;table&gt;&lt;thead&gt;&lt;tr&gt;&lt;th&gt;会计科目&lt;/th&gt;&lt;th&gt;2026年期末余额(万元)&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;货币资金&lt;/td&gt;&lt;td&gt;128,450.60&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;"</span>
+<span class="w">      </span><span class="p">]</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">]</span>
+<span class="p">}</span>
+</code></pre></div>
+<h3 id="54-benchmark-one-or-multiple-live-stacks-mode-live">5.4 Benchmark One or Multiple Live Stacks (<code>--mode live</code>)<a class="headerlink" href="#54-benchmark-one-or-multiple-live-stacks-mode-live" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code><span class="c1"># Single live endpoint (e.g. dev quickstart or staging stack configured for one profile)</span>
+python3<span class="w"> </span>scripts/b7a_corpus_benchmark.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--mode<span class="w"> </span>live<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--profiles<span class="w"> </span>local_offline_tesseract<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--base-url<span class="w"> </span>http://localhost:8082/api/v1<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--corpus-manifest<span class="w"> </span>/data/b7a3/corpus_manifest.json<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--auth<span class="w"> </span>dev<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--out<span class="w"> </span>/tmp/b7a3-tesseract
+
+<span class="c1"># Side-by-side comparison across multiple live deployments (API-key auth)</span>
+python3<span class="w"> </span>scripts/b7a_corpus_benchmark.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--mode<span class="w"> </span>live<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--profile-url<span class="w"> </span><span class="nv">local_offline_tesseract</span><span class="o">=</span>https://ocr-tess.internal/api/v1<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--profile-url<span class="w"> </span><span class="nv">local_offline_rapidocr</span><span class="o">=</span>https://ocr-rapid.internal/api/v1<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--profile-url<span class="w"> </span><span class="nv">vlm</span><span class="o">=</span>https://ocr-vlm.internal/api/v1<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--profile-url<span class="w"> </span><span class="nv">external_mineru</span><span class="o">=</span>https://ocr-mineru.internal/api/v1<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--profile-url<span class="w"> </span><span class="nv">external_docling</span><span class="o">=</span>https://ocr-docling.internal/api/v1<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--corpus-manifest<span class="w"> </span>/data/b7a3/corpus_manifest.json<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--auth<span class="w"> </span>api-key<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--api-key<span class="w"> </span><span class="s2">"</span><span class="nv">$RAG_API_KEY</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--out<span class="w"> </span>/tmp/b7a3-live-comparison
+</code></pre></div>
+<h3 id="55-metric-definitions-suggested-enterprise-go-live-gates">5.5 Metric Definitions &amp; Suggested Enterprise Go-Live Gates<a class="headerlink" href="#55-metric-definitions-suggested-enterprise-go-live-gates" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Definition</th>
+<th>Suggested Baseline Gate (Adjust per Domain)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>mean_cer</code></td>
+<td>Whitespace-normalized Levenshtein Character Error Rate across corpus</td>
+<td>Finance/Healthcare prose: <code>&lt;= 0.05</code> (VLM/Heavy) / <code>&lt;= 0.12</code> (CPU-only)</td>
+</tr>
+<tr>
+<td><code>mean_cjk_latin_token_f1</code></td>
+<td>Multiset F1 over individual CJK characters + Latin/numeric/decimal tokens</td>
+<td><code>&gt;= 0.92</code> (VLM/Heavy) / <code>&gt;= 0.85</code> (CPU-only)</td>
+</tr>
+<tr>
+<td><code>mean_table_cell_f1</code></td>
+<td>Multiset F1 over normalized cells extracted from pipe/HTML tables (table docs only)</td>
+<td>Finance statements / lab panels: <code>&gt;= 0.85</code>; route to MinerU/Docling/VLM if <code>&lt; 0.75</code></td>
+</tr>
+<tr>
+<td><code>mean_table_structure_f1</code></td>
+<td>Positional <code>(row, col, cell)</code> and row/column adjacency F1 (penalizes swapped columns/rows even when cell bag matches)</td>
+<td><code>&gt;= 0.80</code> for clean digital/unmerged tables</td>
+</tr>
+<tr>
+<td><code>mean_table_teds</code></td>
+<td>True PubTabNet structural <strong>TEDS</strong> (<code>1 - ZhangShashaTED(T_a, T_b) / max(|T_a|, |T_b|)</code>) over HTML (<code>colspan</code>/<code>rowspan</code>) &amp; Markdown/pipe table trees with per-table bipartite matching (never flattens multi-table docs)</td>
+<td><code>&gt;= 0.85</code> overall; <code>&gt;= 0.90</code> on heavy layout parsers (MinerU/Docling/VLM) for merged-header statements</td>
+</tr>
+<tr>
+<td><code>mean_table_teds_struct</code></td>
+<td>Structure-only <strong>TEDS-Struct</strong> (zero cell-text substitution cost; isolates HTML/grid topology and <code>colspan</code>/<code>rowspan</code> fidelity from OCR character typos)</td>
+<td><code>&gt;= 0.90</code> (separates layout collapse from character-level OCR noise)</td>
+</tr>
+<tr>
+<td><code>latency_p50_ms_per_page</code> / <code>latency_p95_ms_per_page</code></td>
+<td>End-to-end ingestion (or local DocReader) wall-clock latency divided by document <code>page_count</code></td>
+<td>Size worker pool so <code>p95</code> meets SLA under peak batch upload</td>
+</tr>
+<tr>
+<td><code>failure_rate</code></td>
+<td>Fraction of documents failing (<code>FAILED</code>/<code>TIMEOUT</code>) or returning empty text</td>
+<td><code>&lt;= 0.01</code> (target <code>0.00</code> with <code>OCR_OFFLINE_MODE=fallback</code>)</td>
+</tr>
+<tr>
+<td><code>fallback_rate</code></td>
+<td>Fraction of documents triggering engine downgrade (e.g. MinerU -&gt; local, VLM -&gt; offline, RapidOCR -&gt; Tesseract)</td>
+<td>Monitor trend; sustained <code>&gt; 0.05</code> indicates upstream GPU/VLM capacity or timeout issue</td>
+</tr>
+</tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  回到页面顶部
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.top", "content.code.copy", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "\u5df2\u590d\u5236", "clipboard.copy": "\u590d\u5236", "search.result.more.one": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.more.other": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 # \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.none": "\u6ca1\u6709\u627e\u5230\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.one": "\u627e\u5230 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.other": "# \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.placeholder": "\u952e\u5165\u4ee5\u5f00\u59cb\u641c\u7d22", "search.result.term.missing": "\u7f3a\u5c11", "select.version": "\u9009\u62e9\u5f53\u524d\u7248\u672c"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

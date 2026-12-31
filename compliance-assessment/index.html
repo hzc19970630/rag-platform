@@ -1,0 +1,1300 @@
+
+<!doctype html>
+<html lang="zh" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="多租户、证据驱动的企业知识库平台">
+      
+      
+      
+        <link rel="canonical" href="https://hzc19970630.github.io/rag-platform/compliance-assessment/">
+      
+      
+        <link rel="prev" href="../security/">
+      
+      
+        <link rel="next" href="../xinchuang-and-gm/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>合规与差距评估 - RAG Platform</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#20-iso-27001" class="md-skip">
+          跳转至
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="页眉">
+    <a href=".." title="RAG Platform" class="md-header__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            RAG Platform
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              合规与差距评估
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到深色模式"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="切换到深色模式" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="切换到浅色模式"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="切换到浅色模式" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="搜索" placeholder="搜索" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="查找">
+        
+        <button type="reset" class="md-search__icon md-icon" title="清空当前内容" aria-label="清空当前内容" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            正在初始化搜索引擎
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="导航栏" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="RAG Platform" class="md-nav__button md-logo" aria-label="RAG Platform" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    RAG Platform
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hzc19970630/rag-platform" title="前往仓库" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hzc19970630/rag-platform
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    首页
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    快速开始
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../troubleshooting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    故障排查
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    测试
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../evaluation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    评测方法与复现
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../search-backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    搜索引擎后端
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../m8-migration-checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    M8 存储迁移清单
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP 与 SDK
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    运维
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ha-postgresql/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PostgreSQL 高可用部署
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ocr-and-parsing-benchmark/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    OCR 与文档解析基准指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kubernetes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Kubernetes 与 Helm
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    发布与回滚
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../comparison/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    竞品对比
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../demo/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Demo
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    安全策略
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    合规与差距评估
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    合规与差距评估
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        一、金融最小合规控制集（已落地工程能力）
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#20-iso-27001_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        二、等保 2.0 三级 / ISO 27001 控制映射与差距评估
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        三、客户安全评审与渗透测试自检基线
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../xinchuang-and-gm/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    国密与信创适配
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    贡献指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../licensing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    许可证
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../object-storage-migration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    对象存储迁移指南
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0001-relationstore-port/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    架构决策
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="目录">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      目录
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        一、金融最小合规控制集（已落地工程能力）
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#20-iso-27001_1" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        二、等保 2.0 三级 / ISO 27001 控制映射与差距评估
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        三、客户安全评审与渗透测试自检基线
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="20-iso-27001">合规加固、等保 2.0 / ISO 27001 差距评估与安全评审基线<a class="headerlink" href="#20-iso-27001" title="Permanent link">&para;</a></h1>
+<p>本文档记录 RAG Platform 面向金融与强监管私有化场景的<strong>最小合规控制集</strong>、与等保 2.0 三级 / ISO/IEC 27001:2022 的控制映射、平台与基础设施的共担责任边界，以及客户安全评审与渗透测试自检基线。</p>
+<blockquote>
+<p>[!NOTE]
+本文档为工程技术映射与差距评估材料，<strong>不构成正式法律合规意见或第三方测评认证结论</strong>。进入正式投产前，部署方仍须结合机房/云基础设施安全控制与第三方测评机构完成现场复核。</p>
+</blockquote>
+<hr />
+<h2 id="_1">一、金融最小合规控制集（已落地工程能力）<a class="headerlink" href="#_1" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>合规域</th>
+<th>工程实现</th>
+<th>配置 / 接口入口</th>
+<th>自动化验收证据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>静态加密与 KMS 信封封装</strong></td>
+<td><code>internal/platform/secrets</code> 支持 <code>local</code> / HashiCorp Vault Transit (<code>vault</code>) / 通用企业 KMS 代理 (<code>http</code>) 三种 <code>KeyManager</code>，生成 <code>v3:&lt;provider&gt;:&lt;kid&gt;:&lt;wrappedDEK&gt;:&lt;sealed&gt;</code> 信封并支持短期 DEK 缓存与零停机租户凭据重封装；S3/MinIO 与 <code>tablehouse</code> 列式 Parquet 支持 <code>SSE-S3</code>（AES256）与 <code>SSE-KMS</code></td>
+<td><code>KMS_PROVIDER</code>、<code>KMS_VAULT_*</code>、<code>KMS_HTTP_*</code>、<code>S3_SSE_MODE</code>、<code>S3_SSE_KMS_KEY_ID</code>；<code>POST /api/v1/compliance/kms/rotate-credentials</code></td>
+<td><code>internal/platform/secrets/kms_test.go</code>、<code>make b8-acceptance</code></td>
+</tr>
+<tr>
+<td><strong>防篡改审计链与签章导出</strong></td>
+<td>每租户严格单调 <code>chain_seq</code> + 长度前缀规范化哈希链（默认 <code>sha256</code>，配置 <code>AUDIT_HMAC_KEY</code> 自动升级 <code>hmac-sha256</code>）；PostgreSQL <code>BEFORE UPDATE/DELETE</code> 不可变触发器阻止篡改与未授权删除；合法过期清理通过 <code>audit_chain_checkpoints</code> 写锚点续验；服务端流式导出 JSONL/CSV 并附 <code>X-Audit-Export-SHA256</code> 与 <code>X-Audit-Export-Signature</code></td>
+<td><code>AUDIT_HMAC_KEY</code>、<code>AUDIT_HMAC_KID</code>；<code>POST /api/v1/audit/verify</code>、<code>GET /api/v1/audit/export</code>、<code>scripts/verify_audit_export.py</code></td>
+<td><code>internal/authz/audit_chain_test.go</code>、<code>make b8-acceptance</code></td>
+</tr>
+<tr>
+<td><strong>PII / DLP 敏感信息防护</strong></td>
+<td><code>internal/dlp</code> 线性时间 RE2 引擎，内置金融规则（18 位身份证 GB 11643 校验、大陆手机号、银行卡 Luhn 校验、邮箱、统一社会信用代码 GB 32100、API Key/私钥头）+ 自定义正则；支持 <code>audit_only</code> / <code>mask</code> / <code>block</code> 与入库、提问外发、检索/回答输出三阶段开关；审计与指标绝不落库原始 PII</td>
+<td><code>GET/PUT/DELETE /api/v1/compliance/dlp-policies</code>、<code>POST /api/v1/compliance/dlp/test</code></td>
+<td><code>internal/dlp/dlp_test.go</code>、<code>make b8-acceptance</code></td>
+</tr>
+<tr>
+<td><strong>模型出站白名单与 SSRF 防护</strong></td>
+<td><code>internal/platform/egress</code> 收口全仓 4 类模型出站客户端（Chat/Vision、Embedding、Rerank、<code>netprobe</code>）；配置期 + 传输期自定义 <code>DialContext</code>（解析后逐 IP 校验防 DNS Rebinding）+ <code>CheckRedirect</code>（防 302 跳转绕过）三层拦截；内置阻断云元数据 IP（<code>169.254.169.254</code>、<code>100.100.100.200</code>）；租户白名单仅可收窄、永不可突破部署基线</td>
+<td><code>MODEL_EGRESS_MODE</code>、<code>MODEL_EGRESS_ALLOWLIST</code>、<code>MODEL_EGRESS_DENY_PRIVATE_IPS</code>、<code>MODEL_EGRESS_REQUIRE_HTTPS</code>；<code>GET/PUT /api/v1/compliance/egress-policy</code>、<code>POST /api/v1/compliance/egress/check</code></td>
+<td><code>internal/platform/egress/egress_test.go</code>、<code>make b8-acceptance</code></td>
+</tr>
+<tr>
+<td><strong>国密密码敏捷与 GM/T 0024（B31）</strong></td>
+<td><code>internal/platform/cryptoagile</code> 基于 <code>github.com/emmansun/gmsm</code>（MIT）支持 <code>CRYPTO_PROFILE=standard\|sm</code>；<code>sm</code> 模式下审计链升级为 <code>sm3</code>/<code>hmac-sm3</code>、导出与链头升级为 <code>sm2-sm3</code> 抗抵赖签章、凭据封装支持 <code>v2-sm4:</code>/<code>v3-sm4:</code>（含 <code>KMS_PROVIDER=sm2</code>）、对象存储自动启用流式分帧 SM4-GCM（<code>RAGSM401</code>）；提供 Tengine+Tongsuo GM/T 0024 双证书反代与实测握手脚本</td>
+<td><code>CRYPTO_PROFILE</code>、<code>CRYPTO_SM2_*</code>、<code>KMS_PROVIDER=sm2</code>、<code>S3_SSE_MODE=sm4</code>、<code>deploy/tls/gm/</code>、<code>scripts/verify_gm_tls.sh</code></td>
+<td><code>internal/platform/cryptoagile/vectors_test.go</code>、<code>make b31-acceptance</code></td>
+</tr>
+<tr>
+<td><strong>身份、最小权限、法律保留与访问复核</strong></td>
+<td>OIDC/LDAP 组映射、SCIM 2.0 离职实时撤权、文件夹子树与部门/IdP 组 ACL（<code>B6-c</code>/<code>B6-d</code>）、PostgreSQL <code>FORCE RLS</code>（71 张租户表 + 4 张子表 = 75 张）、定期访问复核与权限导出、法律保留与 eDiscovery 加密校验导出</td>
+<td>管理台「成员」「组织架构」「访问复核」「法律保留」「合规加固」「审计」</td>
+<td><code>make m13-rls-acceptance</code>、<code>make b3b2-acceptance</code>、<code>make b6d-acceptance</code>、<code>make b32-acceptance</code>、<code>make b33-acceptance</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="20-iso-27001_1">二、等保 2.0 三级 / ISO 27001 控制映射与差距评估<a class="headerlink" href="#20-iso-27001_1" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>控制项</th>
+<th>等保 2.0 三级对应条款</th>
+<th>ISO 27001:2022 对应条款</th>
+<th>责任归属</th>
+<th>当前状态</th>
+<th>差距与补救说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>身份鉴别与双因素/企业 SSO</td>
+<td>8.1.4.1 身份鉴别</td>
+<td>A.5.17 / A.8.5</td>
+<td>平台 + 客户 IdP</td>
+<td><strong>已覆盖</strong></td>
+<td>支持 OIDC/LDAP 组映射与 SCIM 2.0 自动离职撤权；MFA 由企业 IdP（Okta/Entra/Keycloak/AD）承载</td>
+</tr>
+<tr>
+<td>最小权限与多租户隔离</td>
+<td>8.1.4.2 访问控制</td>
+<td>A.5.15 / A.8.3</td>
+<td>平台</td>
+<td><strong>已覆盖</strong></td>
+<td>Casbin 授权 + 目录级 ACL + PostgreSQL <code>FORCE RLS</code> + 静态租户门禁 <code>checktenancy</code> + 周期性访问复核</td>
+</tr>
+<tr>
+<td>安全审计与防篡改保护</td>
+<td>8.1.4.3 安全审计</td>
+<td>A.8.15</td>
+<td>平台</td>
+<td><strong>已覆盖</strong></td>
+<td>全量安全事件入库、PG 不可变触发器、租户哈希链（SHA-256 / HMAC-SHA256）、在线验链与签章离线校验导出</td>
+</tr>
+<tr>
+<td>数据保密性（静态加密）</td>
+<td>8.1.4.8 数据保密性</td>
+<td>A.8.24</td>
+<td>平台 + 基础设施</td>
+<td><strong>部分共担</strong></td>
+<td>应用层已支持 KMS 信封加密（Vault/HTTP）与 S3 SSE-S3/SSE-KMS；PostgreSQL 数据卷加密（LUKS/云盘 KMS）与宿主机磁盘加密由部署基础设施承担</td>
+</tr>
+<tr>
+<td>数据保密性（传输加密）</td>
+<td>8.1.4.8 数据保密性</td>
+<td>A.8.24</td>
+<td>基础设施 + 平台</td>
+<td><strong>部分共担</strong></td>
+<td>入口 TLS 由 Ingress/反向代理终止（<code>AUTH_COOKIE_SECURE=true</code>），模型出站可开启 <code>MODEL_EGRESS_REQUIRE_HTTPS=true</code></td>
+</tr>
+<tr>
+<td>个人信息与敏感数据保护</td>
+<td>8.1.4.10 个人信息保护</td>
+<td>A.5.34 / A.8.12</td>
+<td>平台</td>
+<td><strong>已覆盖（金融）</strong></td>
+<td>已支持金融 PII 识别、掩码、阻断与三阶段治理；医疗 PHI 专有词典留待医疗垂直包</td>
+</tr>
+<tr>
+<td>数据出境与外部模型管控</td>
+<td>8.1.4.4 边界防护</td>
+<td>A.8.20 / A.8.22</td>
+<td>平台 + 网络</td>
+<td><strong>已覆盖</strong></td>
+<td>应用侧 <code>MODEL_EGRESS_MODE=enforce</code> + K8s <code>NetworkPolicy</code>（<code>docreader</code> 零出站）双层防御</td>
+</tr>
+<tr>
+<td>备份恢复与数据保留</td>
+<td>8.1.4.9 数据备份恢复</td>
+<td>A.8.13 / A.5.33</td>
+<td>平台 + 基础设施</td>
+<td><strong>已覆盖</strong></td>
+<td>支持 PITR/物理基线/季度演练、法律保留阻断删除与 eDiscovery 导出；异地容灾副本需独立故障域存储</td>
+</tr>
+<tr>
+<td>商用密码应用（国密 SM2/3/4 与 GM/T 0024）</td>
+<td>密评（GM/T 0054）</td>
+<td>—</td>
+<td>平台 + 基础设施</td>
+<td><strong>软件层已覆盖（B31）</strong></td>
+<td>已交付 <code>CRYPTO_PROFILE=sm</code>（SM2/SM3/SM4-GCM 凭据、对象与审计链/导出签章）及 Tengine+Tongsuo GM/T 0024 网关模板；硬件密码机（HSM）、SM2 会话令牌与国产库适配等剩余差距详见 <a href="../xinchuang-and-gm/">国密与信创适配</a></td>
+</tr>
+<tr>
+<td>第三方渗透测试与安全扫描</td>
+<td>8.1.4.4 入侵防范</td>
+<td>A.8.8 / A.8.29</td>
+<td>平台 + 客户安全团队</td>
+<td><strong>自检就绪</strong></td>
+<td>CI 集成 Trivy 镜像漏洞扫描、CycloneDX SBOM、cosign 签名及下文渗透自检基线；正式上线前需客户委托第三方出具渗透报告</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="_2">三、客户安全评审与渗透测试自检基线<a class="headerlink" href="#_2" title="Permanent link">&para;</a></h2>
+<p>交付前或安全评审现场可按以下清单逐项验证并留痕：</p>
+<ol>
+<li><strong>认证与会话安全</strong>：</li>
+<li><code>APP_ENV=production</code>、<code>DEV_AUTH_ENABLED=false</code>、<code>AUTH_COOKIE_SECURE=true</code>；</li>
+<li>跨站写请求（伪造 <code>Origin</code>/<code>Referer</code>）返回 <code>403</code>（<code>internal/httpapi/security_test.go</code>）；</li>
+<li>离职/角色降级/撤销成员后旧会话立即返回 <code>401</code>（<code>make b3b2-acceptance</code>、<code>make m4-acceptance</code>）。</li>
+<li><strong>多租户隔离与越权负向</strong>：</li>
+<li><code>TENANT_RLS_MODE=enforce</code>，运行时使用无 <code>BYPASSRLS</code> 权限的 <code>rag_app</code> 角色；</li>
+<li>运行 <code>make m13-rls-acceptance</code> 验证全部受保护表严格 RLS 与 <code>rls_shadow_violations=0</code>。</li>
+<li><strong>SSRF 与模型出站逃逸</strong>：</li>
+<li>启用 <code>MODEL_EGRESS_MODE=enforce</code> 与 <code>MODEL_EGRESS_ALLOWLIST</code>；</li>
+<li>验证新增指向 <code>http://169.254.169.254</code>、未授权域名及 302 跳转外网的模型供应商均返回 <code>403 egress_denied</code> 并记录审计。</li>
+<li><strong>PII / DLP 防泄露</strong>：</li>
+<li>启用组织级或知识库级 DLP 策略，验证包含身份证号、银行卡号、手机号的文档在入库检索与问答结果中无明文泄露，且审计日志仅记录规则统计。</li>
+<li><strong>审计日志防篡改与离线复核</strong>：</li>
+<li>验证常规 DB 会话执行 <code>UPDATE audit_logs</code> 或无护栏 <code>DELETE FROM audit_logs</code> 被 PostgreSQL 触发器拒绝；</li>
+<li>运行 <code>POST /api/v1/audit/verify</code> 返回 <code>valid=true</code>；导出 JSONL 并用 <code>scripts/verify_audit_export.py</code> 离线校验通过。</li>
+<li><strong>容器与供应链安全</strong>：</li>
+<li>所有容器非 root + 只读根文件系统 + <code>seccompProfile: RuntimeDefault</code>，<code>docreader</code> 零出站网络策略；</li>
+<li>通过 <code>scripts/check_image_pins.sh</code> 校验全镜像 <code>@sha256</code> digest pin，按 <a href="../releases/">发布与回滚</a> 校验 Trivy 扫描结果、SBOM 与 cosign 签名。</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  回到页面顶部
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.top", "content.code.copy", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "\u5df2\u590d\u5236", "clipboard.copy": "\u590d\u5236", "search.result.more.one": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.more.other": "\u5728\u8be5\u9875\u4e0a\u8fd8\u6709 # \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.none": "\u6ca1\u6709\u627e\u5230\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.one": "\u627e\u5230 1 \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.other": "# \u4e2a\u7b26\u5408\u6761\u4ef6\u7684\u7ed3\u679c", "search.result.placeholder": "\u952e\u5165\u4ee5\u5f00\u59cb\u641c\u7d22", "search.result.term.missing": "\u7f3a\u5c11", "select.version": "\u9009\u62e9\u5f53\u524d\u7248\u672c"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
