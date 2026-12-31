@@ -112,7 +112,7 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
     IF TG_OP = 'INSERT' THEN
-        IF (NEW.anchor_seq <> 0 OR COALESCE(NEW.anchor_hash, '') <> '')
+        IF (NEW.anchor_seq <> 0 OR COALESCE(NEW.anchor_hash, '') NOT IN ('', repeat('0', 64)))
            AND NOT EXISTS (
                SELECT 1
                FROM pg_roles

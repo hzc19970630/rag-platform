@@ -347,6 +347,53 @@ func TestAllTenantAndChildTablesEnforceRLSAndRuntimeIsolation(t *testing.T) {
 		cpTenant); err != nil {
 		t.Fatalf("rag_app monotonic audit_chain_heads update failed: %v", err)
 	}
+	if _, err := cpTx.ExecContext(ctx,
+		"UPDATE audit_chain_heads SET last_verified_seq = 11, last_verified_valid = true WHERE tenant_id = $1",
+		cpTenant); err != nil {
+		t.Fatalf("rag_app verification-only audit_chain_heads update failed: %v", err)
+	}
+
+	// Verify brand-new tenant genesis initialization under rag_app:
+	// auditchain.go initializes anchor_seq=0, anchor_hash=GenesisAuditHash (64 zeros),
+	// which MUST succeed, whereas forged non-zero anchor_seq or non-genesis anchor_hash
+	// MUST be rejected by BEFORE INSERT.
+	if _, err := cpTx.ExecContext(ctx, "RESET ROLE"); err != nil {
+		t.Fatalf("RESET ROLE for genesis tenant: %v", err)
+	}
+	genTenant := fmt.Sprintf("t-gen-%d", suffix)
+	if _, err := cpTx.ExecContext(ctx,
+		"INSERT INTO tenants (id, name) VALUES ($1, $2)", genTenant, "Genesis Head Tenant"); err != nil {
+		t.Fatalf("seed genesis tenant: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "SET LOCAL ROLE rag_app"); err != nil {
+		t.Fatalf("SET LOCAL ROLE rag_app for genesis check: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", genTenant); err != nil {
+		t.Fatalf("set genTenant app.tenant_id: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"forged_insert_anchor_seq", "INSERT INTO audit_chain_heads (tenant_id, last_seq, last_hash, anchor_seq, anchor_hash) VALUES ($1, 5, 'h5', 5, 'h5')"},
+		{"forged_insert_anchor_hash", "INSERT INTO audit_chain_heads (tenant_id, last_seq, last_hash, anchor_seq, anchor_hash) VALUES ($1, 1, 'h1', 0, repeat('f', 64))"},
+	} {
+		sp := "sp_" + tc.name
+		if _, err := cpTx.ExecContext(ctx, "SAVEPOINT "+sp); err != nil {
+			t.Fatalf("savepoint %s: %v", sp, err)
+		}
+		if _, err := cpTx.ExecContext(ctx, tc.sql, genTenant); err == nil {
+			t.Fatalf("rag_app %s unexpectedly succeeded", tc.name)
+		}
+		if _, err := cpTx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+sp); err != nil {
+			t.Fatalf("rollback %s: %v", sp, err)
+		}
+	}
+	if _, err := cpTx.ExecContext(ctx,
+		"INSERT INTO audit_chain_heads (tenant_id, last_seq, last_hash, anchor_seq, anchor_hash, last_verified_seq) VALUES ($1, 1, 'h1', 0, repeat('0', 64), 0)",
+		genTenant); err != nil {
+		t.Fatalf("rag_app genesis audit_chain_heads INSERT (64-zero anchor_hash) failed: %v", err)
+	}
 
 	// 3. As rag_maintenance with app.audit_retention_purge='on' (the NEW-P0-4
 	// enforce-mode Purge path): deleting expired audit_logs, inserting a
