@@ -12,6 +12,7 @@ import (
 	"github.com/casbin/casbin/v3"
 	"github.com/casbin/casbin/v3/model"
 	defaultrolemanager "github.com/casbin/casbin/v3/rbac/default-role-manager"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -72,13 +73,7 @@ func newEnforcer() (*casbin.Enforcer, error) {
 
 // RedisInvalidationOptions configures direct or Sentinel-managed Redis connections
 // for cross-instance authorization policy invalidation and scope caching.
-type RedisInvalidationOptions struct {
-	Addr             string
-	Password         string
-	SentinelAddrs    []string
-	SentinelMaster   string
-	SentinelPassword string
-}
+type RedisInvalidationOptions = redispubsub.ClientOptions
 
 // StartInvalidation subscribes to the policy-change channel so every API/worker
 // instance drops its cached projection promptly. Correctness does not depend on
@@ -93,45 +88,12 @@ func (s *Service) StartInvalidation(ctx context.Context, redisAddr, redisPasswor
 // StartInvalidationWithOptions subscribes to authorization invalidations using
 // Redis Sentinel failover when configured, otherwise falling back to RedisAddr.
 func (s *Service) StartInvalidationWithOptions(ctx context.Context, opts RedisInvalidationOptions) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	sentinels := make([]string, 0, len(opts.SentinelAddrs))
-	for _, raw := range opts.SentinelAddrs {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			sentinels = append(sentinels, trimmed)
-		}
-	}
-	var client redis.UniversalClient
-	if len(sentinels) > 0 && strings.TrimSpace(opts.SentinelMaster) != "" {
-		client = redis.NewFailoverClient(&redis.FailoverOptions{
-			MasterName:            strings.TrimSpace(opts.SentinelMaster),
-			SentinelAddrs:         sentinels,
-			SentinelPassword:      opts.SentinelPassword,
-			Password:              opts.Password,
-			DialTimeout:           500 * time.Millisecond,
-			PoolTimeout:           500 * time.Millisecond,
-			MaxRetries:            1,
-			ContextTimeoutEnabled: true,
-		})
-	} else if addr := strings.TrimSpace(opts.Addr); addr != "" {
-		client = redis.NewClient(&redis.Options{
-			Addr:                  addr,
-			Password:              opts.Password,
-			DialTimeout:           500 * time.Millisecond,
-			PoolTimeout:           500 * time.Millisecond,
-			MaxRetries:            1,
-			ContextTimeoutEnabled: true,
-		})
-	} else {
-		return nil
-	}
-	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	err := client.Ping(pingCtx).Err()
-	cancel()
+	client, err := redispubsub.NewClient(ctx, opts)
 	if err != nil {
-		_ = client.Close()
 		return fmt.Errorf("connect authorization invalidation redis: %w", err)
+	}
+	if client == nil {
+		return nil
 	}
 	s.mu.Lock()
 	s.redis = client

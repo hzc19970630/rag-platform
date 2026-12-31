@@ -1,18 +1,14 @@
 package compliance
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +22,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub/pubsubtest"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/redis/go-redis/v9"
@@ -412,137 +409,6 @@ func TestRotateCredentialsRunsKMSOutsideDBTxWithOptimisticCompare(t *testing.T) 
 	}
 }
 
-type fakeEgressPubSubSub struct {
-	mu   sync.Mutex
-	conn net.Conn
-}
-
-func (s *fakeEgressPubSubSub) write(payload string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.conn.Write([]byte(payload))
-}
-
-func startFakeEgressRedisPubSub(t *testing.T) (string, func()) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen fake redis: %v", err)
-	}
-	var mu sync.Mutex
-	subs := map[string]map[*fakeEgressPubSubSub]struct{}{}
-	var conns []net.Conn
-	var wg sync.WaitGroup
-
-	stop := func() {
-		_ = ln.Close()
-		mu.Lock()
-		for _, c := range conns {
-			_ = c.Close()
-		}
-		mu.Unlock()
-		wg.Wait()
-	}
-	t.Cleanup(stop)
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			sub := &fakeEgressPubSubSub{conn: conn}
-			mu.Lock()
-			conns = append(conns, conn)
-			mu.Unlock()
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() {
-					mu.Lock()
-					for _, set := range subs {
-						delete(set, sub)
-					}
-					mu.Unlock()
-					_ = conn.Close()
-				}()
-				r := bufio.NewReader(conn)
-				for {
-					line, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if !strings.HasPrefix(line, "*") {
-						continue
-					}
-					argc, err := strconv.Atoi(strings.TrimSpace(line[1:]))
-					if err != nil {
-						return
-					}
-					args := make([]string, 0, argc)
-					for i := 0; i < argc; i++ {
-						hdr, err := r.ReadString('\n')
-						if err != nil {
-							return
-						}
-						size, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
-						if err != nil {
-							return
-						}
-						buf := make([]byte, size+2)
-						if _, err := io.ReadFull(r, buf); err != nil {
-							return
-						}
-						args = append(args, string(buf[:size]))
-					}
-					if len(args) == 0 {
-						continue
-					}
-					switch strings.ToUpper(args[0]) {
-					case "HELLO":
-						sub.write("-ERR unknown command 'HELLO'\r\n")
-					case "PING":
-						sub.write("+PONG\r\n")
-					case "SUBSCRIBE":
-						for idx, ch := range args[1:] {
-							mu.Lock()
-							if subs[ch] == nil {
-								subs[ch] = map[*fakeEgressPubSubSub]struct{}{}
-							}
-							subs[ch][sub] = struct{}{}
-							mu.Unlock()
-							sub.write(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx+1))
-						}
-					case "PUBLISH":
-						if len(args) < 3 {
-							sub.write(":0\r\n")
-							continue
-						}
-						ch, payload := args[1], args[2]
-						mu.Lock()
-						targets := make([]*fakeEgressPubSubSub, 0, len(subs[ch]))
-						for target := range subs[ch] {
-							targets = append(targets, target)
-						}
-						mu.Unlock()
-						frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
-						for _, target := range targets {
-							target.write(frame)
-						}
-						sub.write(fmt.Sprintf(":%d\r\n", len(targets)))
-					default:
-						sub.write("+OK\r\n")
-					}
-				}
-			}()
-		}
-	}()
-	return ln.Addr().String(), stop
-}
-
 type blockingEgressInvalidationBus struct {
 	calls atomic.Int32
 }
@@ -582,8 +448,8 @@ func TestEgressCrossReplicaPubSubInvalidationAndOutageIsolation(t *testing.T) {
 		t.Fatalf("NewPolicy: %v", err)
 	}
 
-	addr, stopBroker := startFakeEgressRedisPubSub(t)
-	defer stopBroker()
+	broker := pubsubtest.Start(t)
+	addr := broker.Addr()
 
 	if inv, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{}, ""); err != nil || inv != nil {
 		t.Fatalf("empty options = (%v, %v), want (nil, nil)", inv, err)
@@ -793,179 +659,7 @@ func TestRotateCredentialsMigratesFallbackMFASecretsAndErrorsWithoutDecryptor(t 
 	}
 }
 
-func startGatedEgressRedisPubSub(t *testing.T) (boundAddr string, dropSubscribers func(), setOutage func(bool), stop func()) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen fake redis: %v", err)
-	}
-	var mu sync.Mutex
-	outage := false
-	subs := map[string]map[*fakeEgressPubSubSub]struct{}{}
-	conns := map[net.Conn]struct{}{}
-	var wg sync.WaitGroup
-
-	dropSubscribers = func() {
-		mu.Lock()
-		var toClose []net.Conn
-		for _, set := range subs {
-			for s := range set {
-				toClose = append(toClose, s.conn)
-			}
-		}
-		mu.Unlock()
-		for _, c := range toClose {
-			_ = c.Close()
-		}
-	}
-	setOutage = func(down bool) {
-		mu.Lock()
-		outage = down
-		var toClose []net.Conn
-		if down {
-			for c := range conns {
-				toClose = append(toClose, c)
-			}
-			clear(conns)
-			clear(subs)
-		}
-		mu.Unlock()
-		for _, c := range toClose {
-			_ = c.Close()
-		}
-	}
-	var stopOnce sync.Once
-	stop = func() {
-		stopOnce.Do(func() {
-			_ = ln.Close()
-			mu.Lock()
-			toClose := make([]net.Conn, 0, len(conns))
-			for c := range conns {
-				toClose = append(toClose, c)
-			}
-			clear(conns)
-			clear(subs)
-			mu.Unlock()
-			for _, c := range toClose {
-				_ = c.Close()
-			}
-			wg.Wait()
-		})
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			if outage {
-				mu.Unlock()
-				_ = conn.Close()
-				continue
-			}
-			conns[conn] = struct{}{}
-			mu.Unlock()
-			sub := &fakeEgressPubSubSub{conn: conn}
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() {
-					mu.Lock()
-					delete(conns, conn)
-					for _, set := range subs {
-						delete(set, sub)
-					}
-					mu.Unlock()
-					_ = conn.Close()
-				}()
-				r := bufio.NewReader(conn)
-				for {
-					line, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if !strings.HasPrefix(line, "*") {
-						continue
-					}
-					argc, err := strconv.Atoi(strings.TrimSpace(line[1:]))
-					if err != nil {
-						return
-					}
-					args := make([]string, 0, argc)
-					for i := 0; i < argc; i++ {
-						hdr, err := r.ReadString('\n')
-						if err != nil {
-							return
-						}
-						size, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
-						if err != nil {
-							return
-						}
-						buf := make([]byte, size+2)
-						if _, err := io.ReadFull(r, buf); err != nil {
-							return
-						}
-						args = append(args, string(buf[:size]))
-					}
-					if len(args) == 0 {
-						continue
-					}
-					switch strings.ToUpper(args[0]) {
-					case "HELLO":
-						sub.write("-ERR unknown command 'HELLO'\r\n")
-					case "PING":
-						sub.write("+PONG\r\n")
-					case "SUBSCRIBE":
-						for idx, ch := range args[1:] {
-							mu.Lock()
-							if subs[ch] == nil {
-								subs[ch] = map[*fakeEgressPubSubSub]struct{}{}
-							}
-							subs[ch][sub] = struct{}{}
-							mu.Unlock()
-							sub.write(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx+1))
-						}
-					case "PUBLISH":
-						if len(args) < 3 {
-							sub.write(":0\r\n")
-							continue
-						}
-						ch, payload := args[1], args[2]
-						mu.Lock()
-						targets := make([]*fakeEgressPubSubSub, 0, len(subs[ch]))
-						for target := range subs[ch] {
-							targets = append(targets, target)
-						}
-						mu.Unlock()
-						frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
-						for _, target := range targets {
-							target.write(frame)
-						}
-						sub.write(fmt.Sprintf(":%d\r\n", len(targets)))
-					default:
-						sub.write("+OK\r\n")
-					}
-				}
-			}()
-		}
-	}()
-	return ln.Addr().String(), dropSubscribers, setOutage, stop
-}
-
 func TestEgressPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
-	prevBase, prevMax := invalidationReconnectBaseDelay, invalidationReconnectMaxDelay
-	invalidationReconnectBaseDelay = 20 * time.Millisecond
-	invalidationReconnectMaxDelay = 100 * time.Millisecond
-	t.Cleanup(func() {
-		invalidationReconnectBaseDelay = prevBase
-		invalidationReconnectMaxDelay = prevMax
-	})
-
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_%d?mode=memory&cache=shared", t.Name(), time.Now().UnixNano())), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
@@ -989,8 +683,8 @@ func TestEgressPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
 		t.Fatalf("NewPolicy: %v", err)
 	}
 
-	addr, dropSubs, setOutage, stopBroker := startGatedEgressRedisPubSub(t)
-	t.Cleanup(stopBroker)
+	broker := pubsubtest.Start(t)
+	addr := broker.Addr()
 
 	subClient, err := NewRedisClient(context.Background(), RedisInvalidationOptions{Addr: addr})
 	if err != nil || subClient == nil {
@@ -999,6 +693,7 @@ func TestEgressPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
 	defer subClient.Close()
 
 	svc := NewService(Options{DB: db, BaseEgress: baseEgress})
+	svc.invalidation.SetReconnectDelays(20*time.Millisecond, 100*time.Millisecond)
 	svc.SetInvalidationClient(subClient)
 
 	subCtx, cancelSub := context.WithCancel(context.Background())
@@ -1024,7 +719,7 @@ func TestEgressPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
 	}).Error; err != nil {
 		t.Fatalf("seed egress policy: %v", err)
 	}
-	dropSubs()
+	broker.DropSubscribers()
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -1043,9 +738,9 @@ func TestEgressPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
 
 	// 3. Full broker outage & recovery through stable TCP gate (never releases OS port)
 	//    -> subscriber reconnects and handles subsequent PUBLISH.
-	setOutage(true)
+	broker.SetOutage(true)
 	time.Sleep(80 * time.Millisecond)
-	setOutage(false)
+	broker.SetOutage(false)
 
 	// Update DB to allow api.openai.com again, then publish invalidation after broker returns.
 	db.Model(&models.TenantEgressPolicy{}).Where("tenant_id = ?", "t-reconn").Update("enabled", false)

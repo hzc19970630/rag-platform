@@ -16,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
@@ -316,16 +317,6 @@ func (a dlpRuntimeAdapter) OutputDLPActive(ctx context.Context, tenantID, kbID s
 
 var _ conversation.DLPOutputPolicyChecker = dlpRuntimeAdapter{}
 
-func dlpRedisOptions(cfg config.Config) dlp.RedisInvalidationOptions {
-	return dlp.RedisInvalidationOptions{
-		Addr:             cfg.RedisAddr,
-		Password:         cfg.RedisPassword,
-		SentinelAddrs:    cfg.RedisSentinelAddrs,
-		SentinelMaster:   cfg.RedisSentinelMaster,
-		SentinelPassword: cfg.RedisSentinelPassword,
-	}
-}
-
 // wirePolicyInvalidation attaches a shared Redis/Sentinel Pub/Sub client to
 // both DLP and Compliance services so policy mutations invalidate peer replica
 // caches immediately without waiting for the local TTL. It returns the shared
@@ -335,9 +326,12 @@ func wirePolicyInvalidation(startupCtx context.Context, cfg config.Config, dlpSe
 	if !cfg.RedisTargetConfigured() {
 		return nil, nil, nil
 	}
-	client, err := dlp.NewRedisClient(startupCtx, dlpRedisOptions(cfg))
-	if err != nil || client == nil {
-		return nil, nil, err
+	client, err := redispubsub.NewClient(startupCtx, redisOptions(cfg))
+	if err != nil {
+		return nil, nil, fmt.Errorf("connect policy invalidation redis: %w", err)
+	}
+	if client == nil {
+		return nil, nil, nil
 	}
 	runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
 	cleanup := true

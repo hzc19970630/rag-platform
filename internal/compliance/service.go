@@ -18,9 +18,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
-	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -133,11 +133,7 @@ type Service struct {
 	egressCache          map[string]cachedEgress
 	mfaFallbackDecryptor func(ctx context.Context, ciphertext string) ([]byte, error)
 
-	invalidationMu     sync.RWMutex
-	invalidationBus    InvalidationBus
-	invalidationClient redis.UniversalClient
-	subCancel          context.CancelFunc
-	subDone            chan struct{}
+	invalidation *redispubsub.TenantInvalidator
 }
 
 func NewService(opts Options) *Service {
@@ -170,7 +166,7 @@ func NewService(opts Options) *Service {
 			objectCipher = "none"
 		}
 	}
-	return &Service{
+	s := &Service{
 		db:                      opts.DB,
 		cipher:                  opts.Cipher,
 		authorization:           opts.Authorization,
@@ -186,6 +182,14 @@ func NewService(opts Options) *Service {
 		metrics:                 rec,
 		egressCache:             make(map[string]cachedEgress, 16),
 	}
+	s.invalidation = redispubsub.NewTenantInvalidator(redispubsub.SubscriberConfig{
+		Channel:           InvalidationChannel,
+		ErrorPrefix:       "subscribe egress invalidation channel",
+		ReconnectLogEvent: "egress_invalidation_pubsub_reconnecting",
+		OnTenant:          s.invalidateEgress,
+		OnReset:           s.invalidateAllEgress,
+	})
+	return s
 }
 
 func (s *Service) DLP() *dlp.Service { return s.dlp }

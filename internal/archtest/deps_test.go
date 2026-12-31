@@ -302,6 +302,12 @@ func TestCheckAllowsPortAndSharedEdges(t *testing.T) {
 		{ImportPath: module + "/internal/contracts/projectioncache", Imports: []string{module + "/internal/contracts/evidence"}},
 		{ImportPath: module + "/internal/platform/relationstore", Imports: []string{module + "/internal/relationstore"}},
 		{ImportPath: module + "/internal/platform/evidencestore", Imports: []string{module + "/internal/status", module + "/internal/apperror", module + "/internal/contracts/evidence"}},
+		{ImportPath: module + "/internal/dlp", Imports: []string{module + "/internal/platform/redispubsub"}},
+		{ImportPath: module + "/internal/compliance", Imports: []string{module + "/internal/platform/redispubsub"}},
+		{ImportPath: module + "/internal/authz", Imports: []string{module + "/internal/platform/redispubsub"}},
+		{ImportPath: module + "/internal/conversation", Imports: []string{module + "/internal/platform/redispubsub"}},
+		{ImportPath: module + "/internal/platform/ratelimit", Imports: []string{module + "/internal/platform/redispubsub"}},
+		{ImportPath: module + "/internal/platform/queue", Imports: []string{module + "/internal/platform/redispubsub"}},
 		{ImportPath: module + "/contracts/httpapi", Imports: []string{"time", "encoding/json"}},
 		{ImportPath: module + "/internal/httpapi", Imports: []string{
 			module + "/contracts/httpapi",

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -315,7 +316,7 @@ func (s *Service) SubscribeLiveDeltas(ctx context.Context, tenantID, requestID s
 	subCtx, cancel := context.WithCancel(ctx)
 	channelName := liveDeltaChannel(tenantID, requestID)
 	pubsub := client.Subscribe(subCtx, channelName)
-	if err := receiveSubscribeAck(subCtx, pubsub, liveDeltaSubTimeout); err != nil {
+	if err := redispubsub.ReceiveSubscribeAck(subCtx, pubsub, liveDeltaSubTimeout); err != nil {
 		_ = pubsub.Close()
 		cancel()
 		if ctx.Err() == nil {
@@ -380,28 +381,6 @@ func (s *Service) SetCancelClient(client redis.UniversalClient) {
 	s.redisBackoffUntil.Store(0)
 }
 
-// receiveSubscribeAck waits for the initial Redis SUBSCRIBE confirmation with
-// a hard socket read timeout AND aborts immediately if ctx is cancelled.
-// go-redis PubSub.Receive ignores ctx deadlines on the underlying socket read,
-// so ReceiveTimeout + close-on-cancel prevents stalled brokers from hanging
-// process startup or graceful shutdown.
-func receiveSubscribeAck(ctx context.Context, pubsub *redis.PubSub, timeout time.Duration) error {
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = pubsub.Close()
-		case <-done:
-		}
-	}()
-	_, err := pubsub.ReceiveTimeout(ctx, timeout)
-	close(done)
-	if err != nil {
-		return err
-	}
-	return ctx.Err()
-}
-
 // StartCancelSubscriber subscribes to CancelChannel so peer API and worker
 // replicas call CancelLocal immediately upon receiving a cancellation broadcast.
 // The initial handshake is bounded by cancelSubscribeTimeout so a stalled Redis
@@ -427,7 +406,7 @@ func (s *Service) StartCancelSubscriber(ctx context.Context) error {
 
 	subCtx, cancel := context.WithCancel(ctx)
 	pubsub := client.Subscribe(subCtx, CancelChannel)
-	if err := receiveSubscribeAck(subCtx, pubsub, cancelSubscribeTimeout); err != nil {
+	if err := redispubsub.ReceiveSubscribeAck(subCtx, pubsub, cancelSubscribeTimeout); err != nil {
 		_ = pubsub.Close()
 		cancel()
 		return fmt.Errorf("subscribe answer cancel channel %s: %w", CancelChannel, err)
@@ -498,7 +477,7 @@ func (s *Service) StartCancelSubscriber(ctx context.Context) error {
 				case <-timer.C:
 				}
 				next := client.Subscribe(subCtx, CancelChannel)
-				recErr := receiveSubscribeAck(subCtx, next, cancelSubscribeTimeout)
+				recErr := redispubsub.ReceiveSubscribeAck(subCtx, next, cancelSubscribeTimeout)
 				if recErr == nil {
 					current = next
 					backoff = cancelReconnectInitial

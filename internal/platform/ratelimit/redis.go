@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -22,13 +22,7 @@ return current
 `)
 
 // RedisOptions configures direct or Sentinel-managed Redis connections for rate limiting.
-type RedisOptions struct {
-	Addr             string
-	Password         string
-	SentinelAddrs    []string
-	SentinelMaster   string
-	SentinelPassword string
-}
+type RedisOptions = redispubsub.ClientOptions
 
 type redisPinger interface {
 	Ping(context.Context) *redis.StatusCmd
@@ -83,60 +77,22 @@ func NewRedisFromAddr(ctx context.Context, addr, password string, limit int, log
 // NewRedisFromOptions connects a distributed limiter using Redis Sentinel when
 // configured, falling back to direct Addr otherwise.
 func NewRedisFromOptions(ctx context.Context, opts RedisOptions, limit int, logger *slog.Logger) (*RedisLimiter, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	if opts.ReadTimeout == 0 {
+		opts.ReadTimeout = 500 * time.Millisecond
 	}
-	client, err := openUniversalClient(opts)
+	if opts.WriteTimeout == 0 {
+		opts.WriteTimeout = 500 * time.Millisecond
+	}
+	client, err := redispubsub.NewClient(ctx, opts)
 	if err != nil {
-		return nil, err
-	}
-	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	if err := client.Ping(pingCtx).Err(); err != nil {
-		_ = client.Close()
 		return nil, fmt.Errorf("connect rate limit redis: %w", err)
+	}
+	if client == nil {
+		return nil, fmt.Errorf("redis address or sentinel configuration is required for distributed rate limiter")
 	}
 	limiter := NewRedis(client, limit, logger)
 	limiter.closer = client
 	return limiter, nil
-}
-
-func openUniversalClient(opts RedisOptions) (redis.UniversalClient, error) {
-	sentinels := make([]string, 0, len(opts.SentinelAddrs))
-	for _, raw := range opts.SentinelAddrs {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			sentinels = append(sentinels, trimmed)
-		}
-	}
-	master := strings.TrimSpace(opts.SentinelMaster)
-	if len(sentinels) > 0 && master != "" {
-		return redis.NewFailoverClient(&redis.FailoverOptions{
-			MasterName:            master,
-			SentinelAddrs:         sentinels,
-			SentinelPassword:      opts.SentinelPassword,
-			Password:              opts.Password,
-			DialTimeout:           500 * time.Millisecond,
-			ReadTimeout:           500 * time.Millisecond,
-			WriteTimeout:          500 * time.Millisecond,
-			PoolTimeout:           500 * time.Millisecond,
-			MaxRetries:            1,
-			ContextTimeoutEnabled: true,
-		}), nil
-	}
-	addr := strings.TrimSpace(opts.Addr)
-	if addr == "" {
-		return nil, fmt.Errorf("redis address or sentinel configuration is required for distributed rate limiter")
-	}
-	return redis.NewClient(&redis.Options{
-		Addr:                  addr,
-		Password:              opts.Password,
-		DialTimeout:           500 * time.Millisecond,
-		ReadTimeout:           500 * time.Millisecond,
-		WriteTimeout:          500 * time.Millisecond,
-		PoolTimeout:           500 * time.Millisecond,
-		MaxRetries:            1,
-		ContextTimeoutEnabled: true,
-	}), nil
 }
 
 // Ping verifies live connectivity to the active Redis primary.

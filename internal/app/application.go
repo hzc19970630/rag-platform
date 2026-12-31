@@ -40,6 +40,7 @@ import (
 	pgprojectioncache "github.com/hzc19970630/rag-platform/internal/platform/projectioncache"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	pgrelationstore "github.com/hzc19970630/rag-platform/internal/platform/relationstore"
 	"github.com/hzc19970630/rag-platform/internal/platform/search"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
@@ -426,7 +427,7 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		return nil, fmt.Errorf("initialize authorization: %w", err)
 	}
 	stack.add(authorization.Close)
-	if err := authorization.StartInvalidationWithOptions(startupCtx, authzRedisOptions(cfg)); err != nil {
+	if err := authorization.StartInvalidationWithOptions(startupCtx, redisOptions(cfg)); err != nil {
 		return nil, err
 	}
 	kmsOpts, err := buildKMSOptions(cfg.Compliance, sm2Signer)
@@ -606,7 +607,7 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	stack.add(embeddingResolver.Close)
 	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
 	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.RedisTargetConfigured() {
-		redisLimiter, err := ratelimit.NewRedisFromOptions(startupCtx, rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
+		redisLimiter, err := ratelimit.NewRedisFromOptions(startupCtx, redisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
 		if err != nil {
 			return nil, err
 		}
@@ -1063,18 +1064,8 @@ func (a *Application) Close() error {
 	return closeDatabaseErr(a.DB)
 }
 
-func rateLimitRedisOptions(cfg config.Config) ratelimit.RedisOptions {
-	return ratelimit.RedisOptions{
-		Addr:             cfg.RedisAddr,
-		Password:         cfg.RedisPassword,
-		SentinelAddrs:    cfg.RedisSentinelAddrs,
-		SentinelMaster:   cfg.RedisSentinelMaster,
-		SentinelPassword: cfg.RedisSentinelPassword,
-	}
-}
-
-func authzRedisOptions(cfg config.Config) authz.RedisInvalidationOptions {
-	return authz.RedisInvalidationOptions{
+func redisOptions(cfg config.Config) redispubsub.ClientOptions {
+	return redispubsub.ClientOptions{
 		Addr:             cfg.RedisAddr,
 		Password:         cfg.RedisPassword,
 		SentinelAddrs:    cfg.RedisSentinelAddrs,
@@ -1084,12 +1075,4 @@ func authzRedisOptions(cfg config.Config) authz.RedisInvalidationOptions {
 }
 
 // QueueRedisOptions maps Config into queue.RedisOptions for Sentinel or direct Redis.
-func QueueRedisOptions(cfg config.Config) queue.RedisOptions {
-	return queue.RedisOptions{
-		Addr:             cfg.RedisAddr,
-		Password:         cfg.RedisPassword,
-		SentinelAddrs:    cfg.RedisSentinelAddrs,
-		SentinelMaster:   cfg.RedisSentinelMaster,
-		SentinelPassword: cfg.RedisSentinelPassword,
-	}
-}
+func QueueRedisOptions(cfg config.Config) queue.RedisOptions { return redisOptions(cfg) }

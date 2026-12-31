@@ -1,13 +1,10 @@
 package app
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -37,6 +34,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub/pubsubtest"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
@@ -89,92 +87,13 @@ func TestApplicationReadinessAndRedisReady(t *testing.T) {
 		RedisSentinelPassword: "spass",
 	}
 	qOpts := QueueRedisOptions(cfg)
-	if qOpts.SentinelMaster != "rag-primary" || len(qOpts.SentinelAddrs) != 2 || qOpts.SentinelPassword != "spass" {
-		t.Fatalf("unexpected queueRedisOptions: %+v", qOpts)
+	if qOpts.Addr != "redis:6379" || qOpts.Password != "pass" || qOpts.SentinelMaster != "rag-primary" || len(qOpts.SentinelAddrs) != 2 || qOpts.SentinelPassword != "spass" {
+		t.Fatalf("unexpected QueueRedisOptions: %+v", qOpts)
 	}
-	aOpts := authzRedisOptions(cfg)
-	if aOpts.SentinelMaster != "rag-primary" || len(aOpts.SentinelAddrs) != 2 || aOpts.SentinelPassword != "spass" {
-		t.Fatalf("unexpected authzRedisOptions: %+v", aOpts)
+	rOpts := redisOptions(cfg)
+	if !reflect.DeepEqual(rOpts, qOpts) {
+		t.Fatalf("redisOptions = %+v, want %+v", rOpts, qOpts)
 	}
-	rOpts := rateLimitRedisOptions(cfg)
-	if rOpts.SentinelMaster != "rag-primary" || len(rOpts.SentinelAddrs) != 2 || rOpts.SentinelPassword != "spass" {
-		t.Fatalf("unexpected rateLimitRedisOptions: %+v", rOpts)
-	}
-	dOpts := dlpRedisOptions(cfg)
-	if dOpts.SentinelMaster != "rag-primary" || len(dOpts.SentinelAddrs) != 2 || dOpts.SentinelPassword != "spass" {
-		t.Fatalf("unexpected dlpRedisOptions: %+v", dOpts)
-	}
-}
-
-func startMinimalPubSubRedis(t *testing.T) (string, func()) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen fake redis: %v", err)
-	}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				reader := bufio.NewReader(c)
-				for {
-					line, err := reader.ReadString('\n')
-					if err != nil {
-						return
-					}
-					line = strings.TrimSpace(line)
-					if !strings.HasPrefix(line, "*") {
-						continue
-					}
-					var argc int
-					_, _ = fmt.Sscanf(line, "*%d", &argc)
-					args := make([]string, 0, argc)
-					for i := 0; i < argc; i++ {
-						if _, err := reader.ReadString('\n'); err != nil {
-							return
-						}
-						arg, err := reader.ReadString('\n')
-						if err != nil {
-							return
-						}
-						args = append(args, strings.TrimSpace(arg))
-					}
-					if len(args) == 0 {
-						continue
-					}
-					cmd := strings.ToUpper(args[0])
-					switch cmd {
-					case "PING":
-						_, _ = c.Write([]byte("+PONG\r\n"))
-					case "HELLO":
-						_, _ = c.Write([]byte("-ERR unknown command\r\n"))
-					case "CLIENT":
-						_, _ = c.Write([]byte("+OK\r\n"))
-					case "SUBSCRIBE":
-						for i, ch := range args[1:] {
-							_, _ = fmt.Fprintf(c, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, i+1)
-						}
-					case "UNSUBSCRIBE":
-						ch := ""
-						if len(args) > 1 {
-							ch = args[1]
-						}
-						_, _ = fmt.Fprintf(c, "*3\r\n$11\r\nunsubscribe\r\n$%d\r\n%s\r\n:0\r\n", len(ch), ch)
-					case "QUIT":
-						_, _ = c.Write([]byte("+OK\r\n"))
-						return
-					default:
-						_, _ = c.Write([]byte("+OK\r\n"))
-					}
-				}
-			}(conn)
-		}
-	}()
-	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
 func TestWirePolicyInvalidation(t *testing.T) {
@@ -202,10 +121,9 @@ func TestWirePolicyInvalidation(t *testing.T) {
 	}
 
 	// 3. Live Redis wires DLP, Compliance, and shared answer-cancel Pub/Sub subscribers with LIFO stop hooks.
-	addr, stop := startMinimalPubSubRedis(t)
-	defer stop()
+	broker := pubsubtest.Start(t)
 	liveStack := &closerStack{}
-	pubsubClient, pubsubCtx, err := wirePolicyInvalidation(context.Background(), config.Config{RedisAddr: addr}, dlpSvc, compSvc, liveStack)
+	pubsubClient, pubsubCtx, err := wirePolicyInvalidation(context.Background(), config.Config{RedisAddr: broker.Addr()}, dlpSvc, compSvc, liveStack)
 	if err != nil || pubsubClient == nil || pubsubCtx == nil {
 		t.Fatalf("wirePolicyInvalidation(live) = (%v, %v, %v)", pubsubClient, pubsubCtx, err)
 	}

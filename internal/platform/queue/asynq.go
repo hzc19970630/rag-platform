@@ -11,6 +11,7 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/hzc19970630/rag-platform/contracts/tasks"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 )
 
 const (
@@ -46,25 +47,13 @@ type Publisher struct {
 }
 
 // RedisOptions configures direct or Sentinel-managed Redis connections for Asynq.
-type RedisOptions struct {
-	Addr             string
-	Password         string
-	SentinelAddrs    []string
-	SentinelMaster   string
-	SentinelPassword string
-}
+type RedisOptions = redispubsub.ClientOptions
 
 // AsynqConnOpt builds an Asynq Redis connection option supporting either direct Redis or Redis Sentinel failover.
 func AsynqConnOpt(opts RedisOptions) asynq.RedisConnOpt {
-	sentinels := make([]string, 0, len(opts.SentinelAddrs))
-	for _, raw := range opts.SentinelAddrs {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			sentinels = append(sentinels, trimmed)
-		}
-	}
-	if len(sentinels) > 0 && strings.TrimSpace(opts.SentinelMaster) != "" {
+	if master, sentinels, ok := opts.SentinelTarget(); ok {
 		return asynq.RedisFailoverClientOpt{
-			MasterName:       strings.TrimSpace(opts.SentinelMaster),
+			MasterName:       master,
 			SentinelAddrs:    sentinels,
 			SentinelPassword: opts.SentinelPassword,
 			Password:         opts.Password,

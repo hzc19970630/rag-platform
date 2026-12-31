@@ -15,8 +15,8 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/redispubsub"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
-	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -74,22 +74,26 @@ type Service struct {
 	mu    sync.RWMutex
 	cache map[string]cachedPolicy
 
-	invalidationMu     sync.RWMutex
-	invalidationBus    InvalidationBus
-	invalidationClient redis.UniversalClient
-	subCancel          context.CancelFunc
-	subDone            chan struct{}
+	invalidation *redispubsub.TenantInvalidator
 }
 
 func NewService(db *gorm.DB, recorder metrics.Recorder) *Service {
 	if recorder == nil {
 		recorder = metrics.Nop{}
 	}
-	return &Service{
+	s := &Service{
 		db:      db,
 		metrics: recorder,
 		cache:   make(map[string]cachedPolicy, 16),
 	}
+	s.invalidation = redispubsub.NewTenantInvalidator(redispubsub.SubscriberConfig{
+		Channel:           InvalidationChannel,
+		ErrorPrefix:       "subscribe dlp invalidation channel",
+		ReconnectLogEvent: "dlp_invalidation_pubsub_reconnecting",
+		OnTenant:          s.invalidate,
+		OnReset:           s.invalidateAll,
+	})
+	return s
 }
 
 func (s *Service) invalidate(tenantID string) {
