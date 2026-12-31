@@ -419,6 +419,7 @@ test("ops and admin top tabs stay sticky under topbar on mobile viewports", asyn
   await page.goto("/ops");
   const opsNav = page.locator(".ops-tabs > .ant-tabs-nav");
   await expect(opsNav).toBeVisible();
+  await page.waitForFunction(() => document.documentElement.scrollHeight > window.innerHeight + 320);
   await page.evaluate(() => window.scrollTo(0, 320));
   const opsNavBox = await opsNav.boundingBox();
   expect(opsNavBox).not.toBeNull();
@@ -443,6 +444,10 @@ test("ops and admin top tabs stay sticky under topbar on mobile viewports", asyn
   await page.getByRole("tab", { name: /成员|Members/ }).click();
   const adminNav = page.locator(".admin-tabs > .ant-tabs-nav");
   await expect(adminNav).toBeVisible();
+  // Wait for the lazy-loaded TenantMembersTab chunk and mocked 24-row table to
+  // render so the viewport is actually tall enough to scroll to y=320.
+  await expect(page.getByText("operator1@example.com")).toBeVisible();
+  await page.waitForFunction(() => document.documentElement.scrollHeight > window.innerHeight + 320);
   await page.evaluate(() => window.scrollTo(0, 320));
   const adminNavBox = await adminNav.boundingBox();
   expect(adminNavBox).not.toBeNull();

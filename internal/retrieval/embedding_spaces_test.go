@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -32,12 +33,15 @@ func (s stubResolver) ResolveEmbedding(_ context.Context, _ string, knowledgeBas
 }
 
 type recordingSearcher struct {
+	mu    sync.Mutex
 	calls []RecallRequest
 	hits  map[string][]Hit
 }
 
 func (s *recordingSearcher) SearchVector(_ context.Context, request RecallRequest, embedding []float32) ([]Hit, error) {
+	s.mu.Lock()
 	s.calls = append(s.calls, request)
+	s.mu.Unlock()
 	return s.hits[request.EmbeddingModel], nil
 }
 
