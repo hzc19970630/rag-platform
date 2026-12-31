@@ -458,3 +458,27 @@ func TestMaintenanceSubtaskTimeoutIsolatesHungTask(t *testing.T) {
 		t.Fatal("subsequent maintenance subtask was starved after earlier subtask timed out")
 	}
 }
+
+func TestCorruptTaskPayloadsSkipRetry(t *testing.T) {
+	handlers := newTaskHandlers(nil, &app.Application{}, discardLogger(), nil)
+	bad := []byte("{not-json")
+	cases := []struct {
+		name string
+		fn   func(context.Context, *asynq.Task) error
+		typ  string
+	}{
+		{"ediscovery", handlers.ediscoveryExport, queue.TaskTypeEDiscoveryExport},
+		{"embedding_migration", handlers.embeddingMigration, queue.TaskTypeEmbeddingMigration},
+		{"answer", handlers.answer, queue.TaskTypeAnswer},
+		{"ingest", handlers.ingest, queue.TaskTypeIngestion},
+		{"sync", handlers.sync, queue.TaskTypeSync},
+		{"wiki", handlers.wiki, queue.TaskTypeWiki},
+		{"relation", handlers.relation, queue.TaskTypeRelation},
+	}
+	for _, tc := range cases {
+		err := tc.fn(context.Background(), asynq.NewTask(tc.typ, bad))
+		if !errors.Is(err, asynq.SkipRetry) {
+			t.Fatalf("%s corrupt JSON error = %v, want wrapped asynq.SkipRetry", tc.name, err)
+		}
+	}
+}

@@ -652,25 +652,28 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		outputCost = entry.OutputCostPerMillionUSD
 	}
 	if (inputCost == 0 && outputCost == 0 || providerName == "") && r.hasTable(r.db, &models.ModelCatalogEntry{}, "model_catalog_entries") {
-		var entry models.ModelCatalogEntry
-		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
-			Select("provider_id", "input_cost_per_million_usd", "output_cost_per_million_usd").
-			Where("model = ?", modelName).
-			Take(&entry).Error; err == nil {
-			if inputCost == 0 && outputCost == 0 {
-				inputCost = entry.InputCostPerMillionUSD
-				outputCost = entry.OutputCostPerMillionUSD
-			}
-			if providerName == "" && entry.ProviderID != "" {
-				var provider models.ModelProvider
-				if pErr := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
-					Select("name").
-					Where("id = ?", entry.ProviderID).
-					Take(&provider).Error; pErr == nil {
-					providerName = provider.Name
+		_ = tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+			var entry models.ModelCatalogEntry
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Select("provider_id", "input_cost_per_million_usd", "output_cost_per_million_usd").
+				Where("model = ?", modelName).
+				Take(&entry).Error; err == nil {
+				if inputCost == 0 && outputCost == 0 {
+					inputCost = entry.InputCostPerMillionUSD
+					outputCost = entry.OutputCostPerMillionUSD
+				}
+				if providerName == "" && entry.ProviderID != "" {
+					var provider models.ModelProvider
+					if pErr := tenantdb.MustScoped(tx, tenantID).
+						Select("name").
+						Where("id = ?", entry.ProviderID).
+						Take(&provider).Error; pErr == nil {
+						providerName = provider.Name
+					}
 				}
 			}
-		}
+			return nil
+		})
 	}
 	estimatedCost := estimateCostUSD(promptTokens, completionTokens, inputCost, outputCost)
 
@@ -1023,7 +1026,7 @@ func (r *Registry) PurgeUsageEvents(ctx context.Context, before time.Time, limit
 	if limit <= 0 {
 		limit = 1000
 	}
-	result := tenantdb.Unscoped(r.db.WithContext(ctx), "retention: purge expired model usage events across tenants").Exec(`
+	result := tenantdb.Unscoped(r.maintDB().WithContext(ctx), "retention: purge expired model usage events across tenants").Exec(`
 		DELETE FROM model_usage_events
 		WHERE id IN (
 			SELECT id FROM model_usage_events WHERE created_at < ? ORDER BY created_at, id LIMIT ?

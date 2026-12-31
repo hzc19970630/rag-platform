@@ -26,19 +26,32 @@ func (c *fakeCancelPubSubConn) write(s string) {
 	_, _ = io.WriteString(c.conn, s)
 }
 
-func startFakeCancelRedis(t *testing.T) (string, func()) {
+func startFakeCancelRedisWithControl(t *testing.T) (string, func(), func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen fake redis: %v", err)
 	}
 	var (
-		mu   sync.Mutex
-		subs = map[string]map[*fakeCancelPubSubConn]struct{}{}
-		wg   sync.WaitGroup
+		mu    sync.Mutex
+		subs  = map[string]map[*fakeCancelPubSubConn]struct{}{}
+		conns = map[net.Conn]struct{}{}
+		wg    sync.WaitGroup
 	)
+	dropAll := func() {
+		mu.Lock()
+		active := make([]net.Conn, 0, len(conns))
+		for c := range conns {
+			active = append(active, c)
+		}
+		mu.Unlock()
+		for _, c := range active {
+			_ = c.Close()
+		}
+	}
 	stop := func() {
 		_ = ln.Close()
+		dropAll()
 		wg.Wait()
 	}
 	wg.Add(1)
@@ -49,12 +62,16 @@ func startFakeCancelRedis(t *testing.T) (string, func()) {
 			if err != nil {
 				return
 			}
+			mu.Lock()
+			conns[conn] = struct{}{}
+			mu.Unlock()
 			sub := &fakeCancelPubSubConn{conn: conn}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() {
 					mu.Lock()
+					delete(conns, conn)
 					for _, set := range subs {
 						delete(set, sub)
 					}
@@ -132,7 +149,12 @@ func startFakeCancelRedis(t *testing.T) (string, func()) {
 			}()
 		}
 	}()
-	return ln.Addr().String(), stop
+	return ln.Addr().String(), stop, dropAll
+}
+
+func startFakeCancelRedis(t *testing.T) (string, func()) {
+	addr, stop, _ := startFakeCancelRedisWithControl(t)
+	return addr, stop
 }
 
 func TestRedisPubSubCrossReplicaCancelAbortsRemoteWorkerImmediately(t *testing.T) {
@@ -216,4 +238,42 @@ func TestRedisPubSubCrossReplicaCancelAbortsRemoteWorkerImmediately(t *testing.T
 	apiSvc.SetCancelClient(nil)
 	workerSvc.StopCancelSubscriber()
 	workerSvc.StopCancelSubscriber()
+}
+
+func TestCancelSubscriberReconnectsAfterConnectionDrop(t *testing.T) {
+	addr, stopBroker, dropAll := startFakeCancelRedisWithControl(t)
+	defer stopBroker()
+
+	pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer pubClient.Close()
+	subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer subClient.Close()
+
+	svc := &Service{}
+	svc.SetCancelClient(subClient)
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	if err := svc.StartCancelSubscriber(subCtx); err != nil {
+		t.Fatalf("StartCancelSubscriber: %v", err)
+	}
+	defer svc.StopCancelSubscriber()
+
+	// Force-close every broker TCP socket to simulate a Redis failover/restart.
+	dropAll()
+
+	// Register a local active request and wait until the subscriber reconnects and receives cancel broadcasts.
+	reqCtx, _, unregister := svc.registerActiveCancel(context.Background(), "tenant-a", "user-a", "conv-1", "req-after-drop")
+	defer unregister()
+
+	notifier := NewRedisCancelNotifier(pubClient, CancelChannel)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = notifier.PublishCancel(context.Background(), "tenant-a", "req-after-drop")
+		select {
+		case <-reqCtx.Done():
+			return
+		case <-time.After(75 * time.Millisecond):
+		}
+	}
+	t.Fatal("cancel subscriber did not reconnect and deliver cancel broadcast after connection drop")
 }

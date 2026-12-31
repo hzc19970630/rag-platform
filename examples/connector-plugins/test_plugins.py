@@ -960,6 +960,116 @@ class TestConnectorPluginsV2(unittest.TestCase):
             hardened.server_close()
             t.join(timeout=5)
 
+    def test_confluence_read_restrictions_narrow_space_acl(self) -> None:
+        plugin = ConfluenceSharePointPlugin()
+        search_reply = {
+            "results": [
+                {
+                    "id": "1001",
+                    "title": "Public Space Page",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 2},
+                    "restrictions": {"read": {"restrictions": {"group": {"results": []}, "user": {"results": []}}}},
+                },
+                {
+                    "id": "1002",
+                    "title": "Restricted Security Page",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 5},
+                    "restrictions": {
+                        "read": {
+                            "restrictions": {
+                                "group": {"results": [{"name": "sec-core"}]},
+                                "user": {"results": [{"email": "ciso@corp.example"}]},
+                            }
+                        }
+                    },
+                },
+                {
+                    "id": "1003",
+                    "title": "GDPR AccountId Restricted Page",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 1},
+                    "restrictions": {
+                        "read": {
+                            "restrictions": {
+                                "group": {"results": []},
+                                "user": {"results": [{"accountId": "557058:abc-123", "email": ""}]},
+                            }
+                        }
+                    },
+                },
+                {
+                    "id": "1004",
+                    "title": "Child Under Restricted Ancestor",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 1},
+                    "ancestors": [
+                        {
+                            "id": "999",
+                            "restrictions": {
+                                "read": {
+                                    "restrictions": {
+                                        "group": {"results": [{"name": "exec-only"}]},
+                                        "user": {"results": []},
+                                    }
+                                }
+                            },
+                        }
+                    ],
+                    "restrictions": {"read": {"restrictions": {"group": {"results": []}, "user": {"results": []}}}},
+                },
+                {
+                    "id": "1005",
+                    "title": "Unresolvable Restriction Fail Closed",
+                    "space": {"key": "ENG"},
+                    "version": {"number": 1},
+                    "restrictions": {
+                        "read": {
+                            "restrictions": {
+                                "group": {"results": [{}], "size": 1},
+                                "user": {"results": []},
+                            }
+                        }
+                    },
+                },
+            ],
+            "_links": {},
+        }
+        with mock.patch("confluence_sharepoint_plugin.validate_upstream_url"), mock.patch(
+            "confluence_sharepoint_plugin.http_json_request", return_value=search_reply
+        ):
+            page = plugin.fetch_manifest_page(
+                "conf-live",
+                {"provider": "confluence", "baseUrl": "https://wiki.corp.example", "useDemoData": False},
+                {"type": "bearer", "token": "tok"},
+                cursor="",
+                page_size=10,
+                since="",
+                max_items=50,
+            )
+        self.assertEqual(len(page.items), 5)
+        unrestricted_acl = page.items[0]["acl"]
+        self.assertEqual(unrestricted_acl["groups"], ["confluence:space:ENG"])
+        self.assertNotIn("users", unrestricted_acl)
+
+        restricted_acl = page.items[1]["acl"]
+        self.assertEqual(restricted_acl["groups"], ["confluence:group:sec-core"])
+        self.assertEqual(restricted_acl["users"], ["ciso@corp.example"])
+        self.assertNotIn("confluence:space:ENG", restricted_acl["groups"])
+
+        gdpr_acl = page.items[2]["acl"]
+        self.assertEqual(gdpr_acl["users"], ["confluence:account:557058:abc-123"])
+        self.assertNotIn("groups", gdpr_acl)
+
+        ancestor_acl = page.items[3]["acl"]
+        self.assertEqual(ancestor_acl["groups"], ["confluence:group:exec-only"])
+        self.assertNotIn("confluence:space:ENG", ancestor_acl["groups"])
+
+        unresolved_acl = page.items[4]["acl"]
+        self.assertEqual(unresolved_acl["groups"], ["confluence:restricted:unresolved"])
+        self.assertNotIn("confluence:space:ENG", unresolved_acl["groups"])
+
 
 if __name__ == "__main__":
     unittest.main()

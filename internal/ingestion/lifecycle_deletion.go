@@ -215,6 +215,11 @@ func (s *Service) softDeleteTx(tx *gorm.DB, document models.Document, actorID st
 	}); err != nil {
 		return err
 	}
+	if err := tenantdb.MustScoped(tx, document.TenantID).Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND id <> ? AND status NOT IN ?", document.ID, document.LatestVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Updates(map[string]any{"status": StatusCancelled, "error_code": "document_deleted", "error_message": "document deleted", "updated_at": now}).Error; err != nil {
+		return err
+	}
 	return cancelDocumentPipelines(tx, document.TenantID, document.ID)
 }
 

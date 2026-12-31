@@ -418,7 +418,7 @@ func (s *Service) ScheduleMissing(ctx context.Context, limit int, cursor string)
 	}
 	// SQLite renders JSON true as 1, PostgreSQL as 'true'; cast both to text so
 	// the SQLite-backed tests exercise the real query.
-	query := tenantdb.Unscoped(s.db.WithContext(ctx), "projection sweep: schedule missing projections across tenants").
+	query := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "projection sweep: schedule missing projections across tenants").
 		Where("CAST(indexing_strategy->>'wiki_enabled' AS TEXT) IN ('true', '1') OR CAST(indexing_strategy->>'graph_enabled' AS TEXT) IN ('true', '1')")
 	position := cursor
 	if position != "" {
@@ -438,12 +438,13 @@ func (s *Service) ScheduleMissing(ctx context.Context, limit int, cursor string)
 		if err != nil {
 			continue
 		}
-		packages, err := s.loadCurrentPackageMeta(ctx, knowledgeBase.TenantID, knowledgeBase.ID)
+		tenantCtx := tenantdb.WithTenant(ctx, knowledgeBase.TenantID)
+		packages, err := s.loadCurrentPackageMeta(tenantCtx, knowledgeBase.TenantID, knowledgeBase.ID)
 		if err != nil || len(packages) == 0 {
 			continue
 		}
 		if strategy.WikiEnabled {
-			created, err := s.scheduleProjection(ctx, knowledgeBase, packages, ProjectionTypeWiki, s.generator.PromptVersion(), s.generator.Model(), false)
+			created, err := s.scheduleProjection(tenantCtx, knowledgeBase, packages, ProjectionTypeWiki, s.generator.PromptVersion(), s.generator.Model(), false)
 			if err != nil {
 				return started, position, err
 			}
@@ -452,7 +453,7 @@ func (s *Service) ScheduleMissing(ctx context.Context, limit int, cursor string)
 			}
 		}
 		if strategy.GraphEnabled && s.relation != nil {
-			created, err := s.scheduleProjection(ctx, knowledgeBase, packages, ProjectionTypeRelation, s.relation.PromptVersion(), s.relation.Model(), false)
+			created, err := s.scheduleProjection(tenantCtx, knowledgeBase, packages, ProjectionTypeRelation, s.relation.PromptVersion(), s.relation.Model(), false)
 			if err != nil {
 				return started, position, err
 			}
@@ -794,9 +795,10 @@ func (s *Service) stuckUnitTimeout() time.Duration {
 // a crashed worker can never leave a relation projection run hanging forever.
 func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
 	now := time.Now().UTC()
-	terminal := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: terminal runs across tenants").
+	maint := s.maintDB()
+	terminal := tenantdb.Unscoped(maint.WithContext(ctx), "projection reconcile: terminal runs across tenants").
 		Model(&models.ProjectionRun{}).Select("id").Where("status IN ?", terminalRunStatuses)
-	result := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: close units of terminal runs across tenants").
+	result := tenantdb.Unscoped(maint.WithContext(ctx), "projection reconcile: close units of terminal runs across tenants").
 		Model(&models.ProjectionUnit{}).
 		Where("status = ?", StageProcessing).
 		Where("projection_run_id IN (?)", terminal).
@@ -820,7 +822,7 @@ func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
 		ProjectionRunID string `gorm:"column:projection_run_id"`
 		TenantID        string `gorm:"column:tenant_id"`
 	}
-	q := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: find stuck processing units across tenants").
+	q := tenantdb.Unscoped(maint.WithContext(ctx), "projection reconcile: find stuck processing units across tenants").
 		Table("projection_units u").
 		Select("u.id AS unit_id, u.projection_run_id, r.tenant_id").
 		Joins("JOIN projection_runs r ON r.id = u.projection_run_id").
@@ -893,7 +895,8 @@ func (s *Service) reconcileWiki(ctx context.Context) (int, error) {
 		TenantID string `gorm:"column:tenant_id"`
 	}
 	var staleRows []staleWikiRow
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: stale wiki pages across tenants").Table("wiki_pages p").
+	maint := s.maintDB()
+	if err := tenantdb.Unscoped(maint.WithContext(ctx), "projection reconcile: stale wiki pages across tenants").Table("wiki_pages p").
 		Select("p.id, p.tenant_id").
 		Where("p.status IN ?", []string{PagePublished, PageReviewRequired, PageDraft}).
 		Where(`p.acl_version <> (SELECT kb.acl_version FROM knowledge_bases kb WHERE kb.id = p.knowledge_base_id)
@@ -917,7 +920,7 @@ func (s *Service) reconcileWiki(ctx context.Context) (int, error) {
 		staleIDs = append(staleIDs, row.ID)
 		byTenant[row.TenantID] = append(byTenant[row.TenantID], row.ID)
 	}
-	err := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: mark stale wiki pages across tenants").Transaction(func(tx *gorm.DB) error {
+	err := tenantdb.Unscoped(maint.WithContext(ctx), "projection reconcile: mark stale wiki pages across tenants").Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.WikiPage{}).Where("id IN ?", staleIDs).Updates(map[string]any{"status": PageStale, "updated_at": now}).Error; err != nil {
 			return err
 		}

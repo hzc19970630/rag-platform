@@ -641,3 +641,137 @@ test("askStream yields StreamEvents and reconnects on tail_timeout", async () =>
     ["delta", "delta", "answer", "complete"],
   );
 });
+
+test("P0-7: ask resets deltas on thinking.revoked, sends Last-Event-ID across >3 progress reconnects, rejects OpenAI error frames, and handles timeoutMs<=0", async () => {
+  // 1. thinking.revoked resets provisional deltas and invokes onRevoke.
+  const revokedReasons: Array<string | undefined> = [];
+  const revokeFetch = (() =>
+    Promise.resolve(
+      chunkedSseResponse([
+        'event: delta\ndata: {"request_id":"req-rv","sequence":1,"type":"delta","data":{"delta":"Unverified claim"}}\n\n',
+        'event: thinking\ndata: {"request_id":"req-rv","sequence":2,"type":"thinking","data":{"revoked":true,"reason":"citation_rejected"}}\n\n',
+        'event: answer\ndata: {"request_id":"req-rv","sequence":3,"type":"answer","data":{"content":"Refused.","status":"REFUSED"}}\n\n',
+        'event: complete\ndata: {"request_id":"req-rv","sequence":4,"type":"complete","data":{"status":"REFUSED"}}\n\n',
+      ]),
+    )) as unknown as typeof fetch;
+
+  const revokedRes = await client(revokeFetch).ask({
+    sessionId: "s1",
+    question: "q",
+    requestId: "req-rv",
+    onRevoke: (reason) => revokedReasons.push(reason),
+  });
+  assert.equal(revokedRes.content, "Refused.");
+  assert.equal(revokedRes.status, "REFUSED");
+  assert.deepEqual(revokedReasons, ["citation_rejected"]);
+
+  // 2. Progress-resetting reconnects succeed across 6 windows (> old cap of 3) and send Last-Event-ID.
+  const seenLastEventIDs: Array<string | null> = [];
+  let replayStep = 0;
+  const multiWindowFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers = new Headers(init?.headers);
+    if (url.includes("/sessions/s1/messages")) {
+      return Promise.resolve(
+        chunkedSseResponse([
+          'event: delta\ndata: {"request_id":"req-mw","sequence":1,"type":"delta","data":{"delta":"w0-"}}\n\n',
+          'event: error\ndata: {"request_id":"req-mw","sequence":0,"type":"error","data":{"code":"tail_timeout"}}\n\n',
+        ]),
+      );
+    }
+    seenLastEventIDs.push(headers.get("Last-Event-ID"));
+    replayStep += 1;
+    const seq = replayStep + 1;
+    if (replayStep < 6) {
+      return Promise.resolve(
+        chunkedSseResponse([
+          `event: delta\ndata: {"request_id":"req-mw","sequence":${seq},"type":"delta","data":{"delta":"w${replayStep}-"}}\n\n`,
+          'event: error\ndata: {"request_id":"req-mw","sequence":0,"type":"error","data":{"code":"tail_timeout"}}\n\n',
+        ]),
+      );
+    }
+    return Promise.resolve(
+      chunkedSseResponse([
+        `event: complete\ndata: {"request_id":"req-mw","sequence":${seq},"type":"complete","data":{"status":"COMPLETED"}}\n\n`,
+      ]),
+    );
+  }) as unknown as typeof fetch;
+
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, _ms?: number, ...args: unknown[]) =>
+    originalSetTimeout(cb, 0, ...args)) as typeof setTimeout;
+  try {
+    const mwRes = await client(multiWindowFetch).ask({
+      sessionId: "s1",
+      question: "long query",
+      requestId: "req-mw",
+    });
+    assert.equal(mwRes.status, "COMPLETED");
+    assert.equal(mwRes.content, "w0-w1-w2-w3-w4-w5-");
+    assert.deepEqual(seenLastEventIDs, [
+      "req-mw:1",
+      "req-mw:2",
+      "req-mw:3",
+      "req-mw:4",
+      "req-mw:5",
+      "req-mw:6",
+    ]);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+
+  // 3. Premature EOF without complete raises RagApiError(stream_incomplete) from askStream.
+  const truncatedFetch = (() =>
+    Promise.resolve(
+      chunkedSseResponse([
+        'event: delta\ndata: {"request_id":"req-trunc","sequence":1,"type":"delta","data":{"delta":"partial"}}\n\n',
+      ]),
+    )) as unknown as typeof fetch;
+
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, _ms?: number, ...args: unknown[]) =>
+    originalSetTimeout(cb, 0, ...args)) as typeof setTimeout;
+  try {
+    await assert.rejects(async () => {
+      for await (const _ of client(truncatedFetch).askStream({
+        sessionId: "s1",
+        question: "q",
+        requestId: "req-trunc",
+      })) {
+        // drain
+      }
+    }, (err: unknown) => err instanceof RagApiError && err.code === "stream_incomplete");
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+
+  // 4. OpenAI chatCompletionsStream throws RagApiError on mid-stream error frame.
+  const openaiErrFetch = (() =>
+    Promise.resolve(
+      chunkedSseResponse([
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
+        'data: {"error":{"code":"model_error","type":"server_error","message":"upstream failed"}}\n\n',
+        "data: [DONE]\n\n",
+      ]),
+    )) as unknown as typeof fetch;
+
+  await assert.rejects(async () => {
+    for await (const _ of client(openaiErrFetch).chatCompletionsStream({
+      model: "kb:kb1",
+      messages: [{ role: "user", content: "hi" }],
+    })) {
+      // drain
+    }
+  }, (err: unknown) => err instanceof RagApiError && err.code === "model_error" && err.message.includes("upstream failed"));
+
+  // 5. timeoutMs <= 0 / Infinity disables timeout cleanly without TypeError.
+  for (const timeoutMs of [0, -1, Number.POSITIVE_INFINITY]) {
+    const noTimeoutClient = new RagClient({
+      baseUrl: "http://test/api/v1",
+      apiKey: "test-key",
+      timeoutMs,
+      fetch: fakeFetch as typeof fetch,
+    });
+    const list = await noTimeoutClient.listKnowledgeBases();
+    assert.equal(list.items?.[0]?.id, "kb1");
+  }
+});

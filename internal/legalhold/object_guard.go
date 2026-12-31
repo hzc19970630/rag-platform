@@ -131,9 +131,52 @@ func (g *GuardedObjectStore) checkPutAllowed(ctx context.Context, key string) er
 		return err
 	}
 	if exists {
+		if g.holds.isInFlightDerivedObjectOverwriteAllowed(ctx, normalizedKey) {
+			return nil
+		}
 		return g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite")
 	}
 	return nil
+}
+
+// isInFlightDerivedObjectOverwriteAllowed permits the ingestion pipeline to
+// overwrite its own derived normalized.json artifact (for example StageParse ->
+// StageNormalize or an idempotent retry) while the document version is still
+// non-finalized. Source uploads, finalized EVIDENCE_READY versions, and all
+// Delete/DeletePrefix operations remain strictly blocked under active holds.
+func (s *Service) isInFlightDerivedObjectOverwriteAllowed(ctx context.Context, normalizedKey string) bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	parts := canonicalObjectKeyPattern.FindStringSubmatch(normalizedKey)
+	if len(parts) != 5 {
+		return false
+	}
+	tenantID, _, docID, versionID := parts[1], parts[2], parts[3], parts[4]
+	prefix := fmt.Sprintf("tenants/%s/knowledge-bases/%s/documents/%s/versions/%s/", tenantID, parts[2], docID, versionID)
+	suffix := strings.TrimPrefix(normalizedKey, prefix)
+	if suffix != "normalized.json" {
+		return false
+	}
+	if !s.hasTable(s.db, &s.hasDocVersionsTable, &models.DocumentVersion{}) {
+		return false
+	}
+	var status string
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
+			Select("status").
+			Where("id = ? AND document_id = ?", versionID, docID).
+			Take(&status).Error
+	})
+	if err != nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "STORED", "PARSED", "NORMALIZED", "CHUNKED", "EMBEDDED":
+		return true
+	default:
+		return false
+	}
 }
 
 func (g *GuardedObjectStore) Put(ctx context.Context, key string, content []byte, contentType string) error {
@@ -449,7 +492,7 @@ func (s *Service) enforceTenantPrefixHold(ctx context.Context, tenantID string) 
 func (s *Service) enforceAnyActiveHoldForPrefix(ctx context.Context) error {
 	now := s.currentTime()
 	var holds []models.LegalHold
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: check active holds before unrecognized prefix deletion").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "legal_hold: check active holds before unrecognized prefix deletion").
 		Where("status IN ? AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?)",
 			[]string{HoldStatusActive, HoldStatusReleasePending}, now, now).
 		Limit(1).
@@ -458,8 +501,14 @@ func (s *Service) enforceAnyActiveHoldForPrefix(ctx context.Context) error {
 	}
 	if len(holds) > 0 {
 		match := matchFromHold(holds[0])
-		s.RecordBlockedDeletion(ctx, holds[0].TenantID, objectGuardActor(ctx), "delete_object", "tenant", holds[0].TenantID, "", "", "", *match, "object_store")
-		return fmt.Errorf("%w: unrecognized prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+		callerTenant, hasCallerTenant := tenantdb.TenantFrom(ctx)
+		if !hasCallerTenant || strings.TrimSpace(callerTenant) == "" || callerTenant == holds[0].TenantID {
+			s.RecordBlockedDeletion(ctx, holds[0].TenantID, objectGuardActor(ctx), "delete_object", "tenant", holds[0].TenantID, "", "", "", *match, "object_store")
+			return fmt.Errorf("%w: unrecognized prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+		}
+		// Never disclose another tenant's HoldID/CaseNumber or attribute a
+		// cross-tenant caller into another tenant's audit log.
+		return fmt.Errorf("%w: unrecognized prefix deletion blocked by active legal hold", apperror.ErrLegalHoldActive)
 	}
 	return nil
 }

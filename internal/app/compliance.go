@@ -75,6 +75,16 @@ func activeSigningSecret(auth config.AuthConfig) string {
 	return auth.APIKeyPepper
 }
 
+// NewLegalHoldGuard bridges *legalhold.Service to ingestion.LegalHoldGuard
+// so callers (such as cmd/worker) can enforce legal holds without coupling
+// ingestion directly to internal/legalhold.
+func NewLegalHoldGuard(holds *legalhold.Service) ingestion.LegalHoldGuard {
+	if holds == nil {
+		return nil
+	}
+	return legalHoldIngestionAdapter{holds: holds}
+}
+
 // legalHoldIngestionAdapter bridges *legalhold.Service to ingestion.LegalHoldGuard
 // so the ingestion domain never imports internal/legalhold.
 type legalHoldIngestionAdapter struct {

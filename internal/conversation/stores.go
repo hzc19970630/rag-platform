@@ -14,10 +14,22 @@ type Stores struct {
 
 // NewPostgresStores wires the Postgres adapters behind every port.
 func NewPostgresStores(db *gorm.DB) Stores {
+	return NewPostgresStoresWithMaintenance(db, nil)
+}
+
+// NewPostgresStoresWithMaintenance wires the Postgres adapters and attaches a
+// BYPASSRLS maintenance handle for cross-tenant stream retention and stale-job sweeps.
+func NewPostgresStoresWithMaintenance(db, maintenanceDB *gorm.DB) Stores {
+	events := NewPostgresEventStore(db)
+	jobs := NewPostgresAnswerJobStore(db)
+	if maintenanceDB != nil {
+		events.SetMaintenanceDB(maintenanceDB)
+		jobs.SetMaintenanceDB(maintenanceDB)
+	}
 	return Stores{
 		Sessions: NewPostgresSessionStore(db),
-		Events:   NewPostgresEventStore(db),
+		Events:   events,
 		Messages: NewPostgresMessageStore(db),
-		Jobs:     NewPostgresAnswerJobStore(db),
+		Jobs:     jobs,
 	}
 }

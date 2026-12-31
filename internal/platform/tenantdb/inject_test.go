@@ -128,16 +128,29 @@ func TestTenantCallbackFillsCreateAndRejectsMismatch(t *testing.T) {
 	}
 }
 
-func TestTenantCallbackKeepsExplicitPredicate(t *testing.T) {
+func TestTenantCallbackKeepsMatchingExplicitPredicateAndBlocksMismatch(t *testing.T) {
 	db := openInjectDB(t)
-	var rows []injectTestRow
-	err := db.WithContext(tenantContext("tenant-a")).
-		Where("tenant_id = ?", "tenant-b").Find(&rows).Error
-	if err != nil {
-		t.Fatalf("explicit predicate find: %v", err)
+	ResetScopeInjectionCount()
+
+	var sameRows []injectTestRow
+	if err := db.WithContext(tenantContext("tenant-a")).
+		Where("tenant_id = ?", "tenant-a").Find(&sameRows).Error; err != nil {
+		t.Fatalf("matching explicit predicate find: %v", err)
 	}
-	if len(rows) != 1 || rows[0].TenantID != "tenant-b" {
-		t.Fatalf("an explicit tenant predicate must not be overridden: %+v", rows)
+	if len(sameRows) != 1 || sameRows[0].TenantID != "tenant-a" {
+		t.Fatalf("matching explicit tenant predicate failed: %+v", sameRows)
+	}
+	if ScopeInjectionCount() != 0 {
+		t.Fatalf("matching explicit tenant predicate should not double-inject, got %d", ScopeInjectionCount())
+	}
+
+	var mismatchRows []injectTestRow
+	if err := db.WithContext(tenantContext("tenant-a")).
+		Where("tenant_id = ?", "tenant-b").Find(&mismatchRows).Error; err != nil {
+		t.Fatalf("mismatched explicit predicate find: %v", err)
+	}
+	if len(mismatchRows) != 0 {
+		t.Fatalf("explicit predicate targeting another tenant must not bypass context tenant isolation: %+v", mismatchRows)
 	}
 }
 
@@ -225,6 +238,38 @@ func TestHasTenantPredicateRejectsBypassPatterns(t *testing.T) {
 		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
 			t.Fatalf("newline OR bypassed parenthesization and leaked rows: %+v", rows)
 		}
+
+		// Sibling newline OR chained after an explicit tenant_id = ? predicate
+		// (as produced by MustScoped(db, tid).Where("...\nOR ...")) must STILL
+		// be parenthesized instead of short-circuiting on the first expression.
+		rows = nil
+		err = db.WithContext(ctx).Where("tenant_id = ?", "tenant-a").Where("id = ?\nOR name = ?", "b-1", "b").Find(&rows).Error
+		if err != nil {
+			t.Fatalf("sibling newline OR after tenant_id query: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("sibling newline OR after tenant_id leaked cross-tenant rows: %+v", rows)
+		}
+
+		// Nested AndConditions containing an ungrouped newline OR must also be
+		// parenthesized before appending the outer tenant_id predicate.
+		rows = nil
+		err = db.WithContext(ctx).Clauses(clause.Where{
+			Exprs: []clause.Expression{
+				clause.Eq{Column: clause.Column{Name: "tenant_id"}, Value: "tenant-a"},
+				clause.AndConditions{
+					Exprs: []clause.Expression{
+						clause.Expr{SQL: "id = ?\nOR name = ?", Vars: []any{"b-1", "b"}},
+					},
+				},
+			},
+		}).Find(&rows).Error
+		if err != nil {
+			t.Fatalf("nested AndConditions newline OR query: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("nested AndConditions newline OR leaked cross-tenant rows: %+v", rows)
+		}
 	})
 
 	t.Run("qualifier extracts table alias without grabbing trailing join tokens", func(t *testing.T) {
@@ -263,20 +308,26 @@ func TestHasTenantPredicateRejectsBypassPatterns(t *testing.T) {
 			"comment = 'tenant_id = 1'",
 		}
 		for _, expr := range bypasses {
-			if sqlHasTenantEquality(expr) {
+			if sqlHasTenantEquality(expr, []any{"tenant-a"}, "tenant-a") {
 				t.Errorf("sqlHasTenantEquality(%q) = true, want false", expr)
 			}
 		}
-		valid := []string{
-			"tenant_id = ?",
-			"c.tenant_id = ?",
-			`"chunks"."tenant_id" = $1`,
-			"(tenant_id = ?) AND (name = ? OR name = ?)",
-			"status = 'READY' AND chunks.tenant_id = ?",
+		valid := []struct {
+			expr string
+			vars []any
+		}{
+			{"tenant_id = ?", []any{"tenant-a"}},
+			{"c.tenant_id = ?", []any{"tenant-a"}},
+			{`"chunks"."tenant_id" = $1`, []any{"tenant-a"}},
+			{"(tenant_id = ?) AND (name = ? OR name = ?)", []any{"tenant-a", "a", "b"}},
+			{"status = 'READY' AND chunks.tenant_id = ?", []any{"tenant-a"}},
 		}
-		for _, expr := range valid {
-			if !sqlHasTenantEquality(expr) {
-				t.Errorf("sqlHasTenantEquality(%q) = false, want true", expr)
+		for _, tc := range valid {
+			if !sqlHasTenantEquality(tc.expr, tc.vars, "tenant-a") {
+				t.Errorf("sqlHasTenantEquality(%q) = false, want true", tc.expr)
+			}
+			if sqlHasTenantEquality(tc.expr, tc.vars, "tenant-b") {
+				t.Errorf("sqlHasTenantEquality(%q) matched wrong tenant tenant-b", tc.expr)
 			}
 		}
 	})
@@ -294,6 +345,42 @@ func TestHasTenantPredicateRejectsBypassPatterns(t *testing.T) {
 		}
 		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
 			t.Fatalf("parent_tenant_id bypassed tenant_id scoping: %+v", rows)
+		}
+	})
+
+	t.Run("cast trailing keywords, SQL comments, and NotConditions fail closed while parenthesized OR avoids noise", func(t *testing.T) {
+		for _, tc := range []struct {
+			expr string
+			vars []any
+		}{
+			{"tenant_id = ?::text IS FALSE", []any{"tenant-a"}},
+			{"tenant_id = ?::text IS NOT TRUE", []any{"tenant-a"}},
+			{"tenant_id = ? AND 1 = 1 /* ' */ OR 1 = 1", []any{"tenant-a"}},
+			{"tenant_id = ? AND 1 = 1 -- don't\n OR 1 = 1", []any{"tenant-a"}},
+			{"tenant_id = ? AND 1 = 1 /* ( */ OR 1 = 1", []any{"tenant-a"}},
+		} {
+			if sqlHasTenantEquality(tc.expr, tc.vars, "tenant-a") {
+				t.Errorf("sqlHasTenantEquality(%q) must fail closed", tc.expr)
+			}
+		}
+
+		var rows []injectTestRow
+		if err := MustScoped(db.WithContext(ctx), "tenant-a").Not("id = ?\nOR name = ?", "c-a", "b").Find(&rows).Error; err != nil {
+			t.Fatalf("NotConditions newline OR query: %v", err)
+		}
+		for _, row := range rows {
+			if row.TenantID != "tenant-a" {
+				t.Fatalf("NotConditions newline OR leaked tenant %s", row.TenantID)
+			}
+		}
+
+		before := ScopeInjectionCount()
+		rows = nil
+		if err := MustScoped(db.WithContext(ctx), "tenant-a").Where("((id = ?) OR (name = ?))", "c-a", "a").Find(&rows).Error; err != nil {
+			t.Fatalf("properly parenthesized OR query: %v", err)
+		}
+		if ScopeInjectionCount() != before {
+			t.Fatalf("properly parenthesized ((a) OR (b)) triggered spurious scope injection")
 		}
 	})
 }

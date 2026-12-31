@@ -321,6 +321,7 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "allowExternalEgress": { "type": "boolean" },
+        "allowImdsForWorkloadIdentity": { "type": "boolean" },
         "tablehouseExternalEgressCidrs": {
           "type": "array",
           "items": { "type": "string" }

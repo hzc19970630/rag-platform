@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import inspect
 import uuid
 from typing import Any, AsyncIterator, Awaitable, BinaryIO, Callable
 
@@ -20,8 +22,11 @@ from .client import (
     _compute_backoff_seconds,
     _decode_event,
     _extract_delta,
+    _is_terminal_stream_api_error,
     _parse_retry_after_seconds,
+    _raise_if_openai_stream_error,
     _resolve_operation_url,
+    _split_sse_buffer,
     _strip_single_leading_space,
 )
 from .operations import OPERATIONS
@@ -297,28 +302,73 @@ class AsyncRagClient:
                 complete = True
             return True
 
-        async for event in self._stream_iter("ask", json=payload, session_id=session_id):
-            if process(event):
-                yield event
-                if complete:
-                    return
-
-        for attempt in range(3):
-            if complete:
-                return
-            if not tail_timeout and last_sequence == 0:
-                break
-            tail_timeout = False
-            await asyncio.sleep(0.25 * (attempt + 1))
-            async for event in self._stream_iter(
-                "events",
-                params={"stream": "1", "after": str(last_sequence)},
-                request_id=request_id,
-            ):
+        post_error: Exception | None = None
+        try:
+            async for event in self._stream_iter("ask", json=payload, session_id=session_id):
                 if process(event):
                     yield event
                     if complete:
                         return
+        except Exception as err:
+            if isinstance(err, (httpx.ConnectError, httpx.InvalidURL, httpx.UnsupportedProtocol)):
+                raise
+            if _is_terminal_stream_api_error(err):
+                raise
+            post_error = err
+
+        max_consecutive = 5
+        max_total = 20
+        consecutive = 0
+        total = 0
+        last_error: Exception | None = post_error
+
+        while not complete and consecutive < max_consecutive and total < max_total:
+            if not tail_timeout and last_sequence == 0 and post_error is None:
+                break
+            tail_timeout = False
+            total += 1
+            await asyncio.sleep(min(0.25 * (2**consecutive), 4.0))
+            before = last_sequence
+            extra_headers = {"Last-Event-ID": f"{request_id}:{before}"} if before > 0 else None
+            try:
+                async for event in self._stream_iter(
+                    "events",
+                    params={"stream": "1", "after": str(before)},
+                    extra_headers=extra_headers,
+                    request_id=request_id,
+                ):
+                    if process(event):
+                        yield event
+                        if complete:
+                            return
+            except Exception as err:
+                if (
+                    isinstance(err, RagApiError)
+                    and (err.status == 404 or err.code == "not_found")
+                    and last_sequence == 0
+                    and post_error is not None
+                ):
+                    raise post_error from err
+                if _is_terminal_stream_api_error(err):
+                    raise
+                last_error = err
+            if complete:
+                return
+            if last_sequence > before:
+                consecutive = 0
+                last_error = None
+                post_error = None
+            else:
+                consecutive += 1
+
+        if not complete:
+            if last_error is not None:
+                raise last_error
+            raise RagApiError(
+                0,
+                "stream_incomplete",
+                f"answer stream ended before a terminal event (request {request_id})",
+            )
 
     async def ask(
         self,
@@ -331,6 +381,7 @@ class AsyncRagClient:
         session_override: str | None = None,
         tag_ids: list[str] | None = None,
         on_delta: Callable[[str], None | Awaitable[None]] | None = None,
+        on_revoke: Callable[[str], None | Awaitable[None]] | None = None,
     ) -> AskResult:
         if not session_id:
             if not knowledge_base_id:
@@ -354,14 +405,23 @@ class AsyncRagClient:
             event_type = event.get("type")
             raw_data = event.get("data")
             data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-            if event_type == "delta":
+            if event_type == "thinking":
+                if data.get("revoked") is True:
+                    result.content = ""
+                    result.citations = []
+                    has_final_answer = False
+                    if on_revoke is not None:
+                        maybe = on_revoke(str(data.get("reason") or ""))
+                        if inspect.isawaitable(maybe):
+                            await maybe
+            elif event_type == "delta":
                 chunk = _extract_delta(data)
                 if chunk:
                     if not has_final_answer:
                         result.content += chunk
                     if on_delta is not None:
                         maybe = on_delta(chunk)
-                        if maybe is not None:
+                        if inspect.isawaitable(maybe):
                             await maybe
             elif event_type == "answer":
                 if isinstance(data.get("content"), str):
@@ -467,6 +527,7 @@ class AsyncRagClient:
         if rag_options is not None:
             body["rag_options"] = rag_options
         async for event in self._stream_iter("chat_completions", json=body):
+            _raise_if_openai_stream_error(event)
             yield event
 
     # --- Internal Transport Helpers ---
@@ -523,6 +584,7 @@ class AsyncRagClient:
         *,
         json: Any = None,
         params: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None = None,
         **path_args: str,
     ) -> AsyncIterator[dict[str, Any]]:
         method, path = OPERATIONS[operation]
@@ -530,6 +592,8 @@ class AsyncRagClient:
         normalized_method = method.upper()
         has_body = json is not None and normalized_method not in ("GET", "HEAD")
         headers = self._headers("text/event-stream", has_body=has_body)
+        if extra_headers:
+            headers.update(extra_headers)
         retryable = normalized_method in _RETRYABLE_METHODS
         max_attempts = (self._max_retries + 1) if retryable else 1
 
@@ -564,7 +628,7 @@ class AsyncRagClient:
                                 f"expected an event stream, got {content_type!r}",
                             )
                         stream_started = True
-                        async for event in _aiter_sse(response.aiter_lines()):
+                        async for event in _aiter_sse(_aiter_sse_lines_from_bytes(response.aiter_bytes())):
                             yield event
                         return
             except httpx.TransportError:
@@ -585,6 +649,32 @@ class AsyncRagClient:
         return headers
 
 
+async def _aiter_sse_lines_from_bytes(chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    pending_cr = False
+    first_chunk = True
+    async for raw in chunks:
+        if not raw:
+            continue
+        text = decoder.decode(raw, final=False)
+        if first_chunk and text:
+            first_chunk = False
+            if text.startswith("\ufeff"):
+                text = text[1:]
+        buf += text
+        lines, buf, pending_cr = _split_sse_buffer(buf, pending_cr, final=False)
+        for line in lines:
+            yield line
+    tail = decoder.decode(b"", final=True)
+    if first_chunk and tail.startswith("\ufeff"):
+        tail = tail[1:]
+    buf += tail
+    lines, _, _ = _split_sse_buffer(buf, pending_cr, final=True)
+    for line in lines:
+        yield line
+
+
 async def _aiter_sse(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]:
     data: list[str] = []
     event_type: str | None = None
@@ -595,9 +685,11 @@ async def _aiter_sse(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]
             if data:
                 payload = "\n".join(data)
                 data = []
-                if payload.strip() == "[DONE]":
+                trimmed = payload.strip()
+                if trimmed == "[DONE]":
                     return
-                yield _decode_event(payload, event_type=event_type, event_id=event_id)
+                if trimmed:
+                    yield _decode_event(payload, event_type=event_type, event_id=event_id)
             event_type = None
             event_id = None
             continue
@@ -611,5 +703,10 @@ async def _aiter_sse(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, Any]]
             data.append(_strip_single_leading_space(line[5:]))
     if data:
         payload = "\n".join(data)
-        if payload.strip() != "[DONE]":
-            yield _decode_event(payload, event_type=event_type, event_id=event_id)
+        trimmed = payload.strip()
+        if trimmed and trimmed != "[DONE]":
+            try:
+                yield _decode_event(payload, event_type=event_type, event_id=event_id)
+            except RagApiError as err:
+                if err.code != "invalid_sse_event":
+                    raise

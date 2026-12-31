@@ -161,6 +161,9 @@ func (s *Service) SetIndexMode(ctx context.Context, principal authz.Principal, d
 	if err != nil {
 		return UploadResult{}, err
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "set_index_mode", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+		return UploadResult{}, err
+	}
 	if mode == IndexModeDeep && document.LatestVersionID != "" {
 		var version models.DocumentVersion
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
@@ -173,10 +176,6 @@ func (s *Service) SetIndexMode(ctx context.Context, principal authz.Principal, d
 				version.StorageMode,
 			)
 		}
-	}
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.Document{}).
-		Where("id = ?", document.ID).Update("index_mode", mode).Error; err != nil {
-		return UploadResult{}, fmt.Errorf("update index mode: %w", err)
 	}
 	result, err := s.reparseForIndexMode(ctx, principal, document.ID, mode, document.LatestVersionID)
 	if s.metrics != nil {

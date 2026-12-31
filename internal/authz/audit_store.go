@@ -16,11 +16,27 @@ import (
 )
 
 type PostgresAuditStore struct {
-	db *gorm.DB
+	db            *gorm.DB
+	maintenanceDB *gorm.DB
 }
 
 func NewPostgresAuditStore(db *gorm.DB) *PostgresAuditStore {
 	return &PostgresAuditStore{db: db}
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
+// retention discovery while per-tenant purge transactions stay on db.
+func (s *PostgresAuditStore) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *PostgresAuditStore) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 func (s *PostgresAuditStore) MemberRole(ctx context.Context, tenantID, userID string) (string, bool, error) {
@@ -90,7 +106,7 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 	}
 	cutoff := before.UTC()
 	var tenantIDs []string
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: list tenants with expired audit logs").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: list tenants with expired audit logs").
 		Model(&models.AuditLog{}).
 		Distinct("tenant_id").
 		Where("created_at < ?", cutoff).
@@ -104,6 +120,8 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 
 	hasHeads := s.db.Migrator().HasTable(&models.AuditChainHead{})
 	hasCheckpoints := s.db.Migrator().HasTable(&models.AuditChainCheckpoint{})
+	hasLegalHolds := s.db.Migrator().HasTable(&models.LegalHold{})
+	nowUTC := time.Now().UTC()
 	remaining := limit
 	var deleted int64
 
@@ -120,6 +138,22 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 			}
 			if err := persistence.LockResourceXact(tx, "audit_chain:"+tenantID, persistence.DefaultXactLockTimeout); err != nil {
 				return fmt.Errorf("lock audit chain for purge: %w", err)
+			}
+			// P0-3: Never purge audit logs for a tenant under an active (or
+			// dual-control RELEASE_PENDING) legal hold, since eDiscovery bundles
+			// include audit_logs as regulated evidence.
+			if hasLegalHolds {
+				var holdID string
+				if err := tenantdb.MustScoped(tx, tenantID).Model(&models.LegalHold{}).
+					Select("id").
+					Where("status IN ? AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?)",
+						[]string{"ACTIVE", "RELEASE_PENDING"}, nowUTC, nowUTC).
+					Limit(1).Scan(&holdID).Error; err != nil {
+					return fmt.Errorf("check legal holds before audit purge: %w", err)
+				}
+				if holdID != "" {
+					return nil
+				}
 			}
 
 			budget := remaining

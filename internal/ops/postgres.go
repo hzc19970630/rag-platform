@@ -17,10 +17,24 @@ import (
 )
 
 type PostgresStore struct {
-	db *gorm.DB
+	db            *gorm.DB
+	maintenanceDB *gorm.DB
 }
 
 func NewPostgresStore(db *gorm.DB) *PostgresStore { return &PostgresStore{db: db} }
+
+func (s *PostgresStore) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *PostgresStore) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
+}
 
 // Snapshot reports tenant-scoped signals the process-local registry cannot see.
 // The caller supplies the window so an old incident does not alert forever.
@@ -114,7 +128,7 @@ func (s *PostgresStore) PlatformSnapshot(ctx context.Context, now time.Time, out
 	// Each query takes a fresh unscoped handle: GORM reuses the statement when a
 	// handle is chained, and mixing models on one handle leaks the first table.
 	unscoped := func() *gorm.DB {
-		return tenantdb.Unscoped(s.db.WithContext(ctx), "platform metrics: cross-tenant backlog")
+		return tenantdb.Unscoped(s.maintDB().WithContext(ctx), "platform metrics: cross-tenant backlog")
 	}
 	snapshot := PlatformSnapshot{}
 	if err := unscoped().Model(&models.OutboxEvent{}).
@@ -434,7 +448,7 @@ func (s *PostgresStore) PurgeMCPInvocations(ctx context.Context, before time.Tim
 	if limit <= 0 {
 		limit = 1000
 	}
-	result := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired mcp tool invocations across tenants").Exec(`
+	result := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge expired mcp tool invocations across tenants").Exec(`
 		DELETE FROM mcp_tool_invocations
 		WHERE id IN (
 			SELECT id FROM mcp_tool_invocations WHERE created_at < ? ORDER BY created_at, id LIMIT ?

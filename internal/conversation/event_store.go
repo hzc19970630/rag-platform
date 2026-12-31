@@ -20,11 +20,25 @@ type EventStore interface {
 }
 
 type PostgresEventStore struct {
-	db *gorm.DB
+	db            *gorm.DB
+	maintenanceDB *gorm.DB
 }
 
 func NewPostgresEventStore(db *gorm.DB) *PostgresEventStore {
 	return &PostgresEventStore{db: db}
+}
+
+func (s *PostgresEventStore) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *PostgresEventStore) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 func (s *PostgresEventStore) Replay(ctx context.Context, tenantID, userID, requestID string, afterSequence int) ([]models.StreamEvent, error) {
@@ -69,7 +83,7 @@ func (s *PostgresEventStore) Append(ctx context.Context, event models.StreamEven
 }
 
 func (s *PostgresEventStore) Purge(ctx context.Context, before time.Time, limit int) (int64, error) {
-	result := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired stream events across tenants").Exec(`
+	result := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge expired stream events across tenants").Exec(`
 		DELETE FROM stream_events
 		WHERE id IN (
 			SELECT id FROM stream_events WHERE created_at < ? ORDER BY created_at, id LIMIT ?

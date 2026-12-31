@@ -135,7 +135,7 @@ func (s *PostgresScopeStore) folderScopeSubject(ctx context.Context, tenantID, u
 		clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
 		args = append(args, models.FolderACLPrincipalGroup, groupIDs)
 	}
-	if err := q.Where(strings.Join(clauses, " OR "), args...).Find(&entries).Error; err != nil {
+	if err := q.Where("("+strings.Join(clauses, " OR ")+")", args...).Find(&entries).Error; err != nil {
 		return nil, nil, nil, fmt.Errorf("load user folder acl entries: %w", err)
 	}
 	if len(entries) == 0 {
@@ -407,7 +407,7 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 			Model(&models.DocumentSourceACL{}).
 			Distinct("document_id").
 			Where("document_id IN ?", enforcedDocIDs).
-			Where(strings.Join(clauses, " OR "), args...).
+			Where("("+strings.Join(clauses, " OR ")+")", args...).
 			Pluck("document_id", &allowedDocs).Error; err != nil {
 			return nil, nil, fmt.Errorf("resolve document source acl grants: %w", err)
 		}

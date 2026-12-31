@@ -61,8 +61,10 @@ import (
 
 type Application struct {
 	DB *gorm.DB
-	// MaintenanceDB bypasses row-level security for pre-tenant work: login and
-	// API-key resolution in the API, and, in enforce mode, every worker job.
+	// MaintenanceDB bypasses row-level security strictly for pre-tenant auth
+	// (login / API-key resolution) and cross-tenant worker maintenance sweeps
+	// (outbox fanout, retention, reconcile). Tenant-scoped requests and worker
+	// tasks execute on DB (the NOBYPASSRLS runtime role in enforce mode).
 	// It is the same handle as DB unless the process runs with RLS enforced.
 	MaintenanceDB *gorm.DB
 	Identity      *identity.Service
@@ -91,19 +93,20 @@ type Application struct {
 	// base. Ingestion, retrieval and projection share this resolver.
 	Embedding embedding.Resolver
 	// Embeddings owns the managed vector-space migration state machine.
-	Embeddings    *embeddingmigration.Service
-	Quality       *quality.Service
-	Presets       *presets.Resolver
-	Prompts       *prompts.Registry
-	Ops           *ops.Service
-	Tenant        *tenant.Service
-	TenantConfig  *tenantconfig.Service
-	ConfigHealth  *confighealth.Service
-	ConfigPreview *configpreview.Service
-	Objects       *storage.S3Store
-	Queue         *queue.Publisher
-	Docreader     DocumentReader
-	Limiter       ratelimit.Limiter
+	Embeddings     *embeddingmigration.Service
+	Quality        *quality.Service
+	Presets        *presets.Resolver
+	Prompts        *prompts.Registry
+	Ops            *ops.Service
+	Tenant         *tenant.Service
+	TenantConfig   *tenantconfig.Service
+	ConfigHealth   *confighealth.Service
+	ConfigPreview  *configpreview.Service
+	Objects        *storage.S3Store
+	GuardedObjects ingestion.ObjectStore
+	Queue          *queue.Publisher
+	Docreader      DocumentReader
+	Limiter        ratelimit.Limiter
 	// Chatter is the deployment chat adapter with tenant-provider routing. The
 	// worker uses it for vision OCR of rendered pages.
 	Chatter model.Chatter
@@ -135,9 +138,10 @@ func (s *closerStack) closeAll() error {
 // hung PostgreSQL, MinIO or Redis fails fast instead of hanging pods forever.
 const startupTimeout = 30 * time.Second
 
-// Role selects the process wiring. The API runs tenant requests on the
-// non-bypass role and keeps a maintenance handle for authentication; the worker
-// owns cross-tenant sweeps and runs entirely on the maintenance role.
+// Role selects the process wiring. Both the API and the worker run
+// tenant-scoped work on the non-bypass runtime role (rag_app) under RLS enforce
+// mode and keep a bounded maintenance handle (rag_maintenance) strictly for
+// pre-tenant auth and cross-tenant maintenance sweeps.
 type Role string
 
 const (
@@ -311,6 +315,31 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	return application, nil
 }
 
+func maintenancePoolOptions(pool persistence.PoolOptions, role Role) persistence.PoolOptions {
+	capOpen := 10
+	capIdle := 4
+	if role == RoleWorker {
+		capOpen = 6
+		capIdle = 2
+	}
+	maxOpen := pool.MaxOpenConns
+	if maxOpen <= 0 || maxOpen > capOpen {
+		maxOpen = capOpen
+	}
+	maxIdle := pool.MaxIdleConns
+	if maxIdle <= 0 || maxIdle > capIdle {
+		maxIdle = capIdle
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	return persistence.PoolOptions{
+		MaxOpenConns:    maxOpen,
+		MaxIdleConns:    maxIdle,
+		ConnMaxLifetime: pool.ConnMaxLifetime,
+	}
+}
+
 func openDatabases(startupCtx context.Context, cfg config.Config, role Role, stack *closerStack) (*gorm.DB, *gorm.DB, error) {
 	pool := persistence.PoolOptions{
 		MaxOpenConns:    cfg.DatabaseMaxOpenConns,
@@ -318,13 +347,7 @@ func openDatabases(startupCtx context.Context, cfg config.Config, role Role, sta
 		ConnMaxLifetime: time.Duration(cfg.DatabaseConnMaxLifetimeSeconds) * time.Second,
 	}
 	enforced := tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce
-	runtimeURL := cfg.DatabaseURL
-	if enforced && role == RoleWorker {
-		// Worker jobs (outbox fanout, reconcile, retention) are cross-tenant by
-		// design; strict policies would hide the rows they exist to process.
-		runtimeURL = cfg.MaintenanceDatabaseURL
-	}
-	database, err := persistence.Open(runtimeURL, pool)
+	database, err := persistence.Open(cfg.DatabaseURL, pool)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,31 +355,28 @@ func openDatabases(startupCtx context.Context, cfg config.Config, role Role, sta
 
 	maintenance := database
 	if enforced {
-		if role == RoleAPI {
-			if err := tenantdb.VerifyRuntimeRole(startupCtx, database); err != nil {
-				return nil, nil, err
-			}
-			maintenance, err = persistence.Open(cfg.MaintenanceDatabaseURL, pool)
-			if err != nil {
-				return nil, nil, err
-			}
-			stack.add(func() error { return closeDatabaseErr(maintenance) })
-			if err := tenantdb.VerifyMaintenanceRole(startupCtx, maintenance); err != nil {
-				return nil, nil, err
-			}
-			// Enforce tenant RLS per database operation (via short operation
-			// transactions or explicit InTx blocks) so requests never pin pooled
-			// connections and recall channels run concurrently.
-			tenantdb.InstallRequestTxCallbacks(database)
-		} else if err := tenantdb.VerifyMaintenanceRole(startupCtx, database); err != nil {
+		if err := tenantdb.VerifyRuntimeRole(startupCtx, database); err != nil {
 			return nil, nil, err
 		}
+		maintenance, err = persistence.Open(cfg.MaintenanceDatabaseURL, maintenancePoolOptions(pool, role))
+		if err != nil {
+			return nil, nil, err
+		}
+		stack.add(func() error { return closeDatabaseErr(maintenance) })
+		if err := tenantdb.VerifyMaintenanceRole(startupCtx, maintenance); err != nil {
+			return nil, nil, err
+		}
+		// Enforce tenant RLS per database operation (via short operation
+		// transactions or explicit InTx blocks) in both API and worker so
+		// neither process pins pooled connections and tenant isolation holds
+		// end-to-end across async tasks.
+		tenantdb.InstallRequestTxCallbacks(database)
 	}
 	return database, maintenance, nil
 }
 
 func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, cryptoProfile cryptoagile.Profile, sm2Signer *cryptoagile.SM2Signer, stack *closerStack) (*infraDeps, error) {
-	authorization, err := authz.NewService(authz.NewPostgresStores(database))
+	authorization, err := authz.NewService(authz.NewPostgresStoresWithMaintenance(database, maintenance))
 	if err != nil {
 		return nil, fmt.Errorf("initialize authorization: %w", err)
 	}
@@ -399,9 +419,10 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		s3Cipher = credentialCipher
 	}
 	objects, err := storage.NewS3WithSSE(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes, storage.SSEOptions{
-		Mode:     cfg.Compliance.S3SSEMode,
-		KMSKeyID: cfg.Compliance.S3SSEKMSKeyID,
-		Cipher:   s3Cipher,
+		Mode:                cfg.Compliance.S3SSEMode,
+		KMSKeyID:            cfg.Compliance.S3SSEKMSKeyID,
+		Cipher:              s3Cipher,
+		UseWorkloadIdentity: cfg.S3UseWorkloadIdentity,
 	})
 	if err != nil {
 		return nil, err
@@ -515,6 +536,7 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	if err != nil {
 		return nil, err
 	}
+	modelCatalog.SetMaintenanceDB(maintenance)
 	if pubsubClient != nil {
 		modelCatalog.SetBudgetStore(modelregistry.NewRedisBudgetStore(pubsubClient, ""))
 	}
@@ -562,7 +584,7 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		knowledgeKeywordSearcher: searchDeps.knowledge,
 		knowledgeIndexWriter:     searchDeps.knowledgeWriter,
 		openSearch:               searchDeps.openSearch,
-		indexManager:             vector.NewManager(database),
+		indexManager:             vector.NewManager(maintenance),
 		quotaResolver: tenantquota.NewResolver(database, tenantquota.Limits{
 			MaxDocuments:       int64(cfg.Limits.TenantMaxDocuments),
 			MaxStorageBytes:    cfg.Limits.TenantMaxStorageBytes,
@@ -626,6 +648,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	if err != nil {
 		return nil, fmt.Errorf("initialize legal hold: %w", err)
 	}
+	legalHoldService.SetMaintenanceDB(maintenance)
 	guardedObjects := legalhold.NewGuardedObjectStore(infra.objects, legalHoldService)
 
 	ingestionService := ingestion.NewServiceWithOptions(ingestion.ServiceOptions{
@@ -662,6 +685,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		Uploads: &uploadSupport,
 	})
 
+	ingestionService.SetMaintenanceDB(maintenance)
 	ingestionService.SetLegalHoldGuard(legalHoldIngestionAdapter{holds: legalHoldService})
 	ingestionService.SetDLPProcessor(NewDLPProcessor(infra.dlpService))
 	binding := knowledgebase.EmbeddingBinding{Model: infra.embedder.Name(), Dimension: infra.embedder.Dimension()}
@@ -686,6 +710,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		MaxFileBytes:             cfg.MaxFileBytes,
 		DefaultRequestsPerSecond: cfg.Connector.DefaultRatePerSecond,
 	}, 0)
+	dataSourceService.SetMaintenanceDB(maintenance)
 
 	embeddingMigrations, err := embeddingmigration.NewService(embeddingmigration.Options{
 		DB: database, Authz: infra.authorization, Models: infra.modelCatalog, EmbedderFactory: infra.embeddingResolver,
@@ -696,11 +721,12 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	if err != nil {
 		return nil, err
 	}
+	embeddingMigrations.SetMaintenanceDB(maintenance)
 	configHealthService := newConfigHealthService(cfg, database, infra)
 
 	// A knowledge-base binding selects a tenant provider; every other caller
 	// (projections, titles, the worker) keeps the deployment adapter.
-	projectionService, err := openProjectionService(cfg, recorder, database, infra)
+	projectionService, err := openProjectionService(cfg, recorder, database, maintenance, infra)
 	if err != nil {
 		return nil, err
 	}
@@ -737,7 +763,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	}
 	toolRuntime := toolruntime.New(database, toolRegistry, cfg.Chat.ToolsEnabled)
 	conversationService := conversation.NewService(conversation.Options{
-		Stores: conversation.NewPostgresStores(database), Authz: infra.authorization, Retrieval: retrievalService, Chat: infra.routedChatter, Models: infra.modelCatalog,
+		Stores: conversation.NewPostgresStoresWithMaintenance(database, maintenance), Authz: infra.authorization, Retrieval: retrievalService, Chat: infra.routedChatter, Models: infra.modelCatalog,
 		Prompts: infra.prompts, Timeout: time.Duration(cfg.Chat.TimeoutSec) * time.Second,
 		ChatRequestsPerDay: cfg.Limits.TenantChatRequestsPerDay,
 		QuotaResolver:      infra.quotaResolver,
@@ -765,6 +791,9 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		}
 	}
 
+	opsStore := ops.NewPostgresStore(database)
+	opsStore.SetMaintenanceDB(maintenance)
+
 	return &Application{
 		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
 		AccessReview: accessReviewService, LegalHold: legalHoldService, Compliance: infra.complianceService, DLP: infra.dlpService,
@@ -774,9 +803,9 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		Tasks: ingestion.NewTaskInspector(database, infra.publisher), Retrieval: retrievalService,
 		Conversation: conversationService, Models: infra.modelCatalog, Tools: toolRuntime,
 		Embedding: infra.embeddingResolver, Embeddings: embeddingMigrations, Quality: qualityService,
-		Presets: infra.presetResolver, Prompts: infra.prompts, Ops: ops.NewService(ops.NewPostgresStore(database)),
+		Presets: infra.presetResolver, Prompts: infra.prompts, Ops: ops.NewService(opsStore),
 		Tenant: tenant.NewService(database, infra.authorization, infra.quotaResolver), TenantConfig: tenantConfigService,
-		ConfigHealth: configHealthService, ConfigPreview: configPreviewService, Objects: infra.objects,
+		ConfigHealth: configHealthService, ConfigPreview: configPreviewService, Objects: infra.objects, GuardedObjects: guardedObjects,
 		Queue: infra.publisher, Docreader: infra.reader, Limiter: infra.limiter, Chatter: infra.routedChatter,
 		closers: stack,
 	}, nil
@@ -861,7 +890,7 @@ func mergeIndexReports(chunks vectorindex.CheckReport, variant vectorindex.Embed
 	return result
 }
 
-func openProjectionService(cfg config.Config, recorder metrics.Recorder, database *gorm.DB, infra *infraDeps) (*knowledgeprojection.Service, error) {
+func openProjectionService(cfg config.Config, recorder metrics.Recorder, database, maintenance *gorm.DB, infra *infraDeps) (*knowledgeprojection.Service, error) {
 	chatter := infra.routedChatter
 	if chatter == nil {
 		chatter = infra.chatter
@@ -877,21 +906,27 @@ func openProjectionService(cfg config.Config, recorder metrics.Recorder, databas
 	relationExtractor.SetCharBudget(cfg.Projection.RelationCharsPerCall)
 	var generationCache projectioncache.Cache
 	if cfg.Projection.IncrementalEnabled {
-		generationCache = pgprojectioncache.New(database)
+		pgCache := pgprojectioncache.New(database)
+		pgCache.SetMaintenanceDB(maintenance)
+		generationCache = pgCache
 	}
-	return knowledgeprojection.NewService(knowledgeprojection.Options{
+	relStore := pgrelationstore.New(database)
+	relStore.SetMaintenanceDB(maintenance)
+	svc := knowledgeprojection.NewService(knowledgeprojection.Options{
 		DB: database, Authz: infra.authorization, Embedder: infra.embedder, Resolver: infra.embeddingResolver,
 		Generator: wikiGenerator, Extractor: relationExtractor, Publisher: infra.publisher,
 		Timeout:      time.Duration(cfg.TaskTimeoutSeconds) * time.Second,
 		UnitTimeout:  time.Duration(cfg.Projection.UnitTimeoutSec) * time.Second,
 		UnitChunks:   cfg.Projection.UnitChunks,
-		Store:        pgrelationstore.New(database),
+		Store:        relStore,
 		Evidence:     evidencestore.New(database),
 		Cache:        generationCache,
 		Metrics:      recorder,
 		BatchQuiet:   time.Duration(cfg.Projection.BatchQuietSeconds) * time.Second,
 		BatchMaxWait: time.Duration(cfg.Projection.BatchMaxWaitSeconds) * time.Second,
-	}), nil
+	})
+	svc.SetMaintenanceDB(maintenance)
+	return svc, nil
 }
 
 func closeDatabaseErr(database *gorm.DB) error {

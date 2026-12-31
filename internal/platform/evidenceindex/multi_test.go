@@ -277,7 +277,20 @@ func TestMultiWriterIndexVersionDeletesSupersededVersions(t *testing.T) {
 		t.Fatalf("IndexChunks must not delete superseded versions prematurely, got %+v", sink.deleted)
 	}
 
-	// Publishing ver-2 via IndexVersion must index ver-2 and then delete superseded ver-1.
+	// While doc-1 still points at ver-1 (e.g. a concurrent rollback won), a stale
+	// IndexVersion(ver-2) must be a no-op and never delete the active ver-1.
+	if err := mw.IndexVersion(ctx, "ver-2"); err != nil {
+		t.Fatalf("stale IndexVersion ver-2: %v", err)
+	}
+	if len(sink.indexed) != 1 || len(sink.deleted) != 0 {
+		t.Fatalf("stale IndexVersion must not publish or delete active ver-1: indexed=%d deleted=%+v", len(sink.indexed), sink.deleted)
+	}
+
+	// Once StageIndex atomically flips documents.latest_version_id to ver-2,
+	// IndexVersion must publish ver-2 and then delete superseded ver-1.
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-1").Update("latest_version_id", "ver-2").Error; err != nil {
+		t.Fatalf("cut over latest_version_id to ver-2: %v", err)
+	}
 	if err := mw.IndexVersion(ctx, "ver-2"); err != nil {
 		t.Fatalf("IndexVersion ver-2: %v", err)
 	}

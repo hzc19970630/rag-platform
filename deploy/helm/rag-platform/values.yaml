@@ -260,7 +260,7 @@ app:
   tablehouse:
     enabled: true
     s3Prefix: "tablehouse"
-    memoryMb: 1024
+    memoryMb: 512
     queryTimeoutSeconds: 10
     maxConcurrency: 2
     rowGroupRows: 100000
@@ -666,6 +666,9 @@ networkPolicy:
   # Allow api and worker outbound egress (DB/Valkey/S3/IdP/LLM).
   # NOTE: docreader ALWAYS denies all egress regardless of this setting.
   allowExternalEgress: true
+  # Opt-in: allow egress to 169.254.169.254/32 when app.s3.useWorkloadIdentity=true
+  # on GCP GKE Workload Identity or Azure Managed Identity (keep false for AWS IRSA).
+  allowImdsForWorkloadIdentity: false
   # Optional explicit CIDR rules for external PostgreSQL/Valkey/S3 when tightening egress.
   tablehouseExternalEgressCidrs: []
   # Configurable TCP ports for tablehouse external S3/object-storage egress.

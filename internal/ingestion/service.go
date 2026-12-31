@@ -24,6 +24,7 @@ import (
 
 type Service struct {
 	db            *gorm.DB
+	maintenanceDB *gorm.DB
 	authz         *authz.Service
 	objects       ObjectStore
 	publisher     TaskPublisher
@@ -48,6 +49,21 @@ type Service struct {
 	ocr           OCRTranscriber
 	legalHold     LegalHoldGuard
 	dlp           DLPProcessor
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
+// retention, reconcile, and upload-session sweeps while per-tenant work stays on db.
+func (s *Service) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Service) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 // LegalHoldMatch identifies the active hold blocking a deletion or purge.

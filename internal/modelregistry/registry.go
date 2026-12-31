@@ -123,6 +123,7 @@ type Options struct {
 // Registry is safe for concurrent use by the API and worker processes.
 type Registry struct {
 	db                    *gorm.DB
+	maintenanceDB         *gorm.DB
 	deploymentVisionModel string
 	offlineOCRMode        string
 	offlineOCREngine      string
@@ -146,6 +147,21 @@ type Registry struct {
 	budgetReservations map[string][]budgetReservation
 	budgetStore        BudgetReservationStore
 	knownTables        sync.Map
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
+// usage-event retention purges.
+func (r *Registry) SetMaintenanceDB(db *gorm.DB) {
+	if r != nil {
+		r.maintenanceDB = db
+	}
+}
+
+func (r *Registry) maintDB() *gorm.DB {
+	if r != nil && r.maintenanceDB != nil {
+		return r.maintenanceDB
+	}
+	return r.db
 }
 
 type probeCall struct {

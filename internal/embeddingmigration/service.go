@@ -106,6 +106,7 @@ type Options struct {
 
 type Service struct {
 	db              *gorm.DB
+	maintenanceDB   *gorm.DB
 	authz           Authorizer
 	models          ModelCatalog
 	embedderFactory EmbedderFactory
@@ -116,6 +117,21 @@ type Service struct {
 	indexMu         sync.Mutex
 	dimLocks        map[int]*sync.Mutex
 	lastAttempt     atomic.Int64
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
+// stalled-migration reconciliation.
+func (s *Service) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Service) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 func (s *Service) dimensionMutex(dimension int) *sync.Mutex {
@@ -402,7 +418,7 @@ func (s *Service) ReconcileStalled(ctx context.Context, staleAfter time.Duration
 	}
 	cutoff := time.Now().Add(-staleAfter)
 	var stalled []models.EmbeddingMigration
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "embedding migration reconcile: re-enqueue stalled jobs across tenants").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "embedding migration reconcile: re-enqueue stalled jobs across tenants").
 		Where("status IN ? AND updated_at <= ?", []string{StatusPending, StatusBuilding, StatusReembedding, StatusVerifying}, cutoff).
 		Order("updated_at ASC").
 		Find(&stalled).Error; err != nil {

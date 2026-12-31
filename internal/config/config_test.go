@@ -235,6 +235,28 @@ func TestValidateEnforceRequiresSplitRoles(t *testing.T) {
 	if err := with("MAINTENANCE_DATABASE_URL", maintenance).Validate("worker"); err != nil {
 		t.Fatalf("expected enforce worker config to pass, got %v", err)
 	}
+	// P0-4: S3_USE_WORKLOAD_IDENTITY=true allows production api/worker without static S3 keys.
+	irsaEnv := productionAPIEnv()
+	delete(irsaEnv, "S3_ACCESS_KEY")
+	delete(irsaEnv, "S3_SECRET_KEY")
+	irsaEnv["S3_ENDPOINT"] = "s3.us-east-1.amazonaws.com"
+	irsaEnv["S3_USE_WORKLOAD_IDENTITY"] = "true"
+	irsaCfg := LoadFrom(lookupFrom(irsaEnv))
+	if !irsaCfg.S3UseWorkloadIdentity || irsaCfg.S3AccessKey != "" || irsaCfg.S3SecretKey != "" {
+		t.Fatalf("expected workload identity to omit static defaults, got wi=%v ak=%q sk=%q", irsaCfg.S3UseWorkloadIdentity, irsaCfg.S3AccessKey, irsaCfg.S3SecretKey)
+	}
+	if err := irsaCfg.Validate("api"); err != nil {
+		t.Fatalf("expected workload-identity production api config to pass, got %v", err)
+	}
+	if err := irsaCfg.Validate("worker"); err != nil {
+		t.Fatalf("expected workload-identity production worker config to pass, got %v", err)
+	}
+	// Migrate component must reject invalid SEARCH_BACKEND typos instead of silently skipping BM25.
+	badMigrate := with("ADMIN_DATABASE_URL", "postgres://rag_platform:owner@localhost:5432/rag")
+	badMigrate.Search.Backend = "parade_db"
+	if err := badMigrate.Validate("migrate"); err == nil {
+		t.Fatal("expected invalid SEARCH_BACKEND typo to fail migrate validation")
+	}
 	sameRole := with("MAINTENANCE_DATABASE_URL", "postgres://rag_app:maintenance@localhost:5432/rag")
 	if err := sameRole.Validate("api"); err == nil || !strings.Contains(err.Error(), "different role") {
 		t.Fatalf("expected the maintenance role to differ from rag_app, got %v", err)
@@ -1411,5 +1433,30 @@ func TestProjectionConfigValidationAndComponentChecks(t *testing.T) {
 	badWorkerLDAP["LDAP_START_TLS"] = "true"
 	if err := LoadFrom(lookupFrom(badWorkerLDAP)).Validate("worker"); err != nil {
 		t.Fatalf("worker with valid StartTLS LDAP config rejected: %v", err)
+	}
+
+	// migrate validates SEARCH_BACKEND without requiring OPENSEARCH_ENDPOINTS.
+	osMigrateEnv := map[string]string{
+		"DATABASE_URL":   "postgres://user:pass@localhost:5432/rag",
+		"SEARCH_BACKEND": "opensearch",
+	}
+	if err := LoadFrom(lookupFrom(osMigrateEnv)).Validate("migrate"); err != nil {
+		t.Fatalf("migrate with SEARCH_BACKEND=opensearch without endpoints should succeed: %v", err)
+	}
+
+	// Explicit S3_USE_WORKLOAD_IDENTITY=false is not overridden by AWS_ROLE_ARN,
+	// whereas AWS_CONTAINER_CREDENTIALS_RELATIVE_URI auto-enables it when unset.
+	explicitFalse := map[string]string{
+		"S3_USE_WORKLOAD_IDENTITY": "false",
+		"AWS_ROLE_ARN":             "arn:aws:iam::123456789012:role/test",
+	}
+	if cfg := LoadFrom(lookupFrom(explicitFalse)); cfg.S3UseWorkloadIdentity {
+		t.Fatalf("explicit S3_USE_WORKLOAD_IDENTITY=false was overridden by AWS_ROLE_ARN")
+	}
+	ecsAuto := map[string]string{
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/abc",
+	}
+	if cfg := LoadFrom(lookupFrom(ecsAuto)); !cfg.S3UseWorkloadIdentity {
+		t.Fatalf("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI did not auto-enable S3UseWorkloadIdentity")
 	}
 }

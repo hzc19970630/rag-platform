@@ -133,6 +133,7 @@ func TestClaimInboxNeverClaimsSucceeded(t *testing.T) {
 	for name, leaseUntil := range cases {
 		t.Run(name, func(t *testing.T) {
 			db := newTestDB(t)
+			seedLeaseRun(t, db, "run")
 			task := leaseTask("run:parse")
 			now := time.Now()
 			if err := db.Create(&models.TaskInbox{
@@ -156,6 +157,7 @@ func TestClaimInboxClaimsReopenedRow(t *testing.T) {
 	for _, status := range []string{inboxFailed, StagePending} {
 		t.Run(status, func(t *testing.T) {
 			db := newTestDB(t)
+			seedLeaseRun(t, db, "run")
 			task := leaseTask("run:parse")
 			now := time.Now()
 			if err := db.Create(&models.TaskInbox{

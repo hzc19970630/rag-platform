@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
-	"time"
+	"gorm.io/gorm"
 )
 
 // MaintenanceManager owns one slice of the datasource use cases and shares the
@@ -22,7 +24,7 @@ func (s *MaintenanceManager) ScheduleDue(ctx context.Context, limit int) (int, e
 	}
 	now := time.Now()
 	var connectors []models.Connector
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "connector scheduler: list due connectors across tenants").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "connector scheduler: list due connectors across tenants").
 		Where("enabled = TRUE AND next_sync_at IS NOT NULL AND next_sync_at <= ?", now).
 		Order("next_sync_at").Limit(limit).Find(&connectors).Error; err != nil {
 		return 0, fmt.Errorf("list due connectors: %w", err)
@@ -30,7 +32,8 @@ func (s *MaintenanceManager) ScheduleDue(ctx context.Context, limit int) (int, e
 	triggered := 0
 	var firstErr error
 	for _, connector := range connectors {
-		_, err := s.createRun(ctx, connector, ModeScheduled, "", "{}", "scheduler")
+		tenantCtx := tenantdb.WithTenant(ctx, connector.TenantID)
+		_, err := s.createRun(tenantCtx, connector, ModeScheduled, "", "{}", "scheduler")
 		if err != nil && !errors.Is(err, apperror.ErrConflict) {
 			if firstErr == nil {
 				firstErr = err
@@ -45,8 +48,10 @@ func (s *MaintenanceManager) ScheduleDue(ctx context.Context, limit int) (int, e
 			value := now.Add(time.Duration(connector.SyncIntervalSeconds) * time.Second)
 			next = &value
 		}
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), connector.TenantID).Model(&models.Connector{}).Where("id = ?", connector.ID).
-			Updates(map[string]any{"next_sync_at": next, "updated_at": now}).Error; err != nil && firstErr == nil {
+		if err := tenantdb.InTx(tenantCtx, s.db, connector.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, connector.TenantID).Model(&models.Connector{}).Where("id = ?", connector.ID).
+				Updates(map[string]any{"next_sync_at": next, "updated_at": now}).Error
+		}); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("reschedule connector %s: %w", connector.ID, err)
 		}
 	}
@@ -59,21 +64,21 @@ func (s *MaintenanceManager) ScheduleDue(ctx context.Context, limit int) (int, e
 // receive the full 1-hour retry grace window instead of the 5-minute
 // crashed-worker threshold.
 func (s *MaintenanceManager) ExpireStaleRuns(ctx context.Context, now time.Time) (int, error) {
-	result := tenantdb.Unscoped(s.db.WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
+	result := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
 		Where("status = ? AND lease_until IS NOT NULL AND lease_until < ?", StatusRunning, now.Add(-5*time.Minute)).
 		Updates(map[string]any{"status": StatusFailed, "error_summary": "worker lease expired", "finished_at": &now, "updated_at": now})
 	if result.Error != nil {
 		return 0, fmt.Errorf("expire stale sync runs: %w", result.Error)
 	}
 	expired := int(result.RowsAffected)
-	staleRetrying := tenantdb.Unscoped(s.db.WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
+	staleRetrying := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
 		Where("status = ? AND lease_until IS NULL AND updated_at < ?", StatusRunning, now.Add(-time.Hour)).
 		Updates(map[string]any{"status": StatusFailed, "error_summary": "sync retry timed out", "finished_at": &now, "updated_at": now})
 	if staleRetrying.Error != nil {
 		return expired, fmt.Errorf("expire stale retrying sync runs: %w", staleRetrying.Error)
 	}
 	expired += int(staleRetrying.RowsAffected)
-	stalePending := tenantdb.Unscoped(s.db.WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
+	stalePending := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
 		Where("status = ? AND created_at < ?", StatusPending, now.Add(-time.Hour)).
 		Updates(map[string]any{"status": StatusFailed, "error_summary": "sync dispatch timed out", "finished_at": &now, "updated_at": now})
 	if stalePending.Error != nil {
@@ -93,7 +98,9 @@ func (s *MaintenanceManager) FailRun(ctx context.Context, task SyncTask, cause e
 		message = truncate("sync worker exhausted retries: "+cause.Error(), 2000)
 	}
 	now := time.Now()
-	return tenantdb.MustScoped(s.db.WithContext(ctx), task.TenantID).Model(&models.SyncRun{}).
-		Where("id = ? AND status IN ?", task.SyncRunID, []string{StatusPending, StatusRunning}).
-		Updates(map[string]any{"status": StatusFailed, "error_summary": message, "finished_at": &now, "updated_at": now}).Error
+	return tenantdb.InTx(ctx, s.db, task.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, task.TenantID).Model(&models.SyncRun{}).
+			Where("id = ? AND status IN ?", task.SyncRunID, []string{StatusPending, StatusRunning}).
+			Updates(map[string]any{"status": StatusFailed, "error_summary": message, "finished_at": &now, "updated_at": now}).Error
+	})
 }

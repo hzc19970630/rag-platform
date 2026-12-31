@@ -224,8 +224,48 @@ func (s *Service) restartDeletionCancelledPipeline(ctx context.Context, principa
 
 func cancelOtherPipelines(tx *gorm.DB, tenantID, documentID, keepVersionID string) error {
 	now := time.Now()
-	return tenantdb.MustScoped(tx, tenantID).Model(&models.PipelineRun{}).Where("document_id = ? AND document_version_id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
-		Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by another version", "updated_at": now}).Error
+	var cancelledPipelines []models.PipelineRun
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.PipelineRun{}).
+		Select("id, document_version_id").
+		Where("document_id = ? AND document_version_id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Find(&cancelledPipelines).Error; err != nil {
+		return err
+	}
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.PipelineRun{}).
+		Where("document_id = ? AND document_version_id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by another version", "updated_at": now}).Error; err != nil {
+		return err
+	}
+	var cancelledVersionIDs []string
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Pluck("id", &cancelledVersionIDs).Error; err != nil {
+		return err
+	}
+	// Also cancel any in-flight non-ready shadow candidate DocumentVersion rows,
+	// their StageRuns, pending OutboxEvents, and intermediate Chunks (leaving any
+	// already-live EVIDENCE_READY version intact until StageIndex cutover).
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND id <> ? AND status NOT IN ?", documentID, keepVersionID, []string{StatusEvidenceReady, StatusCancelled, StatusFailed}).
+		Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by another version", "updated_at": now}).Error; err != nil {
+		return err
+	}
+	for _, pipe := range cancelledPipelines {
+		if err := cancelStages(tx, pipe.ID, "superseded"); err != nil {
+			return err
+		}
+	}
+	if len(cancelledVersionIDs) > 0 {
+		if err := cancelPendingOutbox(tx, tenantID, cancelledVersionIDs); err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Chunk{}).
+			Where("document_version_id IN ? AND status <> ?", cancelledVersionIDs, StatusStale).
+			Update("status", StatusStale).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // restartTargetStage is the first stage that never succeeded. A missing stage

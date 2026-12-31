@@ -527,7 +527,8 @@ func (w *PipelineWorker) replaceAndIndexVersionChunks(ctx context.Context, versi
 		if err := insertChunks(tx, version, rows, time.Now()); err != nil {
 			return err
 		}
-		if err := tx.Model(&models.Document{}).Where("id = ?", version.DocumentID).
+		if err := tx.Model(&models.Document{}).
+			Where("id = ? AND (latest_version_id = ? OR status <> ?)", version.DocumentID, version.ID, StatusEvidenceReady).
 			Update("index_mode", indexMode).Error; err != nil {
 			return err
 		}

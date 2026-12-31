@@ -65,16 +65,17 @@ type Config struct {
 	S3Endpoint                string
 	// S3PublicEndpoint is the browser-reachable storage host used only to sign
 	// upload part URLs. Empty means uploads flow through the API (proxy mode).
-	S3PublicEndpoint    string
-	S3Region            string
-	S3Bucket            string
-	S3AccessKey         string
-	S3SecretKey         string
-	S3UseTLS            bool
-	S3ForcePathStyle    bool
-	MaxFileBytes        int64
-	StreamChunkBytes    int64
-	ParseTimeoutSeconds int
+	S3PublicEndpoint      string
+	S3Region              string
+	S3Bucket              string
+	S3AccessKey           string
+	S3SecretKey           string
+	S3UseTLS              bool
+	S3ForcePathStyle      bool
+	S3UseWorkloadIdentity bool
+	MaxFileBytes          int64
+	StreamChunkBytes      int64
+	ParseTimeoutSeconds   int
 	// Embedding chunk budgets guard large tables before they consume provider
 	// quota. Warning only by default; a positive hard limit fails the document.
 	EmbeddingChunkWarningThreshold int
@@ -189,6 +190,27 @@ func LoadFrom(lookup Lookup) Config {
 	reader := &envReader{lookup: lookup}
 	retrievalConfigFileRaw, retrievalConfigFileSet := lookup("RETRIEVAL_CONFIG_FILE")
 	retrievalConfigFileExplicit := retrievalConfigFileSet && strings.TrimSpace(retrievalConfigFileRaw) != ""
+	rawS3WI, explicitS3WI := lookup("S3_USE_WORKLOAD_IDENTITY")
+	s3UseWorkloadIdentity := reader.boolean("S3_USE_WORKLOAD_IDENTITY", false)
+	explicitS3Access := strings.TrimSpace(value(lookup, "S3_ACCESS_KEY", value(lookup, "MINIO_ROOT_USER", "")))
+	explicitS3Secret := strings.TrimSpace(value(lookup, "S3_SECRET_KEY", value(lookup, "MINIO_ROOT_PASSWORD", "")))
+	hasAWSStaticEnv := strings.TrimSpace(value(lookup, "AWS_ACCESS_KEY_ID", "")) != "" &&
+		strings.TrimSpace(value(lookup, "AWS_SECRET_ACCESS_KEY", "")) != ""
+	if (!explicitS3WI || strings.TrimSpace(rawS3WI) == "") && !s3UseWorkloadIdentity && explicitS3Access == "" && explicitS3Secret == "" &&
+		(strings.TrimSpace(value(lookup, "AWS_WEB_IDENTITY_TOKEN_FILE", "")) != "" ||
+			strings.TrimSpace(value(lookup, "AWS_ROLE_ARN", "")) != "" ||
+			strings.TrimSpace(value(lookup, "AWS_CONTAINER_CREDENTIALS_FULL_URI", "")) != "" ||
+			strings.TrimSpace(value(lookup, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")) != "" ||
+			hasAWSStaticEnv) {
+		s3UseWorkloadIdentity = true
+	}
+	s3AccessKey := explicitS3Access
+	s3SecretKey := explicitS3Secret
+	if !s3UseWorkloadIdentity && explicitS3Access == "" && explicitS3Secret == "" {
+		s3AccessKey = "rag-local"
+		s3SecretKey = "change-me-local-only"
+	}
+
 	cfg := Config{
 		APIAddr:              value(lookup, "API_ADDR", ":8080"),
 		MetricsAddr:          value(lookup, "METRICS_ADDR", ""),
@@ -342,10 +364,11 @@ func LoadFrom(lookup Lookup) Config {
 		S3PublicEndpoint:               strings.TrimSpace(value(lookup, "S3_PUBLIC_ENDPOINT", "")),
 		S3Region:                       value(lookup, "S3_REGION", "us-east-1"),
 		S3Bucket:                       value(lookup, "S3_BUCKET", "rag-platform-local"),
-		S3AccessKey:                    value(lookup, "S3_ACCESS_KEY", value(lookup, "MINIO_ROOT_USER", "rag-local")),
-		S3SecretKey:                    value(lookup, "S3_SECRET_KEY", value(lookup, "MINIO_ROOT_PASSWORD", "change-me-local-only")),
+		S3AccessKey:                    s3AccessKey,
+		S3SecretKey:                    s3SecretKey,
 		S3UseTLS:                       reader.boolean("S3_USE_TLS", false),
 		S3ForcePathStyle:               reader.boolean("S3_FORCE_PATH_STYLE", false),
+		S3UseWorkloadIdentity:          s3UseWorkloadIdentity,
 		MaxFileBytes:                   reader.positive("DOCREADER_MAX_FILE_MB", 150) * 1024 * 1024,
 		StreamChunkBytes:               reader.positive("DOCREADER_STREAM_CHUNK_KB", 2048) * 1024,
 		ParseTimeoutSeconds:            int(reader.positive("DOCREADER_PARSE_TIMEOUT_SECONDS", 300)),
@@ -578,12 +601,20 @@ func (c Config) validateComponentRequired(component string) error {
 	case "api":
 		required = map[string]string{
 			"API_ADDR": c.APIAddr, "DATABASE_URL": c.DatabaseURL, "DOCREADER_GRPC_ADDR": c.DocreaderAddr,
-			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket, "S3_ACCESS_KEY": c.S3AccessKey, "S3_SECRET_KEY": c.S3SecretKey,
+			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket,
+		}
+		if !c.S3UseWorkloadIdentity {
+			required["S3_ACCESS_KEY"] = c.S3AccessKey
+			required["S3_SECRET_KEY"] = c.S3SecretKey
 		}
 	case "worker":
 		required = map[string]string{
 			"DATABASE_URL": c.DatabaseURL, "DOCREADER_GRPC_ADDR": c.DocreaderAddr,
-			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket, "S3_ACCESS_KEY": c.S3AccessKey, "S3_SECRET_KEY": c.S3SecretKey,
+			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket,
+		}
+		if !c.S3UseWorkloadIdentity {
+			required["S3_ACCESS_KEY"] = c.S3AccessKey
+			required["S3_SECRET_KEY"] = c.S3SecretKey
 		}
 	case "migrate", "seed", "embedctl", "adminctl":
 		required = map[string]string{"DATABASE_URL": c.DatabaseURL}
@@ -603,10 +634,10 @@ func (c Config) validateProductionCredentials(component string) error {
 		return nil
 	}
 	if component == "api" || component == "worker" {
-		if isRepositoryDefaultSecret(c.S3AccessKey) {
+		if (!c.S3UseWorkloadIdentity || strings.TrimSpace(c.S3AccessKey) != "") && isRepositoryDefaultSecret(c.S3AccessKey) {
 			return fmt.Errorf("S3_ACCESS_KEY must not use a repository default value in production")
 		}
-		if isRepositoryDefaultSecret(c.S3SecretKey) {
+		if (!c.S3UseWorkloadIdentity || strings.TrimSpace(c.S3SecretKey) != "") && isRepositoryDefaultSecret(c.S3SecretKey) {
 			return fmt.Errorf("S3_SECRET_KEY must not use a repository default value in production")
 		}
 		if strings.TrimSpace(c.Connector.EncryptionKey) != "" && isRepositoryDefaultSecret(c.Connector.EncryptionKey) {
@@ -793,6 +824,8 @@ func (c Config) validateComponentSubsystems(component string) error {
 			}
 		}
 		return c.validateSharedRuntimePolicies(false)
+	case "migrate":
+		return c.Search.ValidateBackend()
 	case "embedctl":
 		return c.Embedding.Validate(c.AppEnv)
 	case "adminctl":

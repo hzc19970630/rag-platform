@@ -33,37 +33,38 @@ const localChatName = "local-extractive"
 const terminalPersistTimeout = 15 * time.Second
 
 type Service struct {
-	sessions        SessionStore
-	events          EventStore
-	messages        MessageStore
-	jobs            AnswerJobStore
-	authz           *authz.Service
-	retrieval       *retrieval.Service
-	chat            Chatter
-	models          ChatModelResolver
-	metrics         metrics.Recorder
-	prompts         *prompts.Registry
-	timeout         time.Duration
-	dailyCap        int
-	quotas          QuotaResolver
-	historyTurn     int
-	historyMax      int
-	answers         AnswerPublisher
-	async           bool
-	leaseTTL        time.Duration
-	tools           ToolRuntime
-	tableFallback   TableFallback
-	toolRounds      int
-	toolCalls       int
-	toolTimeout     time.Duration
-	dlp             DLPGuard
-	cancelMu        sync.Mutex
-	activeCancels   map[string][]*activeCancelEntry
-	cancelSeq       atomic.Uint64
-	cancelNotifier  CancelNotifier
-	cancelClient    redis.UniversalClient
-	cancelSubCancel context.CancelFunc
-	cancelSubDone   chan struct{}
+	sessions          SessionStore
+	events            EventStore
+	messages          MessageStore
+	jobs              AnswerJobStore
+	authz             *authz.Service
+	retrieval         *retrieval.Service
+	chat              Chatter
+	models            ChatModelResolver
+	metrics           metrics.Recorder
+	prompts           *prompts.Registry
+	timeout           time.Duration
+	dailyCap          int
+	quotas            QuotaResolver
+	historyTurn       int
+	historyMax        int
+	answers           AnswerPublisher
+	async             bool
+	leaseTTL          time.Duration
+	tools             ToolRuntime
+	tableFallback     TableFallback
+	toolRounds        int
+	toolCalls         int
+	toolTimeout       time.Duration
+	dlp               DLPGuard
+	cancelMu          sync.Mutex
+	activeCancels     map[string][]*activeCancelEntry
+	cancelSeq         atomic.Uint64
+	cancelNotifier    CancelNotifier
+	cancelClient      redis.UniversalClient
+	cancelLifecycleMu sync.Mutex
+	cancelSubCancel   context.CancelFunc
+	cancelSubDone     chan struct{}
 }
 
 // DLPGuard optionally applies tenant/KB PII masking or blocking on chat

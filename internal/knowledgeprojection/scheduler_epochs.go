@@ -10,6 +10,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
+	"gorm.io/gorm"
 )
 
 // SchedulePendingChanges turns accumulated evidence changes into one batch run
@@ -68,7 +69,7 @@ func (s *Service) SchedulePendingChanges(ctx context.Context, limit int) (int, e
 	}
 
 	for page := 0; page < maxPages && processed < limit; page++ {
-		query := tenantdb.Unscoped(s.db.WithContext(ctx), "projection batch scheduler: pending epochs across tenants").
+		query := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "projection batch scheduler: pending epochs across tenants").
 			Table("knowledge_projection_states s").
 			Select("s.*, kb.indexing_strategy").
 			Joins("JOIN knowledge_bases kb ON kb.tenant_id = s.tenant_id AND kb.id = s.knowledge_base_id").
@@ -105,10 +106,11 @@ func (s *Service) SchedulePendingChanges(ctx context.Context, limit int) (int, e
 			if !needsWiki && !needsGraph {
 				continue
 			}
+			tenantCtx := tenantdb.WithTenant(ctx, row.TenantID)
 			if row.LastChangeAt != nil {
 				elapsed := now.Sub(*row.LastChangeAt)
 				maxElapsed := elapsed
-				if firstAt, ok := s.firstPendingChangeAt(ctx, row.TenantID, row.KnowledgeBaseID); ok {
+				if firstAt, ok := s.firstPendingChangeAt(tenantCtx, row.TenantID, row.KnowledgeBaseID); ok {
 					if wait := now.Sub(firstAt); wait > maxElapsed {
 						maxElapsed = wait
 					}
@@ -118,17 +120,19 @@ func (s *Service) SchedulePendingChanges(ctx context.Context, limit int) (int, e
 				}
 			}
 			var knowledgeBase models.KnowledgeBase
-			if err := tenantdb.MustScoped(s.db.WithContext(ctx), row.TenantID).
-				Where("id = ?", row.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
+			if err := tenantdb.InTx(tenantCtx, s.db, row.TenantID, func(tx *gorm.DB) error {
+				return tenantdb.MustScoped(tx, row.TenantID).
+					Where("id = ?", row.KnowledgeBaseID).First(&knowledgeBase).Error
+			}); err != nil {
 				continue
 			}
-			packages, err := s.loadCurrentPackageMeta(ctx, row.TenantID, row.KnowledgeBaseID)
+			packages, err := s.loadCurrentPackageMeta(tenantCtx, row.TenantID, row.KnowledgeBaseID)
 			if err != nil || len(packages) == 0 {
 				continue
 			}
 			processed++
 			if needsWiki {
-				created, err := s.scheduleProjection(ctx, knowledgeBase, packages, ProjectionTypeWiki, s.generator.PromptVersion(), s.generator.Model(), true)
+				created, err := s.scheduleProjection(tenantCtx, knowledgeBase, packages, ProjectionTypeWiki, s.generator.PromptVersion(), s.generator.Model(), true)
 				if err != nil {
 					return started, err
 				}
@@ -138,7 +142,7 @@ func (s *Service) SchedulePendingChanges(ctx context.Context, limit int) (int, e
 				}
 			}
 			if needsGraph {
-				created, err := s.scheduleProjection(ctx, knowledgeBase, packages, ProjectionTypeRelation, s.relation.PromptVersion(), s.relation.Model(), true)
+				created, err := s.scheduleProjection(tenantCtx, knowledgeBase, packages, ProjectionTypeRelation, s.relation.PromptVersion(), s.relation.Model(), true)
 				if err != nil {
 					return started, err
 				}
@@ -159,13 +163,15 @@ func (s *Service) firstPendingChangeAt(ctx context.Context, tenantID, knowledgeB
 	var row struct {
 		CreatedAt time.Time
 	}
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-		Model(&models.ProjectionChange{}).
-		Select("created_at").
-		Where("knowledge_base_id = ? AND applied_at IS NULL", knowledgeBaseID).
-		Order("created_at ASC, epoch ASC").
-		Limit(1).
-		Scan(&row).Error; err != nil || row.CreatedAt.IsZero() {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).
+			Model(&models.ProjectionChange{}).
+			Select("created_at").
+			Where("knowledge_base_id = ? AND applied_at IS NULL", knowledgeBaseID).
+			Order("created_at ASC, epoch ASC").
+			Limit(1).
+			Scan(&row).Error
+	}); err != nil || row.CreatedAt.IsZero() {
 		return time.Time{}, false
 	}
 	return row.CreatedAt, true

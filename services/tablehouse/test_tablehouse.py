@@ -1104,6 +1104,116 @@ class TablehouseStatelessTests(unittest.TestCase):
         finally:
             worker.MAX_SHEET_ROWS = prev_max_rows
 
+    def test_p0_6_sandbox_blocks_const_cte_joins_correlated_subqueries_string_bombs_and_staging_env(self):
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["dept", "amount"],
+            "row_start": 2,
+            "rows": [["Eng", "100"], ["Sales", "200"]],
+            "parsed_rows": 2,
+            "sheet_done": True,
+        })
+        worker._finish_existing(self.target)
+
+        # 1. Constant-key CTE/derived-table joins, correlated subqueries, and
+        # string amplification bombs must be rejected.
+        for bad_sql in [
+            "WITH c1 AS (SELECT 'k' AS k, * FROM t), c2 AS (SELECT 'k' AS k, * FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            "WITH c1 AS (SELECT 'k' AS k, * FROM t), c2 AS (SELECT 'k' AS k, * FROM t) SELECT count(*) FROM c1 JOIN c2 USING (k)",
+            "SELECT count(*) FROM (SELECT 'k' AS k FROM t) s1 JOIN (SELECT 'k' AS k FROM t) s2 ON s1.k = s2.k",
+            "WITH c1 AS (SELECT 'k' AS k, dept FROM t), c2 AS (SELECT * FROM c1), c3 AS (SELECT * FROM c1) SELECT count(*) FROM c2 JOIN c3 ON c2.k = c3.k",
+            "WITH c1 AS (SELECT CASE WHEN dept = dept THEN 'k' ELSE 'k' END AS k FROM t), c2 AS (SELECT 'k' AS k FROM t) SELECT count(*) FROM c1 JOIN c2 ON c1.k = c2.k",
+            # 2. Correlated scalar, aliased-shadowing, and unqualified CTE outer subqueries must be rejected.
+            "SELECT (SELECT count(*) FROM t b WHERE b.dept >= a.dept) FROM t a",
+            "SELECT dept FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.dept = a.dept)",
+            "SELECT dept FROM t WHERE EXISTS (SELECT 1 FROM t AS b WHERE b.dept >= t.dept)",
+            "WITH c AS (SELECT dept AS d FROM t) SELECT dept FROM t WHERE EXISTS (SELECT 1 FROM c WHERE c.d >= dept)",
+            # 3. Exponential string amplification bombs (CTE, STAR, derived table, regexp_replace, repeated concat) must be rejected.
+            "SELECT replace(replace('xxxx', 'x', 'xxxxxxxx'), 'x', 'xxxxxxxx') FROM t",
+            "SELECT regexp_replace(dept, '(.*)', '\\1\\1') FROM t",
+            "SELECT regexp_replace(dept, '', '1234567890123456', 'g') FROM t",
+            "SELECT concat(dept, dept, dept, dept) FROM t",
+            "WITH c1 AS (SELECT concat(dept, dept) AS x FROM t), c2 AS (SELECT concat(x, x) AS y FROM c1) SELECT y FROM c2",
+            "WITH c1 AS (SELECT concat(dept, dept) AS x FROM t), p1 AS (SELECT * FROM c1), c2 AS (SELECT concat(x, x) AS y FROM p1) SELECT y FROM c2",
+            "SELECT concat(x, x) FROM (SELECT concat(dept, dept) AS x FROM t) s1",
+        ]:
+            with self.assertRaises(worker.RequestError, msg=f"sandbox must reject: {bad_sql}") as ctx:
+                worker._run_sql({**self.target, "sql": bad_sql})
+            self.assertEqual(ctx.exception.status, 400, bad_sql)
+
+        # Legitimate uncorrelated scalar & UNION subqueries and Go TableQA wide
+        # concat_ws / multi-filter numericSQL queries must succeed.
+        ok_sub = worker._run_sql({
+            **self.target,
+            "sql": "SELECT dept FROM t WHERE TRY_CAST(amount AS DOUBLE) = (SELECT MAX(TRY_CAST(amount AS DOUBLE)) FROM t)",
+        })
+        self.assertEqual(ok_sub["rows"], [["Sales"]])
+        ok_union = worker._run_sql({
+            **self.target,
+            "sql": "WITH d AS (SELECT dept FROM t) SELECT dept FROM t WHERE dept IN (SELECT d.dept FROM d UNION SELECT d.dept FROM d) ORDER BY dept",
+        })
+        self.assertEqual(ok_union["rows"], [["Eng"], ["Sales"]])
+        # Wide table (12 cols) + 8-token lookupColumnar concat_ws + numericSQL filters.
+        wide_target = {**self.target, "sheet": "WideSheet"}
+        wide_cols = [f"c{i}" for i in range(1, 13)]
+        worker._materialize_batch({
+            **wide_target,
+            "header": wide_cols,
+            "row_start": 2,
+            "rows": [["Eng", "100", "200", "300", "400", "Q1", "Alpha", "Beta", "Gamma", "Delta", "Note", "2026"]],
+            "parsed_rows": 1,
+            "sheet_done": True,
+        })
+        worker._finish_existing(wide_target)
+        cols_expr = ", ".join(f'"{c}"' for c in wide_cols)
+        concat_expr = f"LOWER(concat_ws(' ', {cols_expr}))"
+        tokens = ["eng", "q1", "alpha", "beta", "gamma", "delta", "note", "2026"]
+        where_parts = [f"{concat_expr} LIKE ?" for _ in tokens]
+        score_parts = [f"(CASE WHEN {concat_expr} LIKE ? THEN 1 ELSE 0 END)" for _ in tokens]
+        num_c2 = "TRY_CAST(NULLIF(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(CAST(\"c2\" AS VARCHAR)), '[^0-9.-]', '', 'g'), '^\\((.*)\\)$', '-\\1'), '') AS DOUBLE)"
+        num_c3 = "TRY_CAST(NULLIF(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(CAST(\"c3\" AS VARCHAR)), '[^0-9.-]', '', 'g'), '^\\((.*)\\)$', '-\\1'), '') AS DOUBLE)"
+        num_c4 = "TRY_CAST(NULLIF(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(CAST(\"c4\" AS VARCHAR)), '[^0-9.-]', '', 'g'), '^\\((.*)\\)$', '-\\1'), '') AS DOUBLE)"
+        num_c5 = "TRY_CAST(NULLIF(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(CAST(\"c5\" AS VARCHAR)), '[^0-9.-]', '', 'g'), '^\\((.*)\\)$', '-\\1'), '') AS DOUBLE)"
+        tableqa_sql = (
+            f'SELECT "c1", ("c1" || \' \' || "c6" || \' \' || "c7" || \' \' || "c8") AS label '
+            f'FROM t WHERE ({" OR ".join(where_parts)}) '
+            f"AND {num_c2} >= 50 AND {num_c3} >= 100 AND {num_c4} >= 150 AND {num_c5} >= 200 "
+            f'ORDER BY ({" + ".join(score_parts)}) DESC'
+        )
+        wide_res = worker._run_sql({
+            **wide_target,
+            "sql": tableqa_sql,
+            "params": [f"%{tok}%" for tok in tokens] * 2,
+        })
+        self.assertEqual(len(wide_res["rows"]), 1)
+        self.assertEqual(wide_res["rows"][0][0], "Eng")
+
+        # 4. Non-dev APP_ENV (staging/uat) fails closed without auth token and rejects default token.
+        prev_env, prev_token = worker.APP_ENV, worker.AUTH_TOKEN
+        try:
+            for env_name in ("staging", "uat", "preprod"):
+                worker.APP_ENV = env_name
+                worker.AUTH_TOKEN = ""
+                with self.assertRaises(SystemExit):
+                    worker._validate_startup_config()
+                st, _, _ = self._asgi_request(worker, "POST", "/query", body=b"{}")
+                self.assertEqual(st, 503, env_name)
+
+                worker.AUTH_TOKEN = "change-me-tablehouse-local-only"
+                with self.assertRaises(SystemExit):
+                    worker._validate_startup_config()
+                st_def, _, _ = self._asgi_request(
+                    worker, "POST", "/query", body=b"{}", headers={"Authorization": f"Bearer {worker.AUTH_TOKEN}"}
+                )
+                self.assertEqual(st_def, 503, env_name)
+
+            staging_s3 = worker._build_s3_kwargs({"APP_ENV": "staging", "S3_ENDPOINT": "https://s3.example.com"})
+            self.assertNotIn("access_key", staging_s3)
+        finally:
+            worker.APP_ENV = prev_env
+            worker.AUTH_TOKEN = prev_token
+
 
 if __name__ == "__main__":
     unittest.main()

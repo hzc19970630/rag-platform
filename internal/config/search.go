@@ -42,13 +42,23 @@ func (s SearchConfig) NormalizedBackend() string {
 	return backend
 }
 
+// ValidateBackend checks only SEARCH_BACKEND without requiring runtime
+// endpoint settings such as OPENSEARCH_ENDPOINTS. Used by cmd/migrate, which
+// only inspects SEARCH_BACKEND to decide whether to skip ParadeDB DDL.
+func (s SearchConfig) ValidateBackend() error {
+	if err := search.ValidateBackend(s.NormalizedBackend()); err != nil {
+		return fmt.Errorf("SEARCH_BACKEND: %w", err)
+	}
+	return nil
+}
+
 // Validate checks SEARCH_BACKEND and, when "opensearch" is active, validates
 // OPENSEARCH_ENDPOINTS, OPENSEARCH_INDEX_PREFIX, and OPENSEARCH_TIMEOUT_SECONDS.
 func (s SearchConfig) Validate() error {
-	backend := s.NormalizedBackend()
-	if err := search.ValidateBackend(backend); err != nil {
-		return fmt.Errorf("SEARCH_BACKEND: %w", err)
+	if err := s.ValidateBackend(); err != nil {
+		return err
 	}
+	backend := s.NormalizedBackend()
 	if backend != search.BackendOpenSearch {
 		if s.OpenSearchTimeoutSec < 0 {
 			return fmt.Errorf("OPENSEARCH_TIMEOUT_SECONDS must be a positive integer")

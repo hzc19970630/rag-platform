@@ -120,6 +120,14 @@ spec:
           port: {{ $port }}
         {{- end }}
     {{- end }}
+    {{- if and .Values.app.s3.useWorkloadIdentity .Values.networkPolicy.allowImdsForWorkloadIdentity }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
 {{- end }}
 ---
 # ---------------------------------------------------------------------------
@@ -240,6 +248,14 @@ spec:
               - fd00:ec2::254/128
         - namespaceSelector: {}
     {{- end }}
+    {{- if and .Values.app.s3.useWorkloadIdentity .Values.networkPolicy.allowImdsForWorkloadIdentity }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    {{- end }}
 ---
 # ---------------------------------------------------------------------------
 # 4. worker: ingress limited to Prometheus scrape and optional health probes;
@@ -350,6 +366,14 @@ spec:
             except:
               - fd00:ec2::254/128
         - namespaceSelector: {}
+    {{- end }}
+    {{- if and .Values.app.s3.useWorkloadIdentity .Values.networkPolicy.allowImdsForWorkloadIdentity }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
     {{- end }}
 {{- if .Values.web.enabled }}
 ---

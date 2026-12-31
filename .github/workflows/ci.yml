@@ -86,7 +86,31 @@ jobs:
       - name: Python SDK tests
         run: |
           python -m pip install -r sdk/python/requirements-dev.txt
-          cd sdk/python && PYTHONPATH=. pytest -q
+          python -m pip install --no-deps -e sdk/python
+          python -c "import rag_platform; from pathlib import Path; assert (Path(rag_platform.__file__).parent / 'py.typed').is_file()"
+          cd sdk/python && pytest -q
+      - name: Python services, connector plugins, and script tests
+        run: |
+          set -euo pipefail
+          trap 'rm -rf /tmp/venv-docreader /tmp/venv-tablehouse /tmp/docreader-gen' EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
+          python -m unittest discover -s examples/connector-plugins -p "test_*.py" -v
+          python -m unittest discover -s scripts -p "test_*.py" -v
+          python scripts/b7a_corpus_benchmark.py --self-test
+          python -m venv /tmp/venv-docreader
+          /tmp/venv-docreader/bin/pip install -q -r services/docreader/requirements.txt
+          mkdir -p /tmp/docreader-gen
+          /tmp/venv-docreader/bin/python -m grpc_tools.protoc \
+            -I contracts/proto/docreader/v1 \
+            --python_out=/tmp/docreader-gen \
+            --grpc_python_out=/tmp/docreader-gen \
+            contracts/proto/docreader/v1/docreader.proto
+          PYTHONPATH="/tmp/docreader-gen:$PWD/services/docreader" \
+            /tmp/venv-docreader/bin/python -m unittest discover -s services/docreader -p "test_*.py" -v
+          python -m venv /tmp/venv-tablehouse
+          /tmp/venv-tablehouse/bin/pip install -q -r services/tablehouse/requirements.txt
+          (cd services/tablehouse && /tmp/venv-tablehouse/bin/python -m unittest test_tablehouse.py -v)
       - name: MCP wrapper tests (npx / uvx)
         run: |
           CGO_ENABLED=0 go build -trimpath -o /tmp/rag-mcp-test ./cmd/mcp
@@ -133,6 +157,40 @@ jobs:
         env:
           TEST_POSTGRES_URL: postgres://rag_platform:change-me-local-only@localhost:5432/rag_platform?sslmode=disable
         run: go test -short ./tests/postgres/... -count=1
+      - name: Vanilla PostgreSQL (postgres_fts, no pg_search) empty-DB migration check
+        run: |
+          set -euo pipefail
+          PG_VANILLA_IMAGE="pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
+          CID="$(docker run -d --rm -p 127.0.0.1:5433:5432 \
+            -e POSTGRES_USER=rag_platform \
+            -e POSTGRES_PASSWORD=change-me-local-only \
+            -e POSTGRES_DB=rag_platform \
+            "$PG_VANILLA_IMAGE")"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for _ in $(seq 1 30); do
+            if docker exec "$CID" pg_isready -h 127.0.0.1 -p 5432 -U rag_platform -d rag_platform >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs "$CID" || true
+            echo "vanilla PostgreSQL container did not become ready on TCP 5432" >&2
+            exit 1
+          fi
+          DATABASE_URL="postgres://rag_platform:change-me-local-only@127.0.0.1:5433/rag_platform?sslmode=disable" \
+          ADMIN_DATABASE_URL="postgres://rag_platform:change-me-local-only@127.0.0.1:5433/rag_platform?sslmode=disable" \
+          SEARCH_BACKEND="postgres_fts" \
+          TENANT_RLS_MODE="enforce" \
+            go run ./cmd/migrate
+          docker exec "$CID" psql -U rag_platform -d rag_platform -tAc \
+            "SELECT count(*) FROM pg_extension WHERE extname = 'pg_search';" | grep -qx "0"
+          docker exec "$CID" psql -U rag_platform -d rag_platform -tAc \
+            "SELECT count(*) FROM pg_extension WHERE extname IN ('vector', 'pg_trgm');" | grep -qx "2"
+          docker exec "$CID" psql -U rag_platform -d rag_platform -tAc \
+            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relname = 'audit_chain_checkpoints' AND t.tgname = 'audit_chain_checkpoints_no_update' AND NOT t.tgisinternal;" | grep -qx "1"
       - name: M0 acceptance
         run: ./scripts/m0_acceptance.sh
       - name: M1 acceptance

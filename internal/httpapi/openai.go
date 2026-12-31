@@ -21,7 +21,10 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
 
-const openaiChatCompletionsFullPath = "/v1/chat/completions"
+const (
+	openaiChatCompletionsFullPath = "/v1/chat/completions"
+	defaultOpenAIRequestTimeout   = 5 * time.Minute
+)
 
 type openAIChatMessageWire struct {
 	Role    string          `json:"role"`
@@ -41,7 +44,7 @@ type openAIChatCompletionRequestWire struct {
 // RegisterOpenAIRoutes mounts OpenAI-compatible GET /v1/models and
 // POST /v1/chat/completions behind the standard authentication, rate-limit,
 // tenant-RLS, DLP, citation-validation, and audit boundaries.
-func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps OpenAIDeps, logger *slog.Logger) {
+func RegisterOpenAIRoutes(protected *gin.RouterGroup, cfg config.Config, deps OpenAIDeps, logger *slog.Logger) {
 	protected.GET("/models", func(c *gin.Context) {
 		if deps.KnowledgeBase == nil {
 			writeOpenAIError(c, apperror.ErrNotFound)
@@ -108,13 +111,27 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			return
 		}
 
+		askCtx := c.Request.Context()
+		var cancelAsk context.CancelFunc
+		if _, hasDeadline := askCtx.Deadline(); !hasDeadline {
+			timeout := defaultOpenAIRequestTimeout
+			if cfg.Chat.TimeoutSec > 0 {
+				candidate := time.Duration(cfg.Chat.TimeoutSec) * time.Second * 3
+				if candidate > timeout {
+					timeout = candidate
+				}
+			}
+			askCtx, cancelAsk = context.WithTimeout(askCtx, timeout)
+			defer cancelAsk()
+		}
+
 		principal := accessContext(c).Principal
 		createdSession := false
 		if sessionID == "" {
 			// Pass an empty title here so raw unscreened prompts are never persisted
 			// to conversations.title before Query DLP runs inside Conversation.Ask.
 			// touchConversation populates the title from the screened query on finish.
-			conv, err := deps.Conversation.CreateConversation(c.Request.Context(), principal, conversation.CreateConversationInput{
+			conv, err := deps.Conversation.CreateConversation(askCtx, principal, conversation.CreateConversationInput{
 				KnowledgeBaseID: kbID,
 				Title:           "",
 			})
@@ -135,8 +152,6 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			defer cancel()
 			_ = deps.Conversation.DeleteConversation(cleanCtx, principal, sessionID)
 		}
-
-		askCtx := c.Request.Context()
 
 		askInput := conversation.AskInput{
 			ConversationID:         sessionID,
@@ -186,46 +201,57 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 		if askInput.RequestID != "" {
 			stream.setRequestID(askInput.RequestID)
 		}
-		streamedDeltas := false
+		// Buffer provisional deltas in memory (up to maxBufferedDeltaBytes) until
+		// citation validation, mid-flight ACL re-checks, and output DLP succeed.
+		// OpenAI SSE clients have no revocation frame, so unvalidated text must
+		// never hit the wire. Start the SSE stream + heartbeat pings once
+		// pre-flight auth and query DLP pass (at EventStatus) so proxies stay alive.
+		const maxBufferedDeltaBytes = 1 << 20
+		var (
+			bufferedDeltas []string
+			bufferedBytes  int
+			bufferOverflow bool
+		)
 		emit := func(event conversation.Event) error {
 			if event.RequestID != "" {
 				stream.setRequestID(event.RequestID)
 			}
-			if event.Type != conversation.EventDelta {
+			switch event.Type {
+			case conversation.EventStatus:
+				return stream.ensureStarted()
+			case conversation.EventDelta:
+				chunk, _ := event.Data["delta"].(string)
+				if chunk != "" && !bufferOverflow {
+					if bufferedBytes+len(chunk) > maxBufferedDeltaBytes {
+						bufferOverflow = true
+						bufferedDeltas = nil
+					} else {
+						bufferedDeltas = append(bufferedDeltas, chunk)
+						bufferedBytes += len(chunk)
+					}
+				}
+				return nil
+			default:
 				return nil
 			}
-			chunk, _ := event.Data["delta"].(string)
-			if chunk == "" {
-				return nil
-			}
-			if err := stream.ensureStarted(); err != nil {
-				return err
-			}
-			streamedDeltas = true
-			return stream.emitDelta(chunk)
 		}
+
+		shouldCleanup := !persistSession
+		defer func() {
+			if shouldCleanup {
+				cleanupSession()
+			}
+		}()
 
 		result, err := deps.Conversation.Ask(askCtx, principal, askInput, emit)
 		if err != nil {
-			cleanupSession()
+			shouldCleanup = true
 			if !stream.isStarted() {
 				writeOpenAIError(c, err)
 				return
 			}
-			spec := classifyDomainError(err)
-			msg := spec.message
-			if msg == "" {
-				msg = "request failed"
-			}
-			_ = stream.emitDelta("\n\n" + msg)
-			_ = stream.finish(conversation.AnswerResult{
-				RequestID: askInput.RequestID,
-				Status:    conversation.AnswerFailed,
-			}, responseSessionID, includeCitations)
+			_ = stream.emitError(err)
 			return
-		}
-		if !persistSession {
-			cleanupSession()
 		}
 
 		if result.RequestID != "" {
@@ -234,14 +260,14 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 		if err := stream.ensureStarted(); err != nil {
 			return
 		}
-		if !streamedDeltas && result.Content != "" {
-			if err := stream.emitDelta(result.Content); err != nil {
-				return
+		if result.Status == conversation.AnswerCompleted && !bufferOverflow && len(bufferedDeltas) > 0 && deltasMatchContent(bufferedDeltas, bufferedBytes, result.Content) {
+			for _, chunk := range bufferedDeltas {
+				if err := stream.emitDelta(chunk); err != nil {
+					return
+				}
 			}
-		} else if streamedDeltas && result.Status != conversation.AnswerCompleted && result.Content != "" {
-			// When provisional deltas were emitted before citation validation
-			// or output DLP rejected the turn, append the authoritative refusal.
-			if err := stream.emitDelta("\n\n" + result.Content); err != nil {
+		} else if result.Content != "" {
+			if err := stream.emitDelta(result.Content); err != nil {
 				return
 			}
 		}
@@ -552,6 +578,46 @@ func (s *openAISSEStream) finish(result conversation.AnswerResult, sessionID str
 	return nil
 }
 
+func deltasMatchContent(deltas []string, totalBytes int, content string) bool {
+	if totalBytes != len(content) {
+		return false
+	}
+	offset := 0
+	for _, chunk := range deltas {
+		if !strings.HasPrefix(content[offset:], chunk) {
+			return false
+		}
+		offset += len(chunk)
+	}
+	return offset == len(content)
+}
+
+func (s *openAISSEStream) emitError(err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started {
+		return nil
+	}
+	if s.done != nil {
+		s.stopOnce.Do(func() {
+			close(s.done)
+		})
+	}
+	spec := classifyDomainError(err)
+	s.c.Set(errorCodeCtxKey, spec.code)
+	payload, marshalErr := json.Marshal(buildOpenAIErrorResponseFromSpec(spec, err))
+	if marshalErr != nil {
+		return marshalErr
+	}
+	if _, writeErr := fmt.Fprintf(s.c.Writer, "data: %s\n\ndata: [DONE]\n\n", payload); writeErr != nil {
+		return writeErr
+	}
+	if s.flusher != nil {
+		s.flusher.Flush()
+	}
+	return nil
+}
+
 func (s *openAISSEStream) writeChunkLocked(chunk contract.OpenAIChatCompletionChunk) error {
 	payload, err := json.Marshal(chunk)
 	if err != nil {
@@ -578,11 +644,7 @@ func writeOpenAIInvalidRequest(c *gin.Context, message, param string) {
 	})
 }
 
-func writeOpenAIError(c *gin.Context, err error) {
-	spec := classifyDomainError(err)
-	if spec.code == apperror.CodeRateLimited && c.Writer.Header().Get("Retry-After") == "" {
-		c.Header("Retry-After", "60")
-	}
+func buildOpenAIErrorResponseFromSpec(spec domainErrorSpec, err error) contract.OpenAIErrorResponse {
 	message := spec.message
 	if message == "" {
 		switch {
@@ -611,12 +673,20 @@ func writeOpenAIError(c *gin.Context, err error) {
 	case http.StatusGatewayTimeout:
 		errType = "timeout_error"
 	}
-	c.Set(errorCodeCtxKey, spec.code)
-	c.AbortWithStatusJSON(spec.status, contract.OpenAIErrorResponse{
+	return contract.OpenAIErrorResponse{
 		Error: contract.OpenAIErrorDetail{
 			Message: message,
 			Type:    errType,
 			Code:    spec.code,
 		},
-	})
+	}
+}
+
+func writeOpenAIError(c *gin.Context, err error) {
+	spec := classifyDomainError(err)
+	if spec.code == apperror.CodeRateLimited && c.Writer.Header().Get("Retry-After") == "" {
+		c.Header("Retry-After", "60")
+	}
+	c.Set(errorCodeCtxKey, spec.code)
+	c.AbortWithStatusJSON(spec.status, buildOpenAIErrorResponseFromSpec(spec, err))
 }

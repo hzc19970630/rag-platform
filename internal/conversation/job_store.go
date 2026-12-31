@@ -37,11 +37,25 @@ type AnswerJobStore interface {
 }
 
 type PostgresAnswerJobStore struct {
-	db *gorm.DB
+	db            *gorm.DB
+	maintenanceDB *gorm.DB
 }
 
 func NewPostgresAnswerJobStore(db *gorm.DB) *PostgresAnswerJobStore {
 	return &PostgresAnswerJobStore{db: db}
+}
+
+func (s *PostgresAnswerJobStore) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *PostgresAnswerJobStore) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 func (s *PostgresAnswerJobStore) CreateOrLoad(ctx context.Context, job models.AnswerJob) (models.AnswerJob, bool, error) {
@@ -146,6 +160,14 @@ func (s *PostgresAnswerJobStore) Exists(ctx context.Context, jobID, tenantID str
 
 func (s *PostgresAnswerJobStore) Load(ctx context.Context, jobID string) (models.AnswerJob, error) {
 	var job models.AnswerJob
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, tenantID).Where("id = ?", jobID).First(&job).Error
+		}); err != nil {
+			return models.AnswerJob{}, fmt.Errorf("load answer job %s: %w", jobID, err)
+		}
+		return job, nil
+	}
 	if err := s.db.WithContext(ctx).Where("id = ?", jobID).First(&job).Error; err != nil {
 		return models.AnswerJob{}, fmt.Errorf("load answer job %s: %w", jobID, err)
 	}
@@ -328,19 +350,33 @@ func (s *PostgresAnswerJobStore) WithOwnedLeaseTx(ctx context.Context, jobID, te
 }
 
 func (s *PostgresAnswerJobStore) SweepStale(ctx context.Context, now time.Time, limit int) ([]StaleJob, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
 	var rows []StaleJob
 	// This sweep is deliberately cross-tenant: it runs in the maintenance loop
 	// on the BYPASSRLS role and only touches another tenant's job when its lease
-	// has expired.
-	err := s.db.WithContext(ctx).Raw(`
+	// has expired. Repeat the expiry predicate on the outer UPDATE so PostgreSQL
+	// EvalPlanQual re-checks it after row locking and stays mutually exclusive
+	// with a concurrent Claim().
+	db := s.maintDB()
+	lockClause := ""
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		lockClause = "FOR UPDATE SKIP LOCKED"
+	}
+	err := tenantdb.Unscoped(db.WithContext(ctx), "maintenance: sweep stale answer jobs across tenants").Raw(`
 		UPDATE answer_jobs SET status = ?, error_code = ?, lease_owner = '', lease_until = NULL, updated_at = ?
-		WHERE id IN (
+		WHERE status = ? AND lease_until IS NOT NULL AND lease_until < ?
+		  AND id IN (
 			SELECT id FROM answer_jobs
 			WHERE status = ? AND lease_until IS NOT NULL AND lease_until < ?
 			ORDER BY lease_until LIMIT ?
+			`+lockClause+`
 		)
 		RETURNING id, tenant_id, user_id, request_id`,
-		AnswerJobFailed, CodeWorkerLost, now, AnswerJobRunning, now, limit).Scan(&rows).Error
+		AnswerJobFailed, CodeWorkerLost, now,
+		AnswerJobRunning, now,
+		AnswerJobRunning, now, limit).Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("sweep stale answer jobs: %w", err)
 	}

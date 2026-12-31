@@ -148,3 +148,54 @@ func TestPurgeAuditLogsRejectsZeroCutoff(t *testing.T) {
 		t.Fatalf("purged = %d, want 0", purged)
 	}
 }
+
+func TestPurgeAuditLogsSkipsTenantUnderActiveLegalHold(t *testing.T) {
+	db := openAuthzDB(t)
+	if err := db.AutoMigrate(&models.LegalHold{}); err != nil {
+		t.Fatalf("migrate legal_holds: %v", err)
+	}
+	old := time.Now().UTC().Add(-48 * time.Hour)
+	for _, entry := range []models.AuditLog{
+		{TenantID: "tenant-held", ActorID: "u1", Action: "read", ResourceType: "doc", ResourceID: "d1", Allowed: true, CreatedAt: old},
+		{TenantID: "tenant-pending", ActorID: "u3", Action: "read", ResourceType: "doc", ResourceID: "d3", Allowed: true, CreatedAt: old},
+		{TenantID: "tenant-free", ActorID: "u2", Action: "read", ResourceType: "doc", ResourceID: "d2", Allowed: true, CreatedAt: old},
+	} {
+		if err := db.Create(&entry).Error; err != nil {
+			t.Fatalf("seed audit %s: %v", entry.TenantID, err)
+		}
+	}
+	for _, hold := range []models.LegalHold{
+		{
+			ID: "hold-audit-1", TenantID: "tenant-held", CaseNumber: "CASE-AUDIT-1", Reason: "Litigation",
+			ScopeType: "tenant", Status: "ACTIVE", CreatedBy: "u1", StartsAt: time.Now().UTC().Add(-time.Hour),
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		},
+		{
+			ID: "hold-audit-2", TenantID: "tenant-pending", CaseNumber: "CASE-AUDIT-2", Reason: "Dual-control release pending",
+			ScopeType: "tenant", Status: "RELEASE_PENDING", CreatedBy: "u3", StartsAt: time.Now().UTC().Add(-time.Hour),
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		},
+	} {
+		if err := db.Create(&hold).Error; err != nil {
+			t.Fatalf("seed legal hold %s: %v", hold.ID, err)
+		}
+	}
+
+	service := &Service{auditStore: NewPostgresAuditStore(db)}
+	purged, err := service.PurgeAuditLogs(context.Background(), time.Now().UTC().Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatalf("PurgeAuditLogs: %v", err)
+	}
+	if purged != 1 {
+		t.Fatalf("purged = %d, want 1 (only tenant-free)", purged)
+	}
+	for _, protectedTenant := range []string{"tenant-held", "tenant-pending"} {
+		var heldCount int64
+		if err := db.Model(&models.AuditLog{}).Where("tenant_id = ?", protectedTenant).Count(&heldCount).Error; err != nil {
+			t.Fatalf("count %s audit rows: %v", protectedTenant, err)
+		}
+		if heldCount != 1 {
+			t.Fatalf("%s audit rows = %d, want 1 (must not purge under ACTIVE or RELEASE_PENDING legal hold)", protectedTenant, heldCount)
+		}
+	}
+}

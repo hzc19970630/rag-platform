@@ -162,8 +162,27 @@ func (w *PipelineWorker) finishInbox(ctx context.Context, key, status string, pr
 }
 
 func (w *PipelineWorker) isCurrent(ctx context.Context, task Task) (bool, error) {
+	// A version is current if the parent document is active (not deleted or
+	// cancelled) AND either:
+	//   1) documents.latest_version_id already points to this version (if the
+	//      version itself was cancelled, the stage handler returns
+	//      ErrVersionSuperseded so the StageRun transitions cleanly to CANCELLED),
+	//   2) OR this version is the newest non-cancelled zero-downtime shadow
+	//      reparse candidate whose PipelineRun is not cancelled (allowing
+	//      transient Asynq retries and operator RetryDeadLetter after StatusFailed)
+	//      while documents.latest_version_id keeps serving the prior EVIDENCE_READY version.
 	var count int64
-	if err := w.db.WithContext(ctx).Table("documents d").Joins("JOIN document_versions v ON v.document_id = d.id").Where("d.tenant_id = ? AND d.knowledge_base_id = ? AND d.id = ? AND d.latest_version_id = ? AND v.id = ? AND d.status <> ?", task.TenantID, task.KnowledgeBaseID, task.DocumentID, task.DocumentVersionID, task.DocumentVersionID, StatusCancelled).Count(&count).Error; err != nil {
+	if err := w.db.WithContext(ctx).Table("documents d").
+		Joins("JOIN document_versions v ON v.document_id = d.id").
+		Where(
+			"d.tenant_id = ? AND d.knowledge_base_id = ? AND d.id = ? AND v.id = ? AND d.deleted_at IS NULL AND d.status <> ?",
+			task.TenantID, task.KnowledgeBaseID, task.DocumentID, task.DocumentVersionID, StatusCancelled,
+		).
+		Where(
+			"(d.latest_version_id = v.id OR (v.status <> ? AND d.status = ? AND EXISTS (SELECT 1 FROM pipeline_runs p WHERE p.id = ? AND p.tenant_id = d.tenant_id AND p.document_version_id = v.id AND p.status <> ?) AND NOT EXISTS (SELECT 1 FROM document_versions v2 WHERE v2.tenant_id = d.tenant_id AND v2.document_id = d.id AND v2.version > v.version AND v2.status <> ?)))",
+			StatusCancelled, StatusEvidenceReady, task.PipelineRunID, StatusCancelled, StatusCancelled,
+		).
+		Count(&count).Error; err != nil {
 		return false, fmt.Errorf("check document currency: %w", err)
 	}
 	return count == 1, nil

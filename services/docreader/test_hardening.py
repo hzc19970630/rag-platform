@@ -822,6 +822,7 @@ class DocreaderHardeningTests(unittest.TestCase):
         orig_installed = offline_ocr._rapidocr_installed
         orig_get = offline_ocr._get_rapidocr
         orig_tess = offline_ocr._run_tesseract
+        orig_find_tess = offline_ocr._find_tesseract_bin
 
         def stuck_rapidocr(_payload):
             release_slow.wait(timeout=2.0)
@@ -830,6 +831,7 @@ class DocreaderHardeningTests(unittest.TestCase):
         try:
             offline_ocr._rapidocr_installed = lambda: True
             offline_ocr._get_rapidocr = lambda: stuck_rapidocr
+            offline_ocr._find_tesseract_bin = lambda: "/usr/bin/tesseract"
             offline_ocr._run_tesseract = lambda _png, _lang, _timeout: "TESSERACT FALLBACK OK"
 
             with self.assertRaises(TimeoutError):
@@ -852,6 +854,7 @@ class DocreaderHardeningTests(unittest.TestCase):
             offline_ocr._rapidocr_installed = orig_installed
             offline_ocr._get_rapidocr = orig_get
             offline_ocr._run_tesseract = orig_tess
+            offline_ocr._find_tesseract_bin = orig_find_tess
         self.assertEqual(offline_ocr._rapidocr_stalled_count(), 0)
 
     def test_subprocess_worker_crash_isolation_and_survival(self):
@@ -992,6 +995,7 @@ class DocreaderHardeningTests(unittest.TestCase):
         orig_installed = offline_ocr._rapidocr_installed
         orig_rapid_isolated = subprocess_worker.rapidocr_recognize_bytes
         orig_tess = offline_ocr._run_tesseract
+        orig_find_tess = offline_ocr._find_tesseract_bin
         prev_env = os.environ.get("DOCREADER_ISOLATE_NATIVE_WORKERS")
         buf = io.BytesIO()
         Image.new("RGB", (96, 48), (255, 255, 255)).save(buf, format="PNG")
@@ -1000,6 +1004,7 @@ class DocreaderHardeningTests(unittest.TestCase):
         try:
             os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = "true"
             offline_ocr._rapidocr_installed = lambda: True
+            offline_ocr._find_tesseract_bin = lambda: "/usr/bin/tesseract"
             offline_ocr._run_tesseract = lambda _png, _lang, _timeout: "TESSERACT ISOLATED FALLBACK"
 
             # 1. Isolated RapidOCR crash (SIGSEGV) -> auto mode falls back cleanly to Tesseract.
@@ -1038,6 +1043,7 @@ class DocreaderHardeningTests(unittest.TestCase):
             self.assertTrue(subprocess_worker.is_native_isolation_enabled())
         finally:
             offline_ocr._rapidocr_installed = orig_installed
+            offline_ocr._find_tesseract_bin = orig_find_tess
             subprocess_worker.rapidocr_recognize_bytes = orig_rapid_isolated
             offline_ocr._run_tesseract = orig_tess
             if prev_env is None:
@@ -1346,6 +1352,44 @@ class DocreaderHardeningTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = prev
+
+    def test_p0_5_grpc_pool_sized_above_spool_waiters_and_fast_fails_overflow(self):
+        # gRPC ThreadPoolExecutor must exceed SPOOL_CONCURRENCY + _SPOOL_WAITER_LIMIT
+        # so queued ParseDocumentBlocks uploads can never deadlock re-entrant RecognizePage calls.
+        self.assertGreaterEqual(
+            docreader_main._grpc_max_workers(),
+            shared.SPOOL_CONCURRENCY + docreader_main._SPOOL_WAITER_LIMIT + 4,
+        )
+
+        # Saturating SPOOL_SEMAPHORE + _SPOOL_WAIT_SLOTS must fast-fail an extra upload
+        # immediately with parser_busy instead of blocking a gRPC thread for SPOOL_WAIT_SECONDS.
+        held_spool = []
+        held_waiters = []
+        while shared.SPOOL_SEMAPHORE.acquire(blocking=False):
+            held_spool.append(True)
+        while docreader_main._SPOOL_WAIT_SLOTS.acquire(blocking=False):
+            held_waiters.append(True)
+        try:
+            t0 = time.monotonic()
+            state, err_resp = docreader_main._receive_spool_upload(iter([
+                shared.docreader_pb2.ParseDocumentChunk(
+                    schema_version="SourceObjectV1",
+                    document_version_id="v-overflow",
+                    filename="overflow.txt",
+                    mime_type="text/plain",
+                    content=b"overflow",
+                ),
+            ]))
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(state)
+            self.assertIsNotNone(err_resp)
+            self.assertEqual(err_resp.error_code, "parser_busy")
+            self.assertLess(elapsed, 2.0, "overflow waiter must fast-fail without sleeping SPOOL_WAIT_SECONDS")
+        finally:
+            for _ in held_waiters:
+                docreader_main._SPOOL_WAIT_SLOTS.release()
+            for _ in held_spool:
+                shared.SPOOL_SEMAPHORE.release()
 
 
 if __name__ == "__main__":

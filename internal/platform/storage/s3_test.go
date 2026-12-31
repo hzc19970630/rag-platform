@@ -172,3 +172,42 @@ func TestS3StorePutReaderStreamsDirectly(t *testing.T) {
 		t.Fatal("PutReader with nil body and positive size must fail")
 	}
 }
+
+func TestNewS3WithWorkloadIdentityAndEnsureBucketRegion(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "irsa-env-ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "irsa-env-sk")
+
+	var makeBucketBody string
+	var gotAuthHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			raw, _ := io.ReadAll(r.Body)
+			makeBucketBody = string(raw)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	store, err := NewS3WithSSE(endpoint, "", "", "", "ap-southeast-1", "rag-bucket", false, true, 0, SSEOptions{
+		UseWorkloadIdentity: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3WithSSE(workload identity): %v", err)
+	}
+	if err := store.EnsureBucket(context.Background()); err != nil {
+		t.Fatalf("EnsureBucket: %v", err)
+	}
+	if !strings.Contains(gotAuthHeader, "irsa-env-ak") {
+		t.Fatalf("expected workload-identity chain to sign with AWS env/IAM creds, got Authorization=%q", gotAuthHeader)
+	}
+	if !strings.Contains(makeBucketBody, "ap-southeast-1") {
+		t.Fatalf("expected MakeBucket request to include region ap-southeast-1, got body=%q", makeBucketBody)
+	}
+}

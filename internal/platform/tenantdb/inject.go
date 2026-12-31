@@ -1,11 +1,13 @@
 package tenantdb
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -48,7 +50,7 @@ func InstallTenantScopeCallbacks(db *gorm.DB) {
 
 func injectTenantQuery(tx *gorm.DB) {
 	tenant, table, ok := scopeTarget(tx)
-	if !ok || hasTenantPredicate(tx.Statement) {
+	if !ok || hasTenantPredicate(tx.Statement, tenant) {
 		return
 	}
 	addTenantPredicate(tx, table, tenant)
@@ -272,12 +274,22 @@ func whereNeedsGrouping(exprs []clause.Expression) bool {
 		switch typed := expression.(type) {
 		case clause.OrConditions:
 			return true
+		case clause.AndConditions:
+			if whereNeedsGrouping(typed.Exprs) {
+				return true
+			}
+		case clause.NotConditions:
+			if whereNeedsGrouping(typed.Exprs) {
+				return true
+			}
 		case clause.Expr:
-			if len(splitTopLevelKeyword(stripOuterParens(typed.SQL), "OR")) > 1 {
+			parts, ok := splitTopLevelKeyword(typed.SQL, "OR")
+			if !ok || len(parts) > 1 {
 				return true
 			}
 		case clause.NamedExpr:
-			if len(splitTopLevelKeyword(stripOuterParens(typed.SQL), "OR")) > 1 {
+			parts, ok := splitTopLevelKeyword(typed.SQL, "OR")
+			if !ok || len(parts) > 1 {
 				return true
 			}
 		}
@@ -313,7 +325,7 @@ func addTenantPredicate(tx *gorm.DB, table, tenant string) {
 	slog.Warn("tenant_scope_injected", "table", table, "tenant", tenant, "mode", string(CurrentRLSMode()))
 }
 
-func hasTenantPredicate(statement *gorm.Statement) bool {
+func hasTenantPredicate(statement *gorm.Statement, tenant string) bool {
 	if statement == nil {
 		return false
 	}
@@ -325,19 +337,19 @@ func hasTenantPredicate(statement *gorm.Statement) bool {
 	if !ok {
 		return false
 	}
-	return expressionsHaveTenant(conditions.Exprs)
+	return expressionsHaveTenant(conditions.Exprs, tenant)
 }
 
-func expressionHasTenant(expression clause.Expression) bool {
+func expressionHasTenant(expression clause.Expression, tenant string) bool {
 	switch typed := expression.(type) {
 	case clause.Eq:
-		return isTenantColumn(typed.Column)
+		return isTenantColumn(typed.Column) && valueMatchesTenant(typed.Value, tenant)
 	case clause.AndConditions:
-		return expressionsHaveTenant(typed.Exprs)
+		return expressionsHaveTenant(typed.Exprs, tenant)
 	case clause.Expr:
-		return sqlHasTenantEquality(typed.SQL)
+		return sqlHasTenantEquality(typed.SQL, typed.Vars, tenant)
 	case clause.NamedExpr:
-		return sqlHasTenantEquality(typed.SQL)
+		return sqlHasTenantEquality(typed.SQL, typed.Vars, tenant)
 	default:
 		// Negated, range, LIKE, OR, and NOT expressions never count as a
 		// positive tenant scope predicate and must still receive tenant_id = ?.
@@ -345,27 +357,37 @@ func expressionHasTenant(expression clause.Expression) bool {
 	}
 }
 
-func expressionsHaveTenant(expressions []clause.Expression) bool {
-	// If any sibling is an OrConditions, the WHERE clause has a top-level OR
-	// branch that could widen the scope across tenants; fail closed so an
-	// outer tenant_id = ? predicate is injected.
-	for _, expression := range expressions {
-		if _, isOr := expression.(clause.OrConditions); isOr {
-			return false
-		}
+func expressionsHaveTenant(expressions []clause.Expression, tenant string) bool {
+	// If any sibling (or nested AndConditions) contains an OrConditions or an
+	// ungrouped top-level OR expression (including newline/tab OR that GORM
+	// does not auto-parenthesize), fail closed so addTenantPredicate wraps the
+	// entire WHERE clause and ANDs tenant_id = contextTenant.
+	if whereNeedsGrouping(expressions) {
+		return false
 	}
 	for _, expression := range expressions {
-		if expressionHasTenant(expression) {
+		if expressionHasTenant(expression, tenant) {
 			return true
 		}
 	}
 	return false
 }
 
+func valueMatchesTenant(val any, tenant string) bool {
+	switch typed := val.(type) {
+	case string:
+		return typed == tenant
+	case *string:
+		return typed != nil && *typed == tenant
+	default:
+		return false
+	}
+}
+
 var (
 	tenantColumnIdentPattern = regexp.MustCompile(`(?i)^(?:"?[a-z_][a-z0-9_]*"?\.)?"?tenant_id"?$`)
 	tenantEqualityPattern    = regexp.MustCompile(`(?i)^(?:"?[a-z_][a-z0-9_]*"?\.)?"?tenant_id"?\s*=\s*(.+)$`)
-	tenantValueRHS           = regexp.MustCompile(`^(?:\?|\$\d+|@[a-zA-Z_][a-zA-Z0-9_]*|'[^']*')(?:\s*::\s*[a-zA-Z_][a-zA-Z0-9_\s]*)?$`)
+	tenantValueRHS           = regexp.MustCompile(`(?i)^(?:\?|\$\d+|@[a-zA-Z_][a-zA-Z0-9_]*|'[^']*')(?:\s*::\s*(?:text|uuid|varchar|character\s+varying|bpchar|char))?$`)
 )
 
 func isTenantColumn(column any) bool {
@@ -384,42 +406,168 @@ func isTenantColumn(column any) bool {
 }
 
 // sqlHasTenantEquality checks whether a raw SQL WHERE expression contains a
-// top-level positive equality conjunct on tenant_id (for example
-// "tenant_id = ?" or "c.tenant_id = ? AND status = ?"). Top-level OR, NOT,
-// inequalities (!=, <>), tautologies (tenant_id = tenant_id), and substring
-// lookalikes (parent_tenant_id = ?) all return false so tenant injection runs.
-func sqlHasTenantEquality(sql string) bool {
-	trimmed := stripOuterParens(sql)
-	if trimmed == "" {
+// top-level positive equality conjunct on tenant_id whose bound value matches
+// the context tenant (for example "tenant_id = ?" with vars=["tenant-a"]).
+// Top-level OR, NOT, inequalities (!=, <>), tautologies, substring lookalikes
+// (parent_tenant_id = ?), and explicit predicates targeting another tenant all
+// return false so context tenant injection still enforces fail-closed scoping.
+func sqlHasTenantEquality(sqlText string, vars []any, tenant string) bool {
+	trimmed, ok := stripOuterParens(sqlText)
+	if !ok || trimmed == "" {
 		return false
 	}
-	if len(splitTopLevelKeyword(trimmed, "OR")) > 1 {
+	orParts, ok := splitTopLevelKeyword(trimmed, "OR")
+	if !ok || len(orParts) > 1 {
 		return false
 	}
-	for _, part := range splitTopLevelKeyword(trimmed, "AND") {
-		conjunct := stripOuterParens(part)
+	andParts, ok := splitTopLevelKeyword(trimmed, "AND")
+	if !ok {
+		return false
+	}
+	qmarkIdx := 0
+	for _, part := range andParts {
+		conjunct, ok := stripOuterParens(part)
+		if !ok {
+			return false
+		}
+		partQMarks, ok := countQuestionPlaceholders(part)
+		if !ok {
+			return false
+		}
 		match := tenantEqualityPattern.FindStringSubmatch(conjunct)
 		if match == nil {
+			qmarkIdx += partQMarks
 			continue
 		}
 		rhs := strings.TrimSpace(match[1])
-		if tenantValueRHS.MatchString(rhs) {
+		if !tenantValueRHS.MatchString(rhs) {
+			qmarkIdx += partQMarks
+			continue
+		}
+		if rhsMatchesTenant(rhs, qmarkIdx, vars, tenant) {
 			return true
 		}
+		qmarkIdx += partQMarks
 	}
 	return false
 }
 
-func stripOuterParens(s string) string {
+func rhsMatchesTenant(rhs string, qmarkIdx int, vars []any, tenant string) bool {
+	// Strip optional PostgreSQL type cast suffix (e.g. ?::text, $1::varchar).
+	if castIdx := strings.Index(rhs, "::"); castIdx >= 0 {
+		rhs = strings.TrimSpace(rhs[:castIdx])
+	}
+	switch {
+	case rhs == "?":
+		return qmarkIdx >= 0 && qmarkIdx < len(vars) && valueMatchesTenant(vars[qmarkIdx], tenant)
+	case strings.HasPrefix(rhs, "$"):
+		n, err := strconv.Atoi(rhs[1:])
+		if err != nil || n < 1 || n > len(vars) {
+			return false
+		}
+		return valueMatchesTenant(vars[n-1], tenant)
+	case strings.HasPrefix(rhs, "@"):
+		name := rhs[1:]
+		for _, v := range vars {
+			switch typed := v.(type) {
+			case sql.NamedArg:
+				if typed.Name == name && valueMatchesTenant(typed.Value, tenant) {
+					return true
+				}
+			case map[string]any:
+				if val, ok := typed[name]; ok && valueMatchesTenant(val, tenant) {
+					return true
+				}
+			}
+		}
+		return false
+	case len(rhs) >= 2 && rhs[0] == '\'' && rhs[len(rhs)-1] == '\'':
+		return rhs[1:len(rhs)-1] == tenant
+	default:
+		return false
+	}
+}
+
+func countQuestionPlaceholders(s string) (int, bool) {
+	count := 0
+	inSingle := false
+	inDouble := false
+	commentDepth := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case commentDepth > 0:
+			if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+				commentDepth++
+				i++
+			} else if ch == '*' && i+1 < len(s) && s[i+1] == '/' {
+				commentDepth--
+				i++
+			}
+		case inSingle:
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+		case inDouble:
+			if ch == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+		default:
+			if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+				i += 2
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+				commentDepth = 1
+				i++
+				continue
+			}
+			switch ch {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '?':
+				count++
+			}
+		}
+	}
+	if inSingle || inDouble || commentDepth != 0 {
+		return 0, false
+	}
+	return count, true
+}
+
+func stripOuterParens(s string) (string, bool) {
 	s = strings.TrimSpace(s)
 	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
 		depth := 0
 		inSingle := false
 		inDouble := false
+		commentDepth := 0
 		wrapsAll := true
 		for i := 0; i < len(s); i++ {
 			ch := s[i]
 			switch {
+			case commentDepth > 0:
+				if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+					commentDepth++
+					i++
+				} else if ch == '*' && i+1 < len(s) && s[i+1] == '/' {
+					commentDepth--
+					i++
+				}
 			case inSingle:
 				if ch == '\'' {
 					if i+1 < len(s) && s[i+1] == '\'' {
@@ -437,6 +585,18 @@ func stripOuterParens(s string) string {
 					}
 				}
 			default:
+				if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+					i += 2
+					for i < len(s) && s[i] != '\n' {
+						i++
+					}
+					continue
+				}
+				if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+					commentDepth = 1
+					i++
+					continue
+				}
 				switch ch {
 				case '\'':
 					inSingle = true
@@ -446,6 +606,9 @@ func stripOuterParens(s string) string {
 					depth++
 				case ')':
 					depth--
+					if depth < 0 {
+						return "", false
+					}
 					if depth == 0 && i < len(s)-1 {
 						wrapsAll = false
 					}
@@ -455,24 +618,36 @@ func stripOuterParens(s string) string {
 				break
 			}
 		}
+		if inSingle || inDouble || commentDepth != 0 {
+			return "", false
+		}
 		if !wrapsAll || depth != 0 {
 			break
 		}
 		s = strings.TrimSpace(s[1 : len(s)-1])
 	}
-	return s
+	return s, true
 }
 
-func splitTopLevelKeyword(sql, keyword string) []string {
+func splitTopLevelKeyword(sql, keyword string) ([]string, bool) {
 	kwLen := len(keyword)
 	var parts []string
 	start := 0
 	depth := 0
 	inSingle := false
 	inDouble := false
+	commentDepth := 0
 	for i := 0; i < len(sql); i++ {
 		ch := sql[i]
 		switch {
+		case commentDepth > 0:
+			if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+				commentDepth++
+				i++
+			} else if ch == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+				commentDepth--
+				i++
+			}
 		case inSingle:
 			if ch == '\'' {
 				if i+1 < len(sql) && sql[i+1] == '\'' {
@@ -490,6 +665,18 @@ func splitTopLevelKeyword(sql, keyword string) []string {
 				}
 			}
 		default:
+			if ch == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+				i += 2
+				for i < len(sql) && sql[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+				commentDepth = 1
+				i++
+				continue
+			}
 			switch ch {
 			case '\'':
 				inSingle = true
@@ -498,8 +685,9 @@ func splitTopLevelKeyword(sql, keyword string) []string {
 			case '(':
 				depth++
 			case ')':
-				if depth > 0 {
-					depth--
+				depth--
+				if depth < 0 {
+					return nil, false
 				}
 			default:
 				if depth == 0 && i+kwLen <= len(sql) && strings.EqualFold(sql[i:i+kwLen], keyword) {
@@ -514,8 +702,11 @@ func splitTopLevelKeyword(sql, keyword string) []string {
 			}
 		}
 	}
+	if inSingle || inDouble || commentDepth != 0 || depth != 0 {
+		return nil, false
+	}
 	parts = append(parts, strings.TrimSpace(sql[start:]))
-	return parts
+	return parts, true
 }
 
 func isSQLIdentByte(b byte) bool {

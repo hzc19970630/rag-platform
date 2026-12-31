@@ -109,30 +109,30 @@ func Claim(ctx context.Context, db *gorm.DB, key, taskType string, stageRunID ui
 	if err != nil {
 		return false, err
 	}
+	// Reject stale or cross-tenant deliveries BEFORE touching task_inbox so a
+	// purged run or mismatched tenant context can never reclaim an existing
+	// inbox row via unscoped fallback.
+	if checked && tenantID == nil {
+		return false, ErrStaleDelivery
+	}
 	claimed, err := take(ctx, db, key, tenantID, lease, now, until)
 	if err != nil || claimed {
 		return claimed, err
 	}
 
 	var count int64
-	if err := inboxDB(db).WithContext(ctx).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key).Count(&count).Error; err != nil {
+	if err := countInbox(ctx, db, key, tenantID, &count); err != nil {
 		return false, err
 	}
 	if count > 0 {
 		return false, nil
-	}
-	// No parent table means a lightweight caller (tooling, SQLite tests); keep
-	// the historical NULL-tenant row there. With a real schema, a missing run
-	// means the delivery outlived its pipeline/projection run.
-	if checked && tenantID == nil {
-		return false, ErrStaleDelivery
 	}
 
 	row := models.TaskInbox{
 		IdempotencyKey: key, TaskType: taskType, Status: StatusProcessing, StageRunID: stageRunID,
 		TenantID: tenantID, LeaseOwner: lease.Owner, LeaseUntil: &until, CreatedAt: now, UpdatedAt: now,
 	}
-	if createErr := inboxDB(db).WithContext(ctx).Create(&row).Error; createErr != nil {
+	if createErr := createInbox(ctx, db, tenantID, &row); createErr != nil {
 		// Another delivery inserted first. Re-running the conditional take either
 		// wins against a live row that is already gone or reports the row exists.
 		claimed, takeErr := take(ctx, db, key, tenantID, lease, now, until)
@@ -142,7 +142,7 @@ func Claim(ctx context.Context, db *gorm.DB, key, taskType string, stageRunID ui
 		if claimed {
 			return true, nil
 		}
-		if countErr := inboxDB(db).WithContext(ctx).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key).Count(&count).Error; countErr != nil {
+		if countErr := countInbox(ctx, db, key, tenantID, &count); countErr != nil {
 			return false, countErr
 		}
 		if count == 0 {
@@ -155,9 +155,29 @@ func Claim(ctx context.Context, db *gorm.DB, key, taskType string, stageRunID ui
 
 // inboxDB marks the deliberate bypass: task_inbox is a child table keyed by
 // idempotency key, so its rows are reached through the owning pipeline or
-// projection run rather than a tenant column.
+// projection run rather than a tenant column when no tenant context is carried.
 func inboxDB(db *gorm.DB) *gorm.DB {
 	return tenantdb.Unscoped(db, "inbox lease: task_inbox is scoped by idempotency key")
+}
+
+func countInbox(ctx context.Context, db *gorm.DB, key string, tenantID *string, count *int64) error {
+	if tenantID != nil && *tenantID != "" {
+		return tenantdb.InTx(ctx, db, *tenantID, func(tx *gorm.DB) error {
+			return inboxDB(tx).Model(&models.TaskInbox{}).
+				Where("idempotency_key = ? AND (tenant_id = ? OR tenant_id IS NULL)", key, *tenantID).
+				Count(count).Error
+		})
+	}
+	return inboxDB(db).WithContext(ctx).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key).Count(count).Error
+}
+
+func createInbox(ctx context.Context, db *gorm.DB, tenantID *string, row *models.TaskInbox) error {
+	if tenantID != nil && *tenantID != "" {
+		return tenantdb.InTx(ctx, db, *tenantID, func(tx *gorm.DB) error {
+			return tx.Create(row).Error
+		})
+	}
+	return inboxDB(db).WithContext(ctx).Create(row).Error
 }
 
 type parentTableCacheKey struct {
@@ -183,24 +203,67 @@ func hasParentTable(owner *gorm.DB, table string) bool {
 		return exists
 	}
 	exists = owner.Migrator().HasTable(table)
-	parentTableCacheMu.Lock()
-	if len(parentTableCache) > 256 {
-		clear(parentTableCache)
+	// Only cache positive table presence so migrations or late test AutoMigrate
+	// calls are never hidden by a stale negative cache entry.
+	if exists {
+		parentTableCacheMu.Lock()
+		if len(parentTableCache) > 256 {
+			clear(parentTableCache)
+		}
+		parentTableCache[key] = true
+		parentTableCacheMu.Unlock()
 	}
-	parentTableCache[key] = exists
-	parentTableCacheMu.Unlock()
 	return exists
 }
 
 // resolveTenant maps an idempotency key back to the tenant of its owning run.
-// Claim runs outside any request scope, so the value is copied onto the inbox
-// row instead of being read from app.tenant_id. checked reports whether the
-// lookup actually consulted a parent table; a nil tenant with checked=true
-// means the owning run is gone.
+// When ctx already carries a tenant (worker handlers running on the NOBYPASSRLS
+// role), the owning run check runs inside a tenant-scoped transaction so FORCE
+// ROW LEVEL SECURITY is satisfied while still rejecting stale purged deliveries.
 func resolveTenant(ctx context.Context, db *gorm.DB, key string) (tenantID *string, checked bool, err error) {
+	ctxTenant, hasCtxTenant := tenantdb.TenantFrom(ctx)
 	runID, _, ok := strings.Cut(key, ":")
 	if !ok || runID == "" {
+		if hasCtxTenant {
+			t := ctxTenant
+			return &t, false, nil
+		}
 		return nil, false, nil
+	}
+	if hasCtxTenant {
+		var presentTables []string
+		for _, table := range []string{"pipeline_runs", "projection_runs"} {
+			if hasParentTable(db, table) {
+				presentTables = append(presentTables, table)
+			}
+		}
+		if len(presentTables) == 0 {
+			t := ctxTenant
+			return &t, false, nil
+		}
+		checked = true
+		var resolved *string
+		txErr := tenantdb.InTx(ctx, db, ctxTenant, func(tx *gorm.DB) error {
+			for _, table := range presentTables {
+				var row struct{ TenantID string }
+				if err := tenantdb.MustScoped(tx, ctxTenant).Table(table).Select("tenant_id").Where("id = ?", runID).Limit(1).Scan(&row).Error; err != nil {
+					return fmt.Errorf("resolve inbox tenant from %s: %w", table, err)
+				}
+				if row.TenantID != "" {
+					t := row.TenantID
+					resolved = &t
+					return nil
+				}
+			}
+			return nil
+		})
+		if txErr != nil {
+			return nil, checked, txErr
+		}
+		if resolved != nil {
+			return resolved, true, nil
+		}
+		return nil, true, nil
 	}
 	// pipeline_runs and projection_runs are tenant tables, but resolution is
 	// the deliberate cross-tenant lookup that precedes knowing the tenant.
@@ -230,6 +293,24 @@ func take(ctx context.Context, db *gorm.DB, key string, tenantID *string, lease 
 	if tenantID != nil {
 		values["tenant_id"] = *tenantID
 	}
+	if tenantID != nil && *tenantID != "" {
+		var rows int64
+		err := tenantdb.InTx(ctx, db, *tenantID, func(tx *gorm.DB) error {
+			res := inboxDB(tx).Model(&models.TaskInbox{}).
+				Where("idempotency_key = ? AND (tenant_id = ? OR tenant_id IS NULL) AND status <> ?", key, *tenantID, StatusSucceeded).
+				Where("(lease_until IS NULL OR lease_until <= ?)", now).
+				Updates(values)
+			if res.Error != nil {
+				return res.Error
+			}
+			rows = res.RowsAffected
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return rows == 1, nil
+	}
 	result := inboxDB(db).WithContext(ctx).Model(&models.TaskInbox{}).
 		Where("idempotency_key = ? AND status <> ?", key, StatusSucceeded).
 		Where("(lease_until IS NULL OR lease_until <= ?)", now).
@@ -247,6 +328,23 @@ func Renew(ctx context.Context, db *gorm.DB, key string, lease Lease) (bool, err
 		return false, errors.New("inbox lease owner is required")
 	}
 	now := time.Now()
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		var rows int64
+		err := tenantdb.InTx(ctx, db, tenantID, func(tx *gorm.DB) error {
+			res := tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{}).
+				Where("idempotency_key = ? AND status = ? AND lease_owner = ?", key, StatusProcessing, lease.Owner).
+				Updates(map[string]any{"lease_until": now.Add(lease.ttl()), "updated_at": now})
+			if res.Error != nil {
+				return res.Error
+			}
+			rows = res.RowsAffected
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return rows == 1, nil
+	}
 	result := inboxDB(db).WithContext(ctx).Model(&models.TaskInbox{}).
 		Where("idempotency_key = ? AND status = ? AND lease_owner = ?", key, StatusProcessing, lease.Owner).
 		Updates(map[string]any{"lease_until": now.Add(lease.ttl()), "updated_at": now})
@@ -261,6 +359,13 @@ func Renew(ctx context.Context, db *gorm.DB, key string, lease Lease) (bool, err
 func Release(ctx context.Context, db *gorm.DB, key, owner string) error {
 	if owner == "" {
 		return nil
+	}
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		return tenantdb.InTx(ctx, db, tenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{}).
+				Where("idempotency_key = ? AND lease_owner = ?", key, owner).
+				Updates(map[string]any{"lease_owner": "", "lease_until": nil}).Error
+		})
 	}
 	return inboxDB(db).WithContext(ctx).Model(&models.TaskInbox{}).
 		Where("idempotency_key = ? AND lease_owner = ?", key, owner).

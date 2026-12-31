@@ -69,6 +69,7 @@ data:
   S3_BUCKET: {{ include "rag-platform.s3Bucket" . | quote }}
   S3_USE_TLS: {{ ternary "false" (.Values.app.s3.useTls | toString) .Values.bundledDependencies.enabled | quote }}
   S3_FORCE_PATH_STYLE: {{ .Values.app.s3.forcePathStyle | quote }}
+  S3_USE_WORKLOAD_IDENTITY: {{ .Values.app.s3.useWorkloadIdentity | quote }}
   {{- if .Values.app.tablehouse.enabled }}
   TABLEHOUSE_URL: {{ include "rag-platform.tablehouseUrl" . | quote }}
   TABLEHOUSE_S3_PREFIX: {{ .Values.app.tablehouse.s3Prefix | quote }}

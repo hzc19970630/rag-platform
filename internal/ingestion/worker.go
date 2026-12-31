@@ -56,6 +56,13 @@ type PipelineWorker struct {
 	ocrBudget time.Duration
 	// dlp optionally applies tenant/KB PII masking or blocking at normalize.
 	dlp DLPProcessor
+	// legalHold re-checks active legal holds before StageIndex supersedes an
+	// existing live version during zero-downtime shadow reparse cutover.
+	legalHold LegalHoldGuard
+}
+
+func (w *PipelineWorker) SetLegalHoldGuard(guard LegalHoldGuard) {
+	w.legalHold = guard
 }
 
 // DLPProcessor applies tenant/knowledge-base PII/DLP rules across a document's

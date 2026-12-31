@@ -17,10 +17,24 @@ import (
 )
 
 type Store struct {
-	db *gorm.DB
+	db            *gorm.DB
+	maintenanceDB *gorm.DB
 }
 
 func New(db *gorm.DB) *Store { return &Store{db: db} }
+
+func (s *Store) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Store) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
+}
 
 func (s *Store) Get(ctx context.Context, key cachecontract.Key) ([]byte, bool, error) {
 	var (
@@ -90,7 +104,7 @@ func (s *Store) PurgeOrphans(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
-	result := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge orphaned projection generation cache rows across tenants").Exec(`
+	result := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge orphaned projection generation cache rows across tenants").Exec(`
 		DELETE FROM projection_generation_cache
 		WHERE package_id IN (
 			SELECT c.package_id

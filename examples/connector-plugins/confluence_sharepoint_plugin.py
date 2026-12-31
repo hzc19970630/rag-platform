@@ -122,6 +122,90 @@ def _is_allowed_sharepoint_download_url(download_url: str, base_url: str) -> boo
     )
 
 
+def _extract_restriction_layer(obj: Any) -> Tuple[bool, List[str], List[str]]:
+    """Extract (has_restrictions, groups, users) from a Confluence content/ancestor object."""
+    if not isinstance(obj, dict):
+        return False, [], []
+    restrictions_root = obj.get("restrictions")
+    if not isinstance(restrictions_root, dict):
+        return False, [], []
+    read_obj = restrictions_root.get("read")
+    if not isinstance(read_obj, dict):
+        return False, [], []
+    inner = read_obj.get("restrictions")
+    if not isinstance(inner, dict):
+        return False, [], []
+
+    groups_box = inner.get("group") if isinstance(inner.get("group"), dict) else {}
+    users_box = inner.get("user") if isinstance(inner.get("user"), dict) else {}
+    raw_groups = groups_box.get("results") if isinstance(groups_box.get("results"), list) else []
+    raw_users = users_box.get("results") if isinstance(users_box.get("results"), list) else []
+    declared_size = 0
+    for box in (groups_box, users_box):
+        size_val = box.get("size")
+        if isinstance(size_val, int) and size_val > 0:
+            declared_size += size_val
+
+    has_raw = bool(raw_groups or raw_users or declared_size > 0)
+    groups: List[str] = []
+    users: List[str] = []
+    for grp in raw_groups:
+        if not isinstance(grp, dict):
+            continue
+        ident = str(grp.get("name") or grp.get("id") or "").strip()
+        if ident:
+            groups.append(f"confluence:group:{ident}")
+    for usr in raw_users:
+        if not isinstance(usr, dict):
+            continue
+        email = str(usr.get("email") or usr.get("username") or "").strip()
+        if email:
+            users.append(email)
+            continue
+        account_id = str(usr.get("accountId") or "").strip()
+        if account_id:
+            users.append(f"confluence:account:{account_id}")
+            continue
+        user_key = str(usr.get("userKey") or "").strip()
+        if user_key:
+            users.append(f"confluence:userkey:{user_key}")
+    return has_raw, groups, users
+
+
+def _extract_confluence_read_acl(entry: Dict[str, Any], space_key: str) -> ACLData:
+    """Resolve effective Confluence read ACL (direct page + inherited ancestor
+    restrictions). Restrictions strictly narrow access below space permissions,
+    and unresolved non-empty restrictions fail closed rather than widening to
+    confluence:space:<key>."""
+    layers: List[Tuple[List[str], List[str]]] = []
+    ancestors = entry.get("ancestors") if isinstance(entry.get("ancestors"), list) else []
+    for candidate in [*ancestors, entry]:
+        has_raw, groups, users = _extract_restriction_layer(candidate)
+        if not has_raw:
+            continue
+        if not groups and not users:
+            # Fail closed: page/ancestor has read restrictions whose principals
+            # could not be resolved; never widen to space-level access.
+            return ACLData(groups=["confluence:restricted:unresolved"])
+        layers.append((groups, users))
+
+    if not layers:
+        return ACLData(groups=[f"confluence:space:{space_key}"])
+    if len(layers) == 1:
+        return ACLData(groups=layers[0][0], users=layers[0][1])
+
+    # Intersect multiple restriction layers (ancestor + page) so effective access
+    # never exceeds any restricting ancestor or the page itself.
+    effective_groups = set(layers[0][0])
+    effective_users = set(layers[0][1])
+    for groups, users in layers[1:]:
+        effective_groups &= set(groups)
+        effective_users &= set(users)
+    if not effective_groups and not effective_users:
+        return ACLData(groups=["confluence:restricted:unresolved"])
+    return ACLData(groups=sorted(effective_groups), users=sorted(effective_users))
+
+
 def _strip_html(raw: str) -> str:
     text = _HTML_TAG_RE.sub(" ", raw or "")
     return " ".join(html.unescape(text).split())
@@ -320,26 +404,26 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
                 "cql": cql,
                 "start": start,
                 "limit": max(1, min(page_size, 100)),
-                "expand": "version,space,restrictions.read.restrictions.group,restrictions.read.restrictions.user",
+                "expand": (
+                    "version,space,"
+                    "restrictions.read.restrictions.group,restrictions.read.restrictions.user,"
+                    "ancestors.restrictions.read.restrictions.group,ancestors.restrictions.read.restrictions.user"
+                ),
             }
         )
         resp = http_json_request("GET", f"{base_url}/wiki/rest/api/content/search?{qs}", headers=headers, allowed_origin=base_url)
         results = resp.get("results") or []
         out_items: List[Dict[str, Any]] = []
         for entry in results:
+            if not isinstance(entry, dict):
+                continue
             cid = str(entry.get("id") or "").strip()
-            space_key = str((entry.get("space") or {}).get("key") or "UNKNOWN")
+            space_obj = entry.get("space") if isinstance(entry.get("space"), dict) else {}
+            space_key = str(space_obj.get("key") or "UNKNOWN")
             title = str(entry.get("title") or cid).strip()
-            ver = str((entry.get("version") or {}).get("number") or "1")
-            acl = ACLData(groups=[f"confluence:space:{space_key}"])
-            restrictions = ((entry.get("restrictions") or {}).get("read") or {}).get("restrictions") or {}
-            for grp in (restrictions.get("group") or {}).get("results") or []:
-                if grp.get("name"):
-                    acl.groups.append(f"confluence:group:{grp['name']}")
-            for usr in (restrictions.get("user") or {}).get("results") or []:
-                email = usr.get("email") or usr.get("username")
-                if email:
-                    acl.users.append(str(email))
+            ver_obj = entry.get("version") if isinstance(entry.get("version"), dict) else {}
+            ver = str(ver_obj.get("number") or "1")
+            acl = _extract_confluence_read_acl(entry, space_key)
             out_items.append(
                 {
                     "id": f"confluence:{space_key}:{cid}",

@@ -272,30 +272,36 @@ func (i *TaskInspector) RecordDeadLetter(ctx context.Context, task Task, taskErr
 	if err != nil {
 		return err
 	}
-	attempts := 0
-	if task.StageRunID != "" {
-		var stage models.StageRun
-		if err := i.db.WithContext(ctx).Where("idempotency_key = ?", task.IdempotencyKey).First(&stage).Error; err == nil {
-			attempts = stage.Attempts
-		}
-	}
 	message := ""
 	if taskErr != nil {
 		message = taskErr.Error()
 	}
-	now := time.Now()
-	row := models.TaskDeadLetter{
-		IdempotencyKey: task.IdempotencyKey, TenantID: task.TenantID, KnowledgeBaseID: task.KnowledgeBaseID,
-		DocumentVersionID: task.DocumentVersionID, TaskType: task.TaskType, Stage: task.Stage,
-		Attempts: attempts, LastError: message, Payload: string(payload), Status: deadLetterPending,
-		CreatedAt: now, UpdatedAt: now,
+	run := func(tx *gorm.DB) error {
+		attempts := 0
+		if task.StageRunID != "" {
+			var stage models.StageRun
+			if err := tx.Where("idempotency_key = ?", task.IdempotencyKey).First(&stage).Error; err == nil {
+				attempts = stage.Attempts
+			}
+		}
+		now := time.Now()
+		row := models.TaskDeadLetter{
+			IdempotencyKey: task.IdempotencyKey, TenantID: task.TenantID, KnowledgeBaseID: task.KnowledgeBaseID,
+			DocumentVersionID: task.DocumentVersionID, TaskType: task.TaskType, Stage: task.Stage,
+			Attempts: attempts, LastError: message, Payload: string(payload), Status: deadLetterPending,
+			CreatedAt: now, UpdatedAt: now,
+		}
+		if err := pipeline.UpsertDeadLetter(tx, row); err != nil {
+			return err
+		}
+		// The retry budget is spent. Release the inbox lease as FAILED so an operator
+		// retry can claim it again; PROCESSING would look like a live worker.
+		return pipeline.FailProcessingInbox(ctx, tx, task.IdempotencyKey, message)
 	}
-	if err := pipeline.UpsertDeadLetter(i.db.WithContext(ctx), row); err != nil {
-		return err
+	if task.TenantID != "" {
+		return tenantdb.InTx(ctx, i.db, task.TenantID, run)
 	}
-	// The retry budget is spent. Release the inbox lease as FAILED so an operator
-	// retry can claim it again; PROCESSING would look like a live worker.
-	return pipeline.FailProcessingInbox(ctx, i.db, task.IdempotencyKey, message)
+	return run(i.db.WithContext(ctx))
 }
 
 func (i *TaskInspector) RetryDeadLetter(ctx context.Context, principal authz.Principal, id uint64) error {

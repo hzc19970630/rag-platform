@@ -435,7 +435,7 @@ func TestOpenAIChatCompletionsRefusalRevocationAndDLPFailClosed(t *testing.T) {
 		t.Fatalf("expected refusal response, got %+v", refResp)
 	}
 
-	// 2. Streaming citation revocation: ungrounded deltas rejected by citation validator emit refusal + [DONE].
+	// 2. Streaming citation revocation: ungrounded deltas rejected by citation validator NEVER hit the wire; only refusal + content_filter + [DONE] are emitted.
 	f.chatter.deltas = []string{"Ungrounded hallucination without citation."}
 	f.chatter.text = "Ungrounded hallucination without citation."
 	revokeRec := doOpenAIRequest(f.router, http.MethodPost, "/v1/chat/completions", `{
@@ -446,6 +446,9 @@ func TestOpenAIChatCompletionsRefusalRevocationAndDLPFailClosed(t *testing.T) {
 	if revokeRec.Code != http.StatusOK {
 		t.Fatalf("revoked stream status = %d: %s", revokeRec.Code, revokeRec.Body.String())
 	}
+	if strings.Contains(revokeRec.Body.String(), "Ungrounded hallucination") {
+		t.Fatalf("P0-7 regression: unvalidated hallucinated delta leaked over OpenAI SSE stream:\n%s", revokeRec.Body.String())
+	}
 	chunks, sawDone := parseOpenAISSE(t, revokeRec.Body.String())
 	if !sawDone || len(chunks) == 0 {
 		t.Fatalf("revoked stream did not terminate cleanly with [DONE]")
@@ -453,6 +456,9 @@ func TestOpenAIChatCompletionsRefusalRevocationAndDLPFailClosed(t *testing.T) {
 	last := chunks[len(chunks)-1]
 	if last.RAGStatus != conversation.AnswerRefused || len(last.RAGCitations) != 0 {
 		t.Fatalf("revoked stream final chunk = %+v, want REFUSED with 0 citations", last)
+	}
+	if last.Choices[0].FinishReason == nil || *last.Choices[0].FinishReason != "content_filter" {
+		t.Fatalf("revoked stream finish_reason = %v, want content_filter", last.Choices[0].FinishReason)
 	}
 
 	// 3. Output DLP active (fail-closed): raw deltas are NOT emitted; masked/refusal output is delivered cleanly.

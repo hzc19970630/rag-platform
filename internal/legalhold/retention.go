@@ -195,7 +195,7 @@ func (s *Service) ListAutoExpirePolicies(ctx context.Context) ([]AutoExpirePolic
 		return nil, nil
 	}
 	var rows []models.RetentionPolicy
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: list auto-expire policies across tenants").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: list auto-expire policies across tenants").
 		Order("tenant_id ASC, knowledge_base_id DESC").
 		Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list auto-expire policies: %w", err)

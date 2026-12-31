@@ -14,6 +14,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // lifecycle_history.go owns this slice of the service. Behavior and external contracts are
@@ -55,7 +56,7 @@ func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, d
 // random id. The pipeline key is "document + target version + stage"; a retry
 // finds that run and returns it instead of superseding the version again.
 func (s *Service) Reparse(ctx context.Context, principal authz.Principal, documentID string) (UploadResult, error) {
-	return s.reparseVersion(ctx, principal, documentID, "")
+	return s.reparseVersion(ctx, principal, documentID, "", "")
 }
 
 // reparseForIndexMode makes the target version depend on the requested mode and
@@ -68,12 +69,27 @@ func (s *Service) reparseForIndexMode(ctx context.Context, principal authz.Princ
 	if fromVersionID != "" {
 		variant += ":" + fromVersionID
 	}
-	return s.reparseVersion(ctx, principal, documentID, variant)
+	return s.reparseVersion(ctx, principal, documentID, variant, mode)
 }
 
-func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal, documentID, variant string) (UploadResult, error) {
+func lockDocumentForUpdate(tx *gorm.DB, tenantID, documentID string) (models.Document, error) {
+	query := tenantdb.MustScoped(tx, tenantID)
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var doc models.Document
+	if err := query.Where("id = ?", documentID).First(&doc).Error; err != nil {
+		return models.Document{}, err
+	}
+	return doc, nil
+}
+
+func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal, documentID, variant, indexMode string) (UploadResult, error) {
 	document, err := s.loadActiveDocument(ctx, principal, documentID, "write")
 	if err != nil {
+		return UploadResult{}, err
+	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "reparse", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
 		return UploadResult{}, err
 	}
 	if document.LatestVersionID == "" {
@@ -129,7 +145,7 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	stageKey := pipelineID + ":" + StageParse
 	pipeline := models.PipelineRun{ID: pipelineID, PipelineType: PipelineTypeEvidence, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, DocumentID: document.ID, DocumentVersionID: versionID, RequestID: "reparse:" + versionID, TraceID: "reparse:" + versionID, IdempotencyKey: idempotencyKey, Status: StatusStored}
 	stage := models.StageRun{PipelineRunID: pipelineID, Stage: StageParse, Status: StagePending, IdempotencyKey: stageKey}
-	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: sizeBytes, SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion}
+	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: sizeBytes, SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion, IndexMode: indexMode}
 	var reused *models.PipelineRun
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockTenantQuota(tx, principal.TenantID); err != nil {
@@ -159,12 +175,12 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 		if err := s.checkQuota(ctx, tx, principal.TenantID, sizeBytes); err != nil {
 			return err
 		}
-		var lockedDoc models.Document
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", document.ID).First(&lockedDoc).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
+		lockedDoc, lockErr := lockDocumentForUpdate(tx, principal.TenantID, document.ID)
+		if lockErr != nil {
+			if errors.Is(lockErr, gorm.ErrRecordNotFound) {
 				return apperror.ErrNotFound
 			}
-			return err
+			return lockErr
 		}
 		if lockedDoc.DeletedAt != nil {
 			return apperror.ErrNotFound
@@ -176,7 +192,13 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 		if supersedeID == "" {
 			supersedeID = current.ID
 		}
-		if supersedeID != "" {
+		// P0-2 (Zero-Downtime Reparse): When the current published version is
+		// already EVIDENCE_READY, keep it live and searchable while the new
+		// candidate version runs through Parse -> Chunk -> Embed -> Index.
+		// StageIndex atomically supersedes the prior version and flips
+		// documents.latest_version_id only once the replacement is ready.
+		keepLiveVersion := lockedDoc.Status == StatusEvidenceReady && current.Status == StatusEvidenceReady && supersedeID != ""
+		if !keepLiveVersion && supersedeID != "" {
 			if err := supersedeVersion(tx, principal.TenantID, supersedeID, "superseded by reparse"); err != nil {
 				return err
 			}
@@ -192,8 +214,18 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 		if err := tx.Create(&version).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Updates(map[string]any{"status": StatusStored, "latest_version_id": versionID, "updated_at": time.Now()}).Error; err != nil {
-			return err
+		if !keepLiveVersion {
+			docUpdates := map[string]any{"status": StatusStored, "latest_version_id": versionID, "updated_at": time.Now()}
+			if indexMode != "" {
+				docUpdates["index_mode"] = indexMode
+			}
+			if err := tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Updates(docUpdates).Error; err != nil {
+				return err
+			}
+		} else if indexMode != "" {
+			if err := tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Update("index_mode", indexMode).Error; err != nil {
+				return err
+			}
 		}
 		if err := tx.Create(&pipeline).Error; err != nil {
 			return err
@@ -229,6 +261,9 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, documentID string) (UploadResult, error) {
 	document, err := s.loadActiveDocument(ctx, principal, documentID, "write")
 	if err != nil {
+		return UploadResult{}, err
+	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "rebuild_tables", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
 		return UploadResult{}, err
 	}
 	if document.LatestVersionID == "" {
@@ -274,6 +309,16 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 		if err := lockTenantQuota(tx, principal.TenantID); err != nil {
 			return err
 		}
+		lockedDoc, lockErr := lockDocumentForUpdate(tx, principal.TenantID, document.ID)
+		if lockErr != nil {
+			if errors.Is(lockErr, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return lockErr
+		}
+		if lockedDoc.DeletedAt != nil {
+			return apperror.ErrNotFound
+		}
 		// A concurrent rebuild may have committed while this request waited for
 		// the tenant lock. Reusing its run keeps one rebuild per target version.
 		if active, found, err := findActivePipeline(tx, principal.TenantID, document.ID, versionID); err != nil {
@@ -281,6 +326,9 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 		} else if found {
 			reused = &active
 			return nil
+		}
+		if lockedDoc.LatestVersionID != "" && lockedDoc.LatestVersionID != current.ID {
+			return fmt.Errorf("%w: document version changed concurrently", apperror.ErrConflict)
 		}
 		if err := cancelOtherPipelines(tx, principal.TenantID, document.ID, versionID); err != nil {
 			return err
@@ -446,6 +494,9 @@ func (s *Service) ActivateVersion(ctx context.Context, principal authz.Principal
 	if err != nil {
 		return DocumentView{}, err
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "activate_version", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+		return DocumentView{}, err
+	}
 	var target models.DocumentVersion
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("document_id = ? AND id = ?", document.ID, versionID).First(&target).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -464,8 +515,21 @@ func (s *Service) ActivateVersion(ctx context.Context, principal authz.Principal
 		return s.Get(ctx, principal, document.ID)
 	}
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		if document.LatestVersionID != "" {
-			if err := supersedeVersion(tx, principal.TenantID, document.LatestVersionID, "superseded by rollback"); err != nil {
+		lockedDoc, lockErr := lockDocumentForUpdate(tx, principal.TenantID, document.ID)
+		if lockErr != nil {
+			if errors.Is(lockErr, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return lockErr
+		}
+		if lockedDoc.DeletedAt != nil {
+			return apperror.ErrNotFound
+		}
+		if lockedDoc.LatestVersionID == target.ID {
+			return nil
+		}
+		if lockedDoc.LatestVersionID != "" {
+			if err := supersedeVersion(tx, principal.TenantID, lockedDoc.LatestVersionID, "superseded by rollback"); err != nil {
 				return err
 			}
 		}

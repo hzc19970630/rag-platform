@@ -8,6 +8,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -230,5 +231,55 @@ func TestKeepMarksLeaseLostWhenRenewErrorsExceedDeadline(t *testing.T) {
 	case <-lost:
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeat did not mark lease lost after renewal errors persisted past lease deadline")
+	}
+}
+
+func TestTenantScopedClaimRenewReleaseAndPositiveOnlyTableCache(t *testing.T) {
+	db := newLeaseDB(t)
+	// First probe before pipeline_runs exists: must NOT cache negative presence!
+	if hasParentTable(db, "pipeline_runs") {
+		t.Fatal("pipeline_runs should not exist before AutoMigrate")
+	}
+	if err := db.AutoMigrate(&models.PipelineRun{}); err != nil {
+		t.Fatalf("migrate pipeline runs: %v", err)
+	}
+	if !hasParentTable(db, "pipeline_runs") {
+		t.Fatal("hasParentTable cached negative result after pipeline_runs was migrated")
+	}
+	now := time.Now()
+	if err := db.Create(&models.PipelineRun{
+		ID: "pipe-t1", PipelineType: "ingestion", TenantID: "t1",
+		KnowledgeBaseID: "kb-1", DocumentID: "doc-1", DocumentVersionID: "dv-1",
+		RequestID: "req-1", TraceID: "trace-1", IdempotencyKey: "pipe-t1",
+		Status: "QUEUED", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline run: %v", err)
+	}
+
+	// Wrong tenant context must treat another tenant's run as stale (no cross-tenant visibility).
+	ctxOther := tenantdb.WithTenant(context.Background(), "t2")
+	if claimed, err := Claim(ctxOther, db, "pipe-t1:parse", "document.ingestion.v1", 0, New("owner-other", time.Minute)); !errors.Is(err, ErrStaleDelivery) || claimed {
+		t.Fatalf("cross-tenant claim = (%v, %v), want (false, ErrStaleDelivery)", claimed, err)
+	}
+
+	// Owning tenant context succeeds across Claim, Renew, and Release.
+	ctxOwn := tenantdb.WithTenant(context.Background(), "t1")
+	lease := New("owner-t1", time.Minute)
+	if claimed, err := Claim(ctxOwn, db, "pipe-t1:parse", "document.ingestion.v1", 0, lease); err != nil || !claimed {
+		t.Fatalf("tenant-scoped claim = (%v, %v), want (true, nil)", claimed, err)
+	}
+	if renewed, err := Renew(ctxOwn, db, "pipe-t1:parse", lease); err != nil || !renewed {
+		t.Fatalf("tenant-scoped renew = (%v, %v), want (true, nil)", renewed, err)
+	}
+	// Cross-tenant renew must fail closed.
+	if renewed, err := Renew(ctxOther, db, "pipe-t1:parse", lease); err != nil || renewed {
+		t.Fatalf("cross-tenant renew = (%v, %v), want (false, nil)", renewed, err)
+	}
+	if err := Release(ctxOwn, db, "pipe-t1:parse", lease.Owner); err != nil {
+		t.Fatalf("tenant-scoped release = %v", err)
+	}
+	row := loadLeaseRow(t, db, "pipe-t1:parse")
+	if row.LeaseOwner != "" || row.LeaseUntil != nil {
+		t.Fatalf("expected lease cleared after tenant-scoped release, got owner=%q until=%v", row.LeaseOwner, row.LeaseUntil)
 	}
 }

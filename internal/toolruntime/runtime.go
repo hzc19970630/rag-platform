@@ -5,6 +5,7 @@ package toolruntime
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"gorm.io/gorm"
@@ -36,42 +37,58 @@ func (r *Runtime) Enabled(ctx context.Context, scope authz.AuthorizationScope, k
 	if len(r.registry.Specs()) == 0 {
 		return false
 	}
-	var knowledgeBase models.KnowledgeBase
-	err := tenantdb.MustScoped(r.db.WithContext(ctx), scope.TenantID).
-		Select("table_qa_enabled").
-		Where("id = ?", knowledgeBaseID).
-		Take(&knowledgeBase).Error
-	if err != nil {
+	var (
+		mode   string
+		assets int64
+		found  bool
+	)
+	err := tenantdb.InTx(ctx, r.db, scope.TenantID, func(tx *gorm.DB) error {
+		var knowledgeBase models.KnowledgeBase
+		if err := tenantdb.MustScoped(tx, scope.TenantID).
+			Select("table_qa_enabled").
+			Where("id = ?", knowledgeBaseID).
+			Take(&knowledgeBase).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		found = true
+		mode = strings.ToLower(strings.TrimSpace(knowledgeBase.TableQAEnabled))
+		if mode == "off" || mode == "on" {
+			return nil
+		}
+		query := tenantdb.MustScoped(tx, scope.TenantID).
+			Model(&models.TableAsset{}).
+			Where("knowledge_base_id = ?", knowledgeBaseID)
+		docClause := ""
+		var docArgs []any
+		_, folderRestricted := scope.FolderScopes[knowledgeBaseID]
+		if folderRestricted || scope.HasSourceACLRestriction([]string{knowledgeBaseID}) {
+			var denyAll bool
+			docClause, docArgs, denyAll = scope.SingleKBDocumentAccessSQL("d", knowledgeBaseID)
+			if denyAll {
+				return nil
+			}
+		}
+		existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id"
+		existsArgs := []any{scope.TenantID}
+		if docClause != "" {
+			existsSQL += " AND " + docClause
+			existsArgs = append(existsArgs, docArgs...)
+		}
+		existsSQL += ")"
+		query = query.Where(existsSQL, existsArgs...)
+		return query.Count(&assets).Error
+	})
+	if err != nil || !found {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(knowledgeBase.TableQAEnabled)) {
+	switch mode {
 	case "off":
 		return false
 	case "on":
 		return true
 	}
-	var assets int64
-	query := tenantdb.MustScoped(r.db.WithContext(ctx), scope.TenantID).
-		Model(&models.TableAsset{}).
-		Where("knowledge_base_id = ?", knowledgeBaseID)
-	docClause := ""
-	var docArgs []any
-	_, folderRestricted := scope.FolderScopes[knowledgeBaseID]
-	if folderRestricted || scope.HasSourceACLRestriction([]string{knowledgeBaseID}) {
-		var denyAll bool
-		docClause, docArgs, denyAll = scope.SingleKBDocumentAccessSQL("d", knowledgeBaseID)
-		if denyAll {
-			return false
-		}
-	}
-	existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id"
-	existsArgs := []any{scope.TenantID}
-	if docClause != "" {
-		existsSQL += " AND " + docClause
-		existsArgs = append(existsArgs, docArgs...)
-	}
-	existsSQL += ")"
-	query = query.Where(existsSQL, existsArgs...)
-	err = query.Count(&assets).Error
-	return err == nil && assets > 0
+	return assets > 0
 }

@@ -35,7 +35,7 @@ func (s *Service) PurgeTaskHistory(ctx context.Context, before time.Time, limit 
 	// sweep rather than a query that merely forgot its tenant. Each query gets
 	// its own session so a chained model cannot leak into the next one.
 	var pipelines []expiredPipeline
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge finished task history across tenants").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge finished task history across tenants").
 		Model(&models.PipelineRun{}).
 		Select("id", "document_version_id").
 		Where("pipeline_type = ? AND status IN ? AND updated_at < ?", PipelineTypeEvidence, terminalPipelineStatuses, before).
@@ -45,7 +45,7 @@ func (s *Service) PurgeTaskHistory(ctx context.Context, before time.Time, limit 
 		return 0, fmt.Errorf("list expired pipeline runs: %w", err)
 	}
 	var deadLetterIDs []uint64
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge finished task history across tenants").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge finished task history across tenants").
 		Model(&models.TaskDeadLetter{}).
 		Where("status IN ? AND resolved_at IS NOT NULL AND resolved_at < ?", []string{pipeline.DeadLetterResolved, pipeline.DeadLetterDiscarded}, before).
 		Order("resolved_at, id").
@@ -67,7 +67,7 @@ func (s *Service) PurgeTaskHistory(ctx context.Context, before time.Time, limit 
 		seenVersions[expired.DocumentVersionID] = true
 		versionIDs = append(versionIDs, expired.DocumentVersionID)
 	}
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge finished task history across tenants").Transaction(func(tx *gorm.DB) error {
 		if len(pipelineIDs) > 0 {
 			if err := tx.Where("pipeline_run_id IN ?", pipelineIDs).Delete(&models.StageRun{}).Error; err != nil {
 				return err

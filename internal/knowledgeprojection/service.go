@@ -71,6 +71,7 @@ type Options struct {
 
 type Service struct {
 	db              *gorm.DB
+	maintenanceDB   *gorm.DB
 	authz           Authorizer
 	embedder        ingestion.Embedder
 	resolver        embedding.Resolver
@@ -90,6 +91,22 @@ type Service struct {
 	batchMaxWait    time.Duration
 	keywordSearcher KnowledgeKeywordSearcher
 	indexWriter     KnowledgeIndexWriter
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
+// projection scheduling and reconciliation sweeps while per-tenant projection
+// runs execute on db under FORCE RLS.
+func (s *Service) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Service) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 // SetKeywordSearcher wires a pluggable Wiki keyword/BM25 searcher. When nil,

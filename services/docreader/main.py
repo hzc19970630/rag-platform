@@ -370,7 +370,60 @@ class _SpoolUpload:
             _spool_release(reserved)
 
 
-def _receive_spool_upload(request_iterator):
+_SPOOL_WAITER_LIMIT = max(2, SPOOL_CONCURRENCY * 2)
+_SPOOL_WAIT_SLOTS = threading.BoundedSemaphore(_SPOOL_WAITER_LIMIT)
+
+
+def _grpc_max_workers():
+    # Size the gRPC worker pool well above (SPOOL_CONCURRENCY + _SPOOL_WAITER_LIMIT)
+    # so concurrent ParseDocumentBlocks uploads waiting on SPOOL_SEMAPHORE can
+    # NEVER starve re-entrant RecognizePage calls made inside Go's onOCR callback.
+    floor = max(16, SPOOL_CONCURRENCY * 4 + _SPOOL_WAITER_LIMIT + 4)
+    raw = os.getenv("DOCREADER_GRPC_MAX_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(floor, int(raw))
+        except ValueError:
+            pass
+    return floor
+
+
+def _acquire_spool_slot(context=None):
+    """Acquire a parse concurrency slot without pinning gRPC worker threads.
+
+    Bounds concurrent waiters via _SPOOL_WAIT_SLOTS (fast-failing excess
+    requests with parser_busy) and polls SPOOL_SEMAPHORE in short intervals so
+    cancelled or expired RPCs release their wait slot promptly.
+    """
+    if not _SPOOL_WAIT_SLOTS.acquire(blocking=False):
+        return False
+    try:
+        budget = float(SPOOL_WAIT_SECONDS)
+        if context is not None and hasattr(context, "time_remaining"):
+            try:
+                remaining_rpc = context.time_remaining()
+                if remaining_rpc is not None:
+                    budget = min(budget, max(0.0, float(remaining_rpc)))
+            except Exception:
+                pass
+        deadline = time.monotonic() + max(0.0, budget)
+        while True:
+            if context is not None and hasattr(context, "is_active"):
+                try:
+                    if not context.is_active():
+                        return False
+                except Exception:
+                    pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return SPOOL_SEMAPHORE.acquire(blocking=False)
+            if SPOOL_SEMAPHORE.acquire(timeout=min(0.25, remaining)):
+                return True
+    finally:
+        _SPOOL_WAIT_SLOTS.release()
+
+
+def _receive_spool_upload(request_iterator, context=None):
     state = _SpoolUpload()
     try:
         for frame in request_iterator:
@@ -395,7 +448,7 @@ def _receive_spool_upload(request_iterator):
                 state.close()
                 return None, state.response("file_too_large", "file exceeds maximum size")
             if not state.acquired:
-                state.acquired = SPOOL_SEMAPHORE.acquire(timeout=SPOOL_WAIT_SECONDS)
+                state.acquired = _acquire_spool_slot(context)
                 if not state.acquired:
                     state.close()
                     return None, state.response("parser_busy", "too many concurrent parses")
@@ -530,7 +583,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                 mime_type=request.mime_type, parser_version=PARSER_VERSION,
                 error_code="file_too_large", error_message="file exceeds maximum size",
             )
-        acquired = SPOOL_SEMAPHORE.acquire(timeout=SPOOL_WAIT_SECONDS)
+        acquired = _acquire_spool_slot(context)
         if not acquired:
             return docreader_pb2.ParseDocumentResponse(
                 schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
@@ -595,7 +648,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
 
     def ParseDocumentStream(self, request_iterator, context):
         started = time.monotonic()
-        state, error_response = _receive_spool_upload(request_iterator)
+        state, error_response = _receive_spool_upload(request_iterator, context)
         if error_response is not None:
             return error_response
         meta = state.meta
@@ -623,7 +676,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
 
     def ParseDocumentBlocks(self, request_iterator, context):
         started = time.monotonic()
-        state, error_response = _receive_spool_upload(request_iterator)
+        state, error_response = _receive_spool_upload(request_iterator, context)
         if error_response is not None:
             yield docreader_pb2.ParseDocumentEvent(summary=error_response)
             return
@@ -791,7 +844,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
             mark_done(is_consumer=True, stalled_handoff=producer.is_alive())
 
     def RenderPage(self, request_iterator, context):
-        state, error_response = _receive_spool_upload(request_iterator)
+        state, error_response = _receive_spool_upload(request_iterator, context)
         if error_response is not None:
             return docreader_pb2.RenderPageResponse(
                 error_code=error_response.error_code, error_message=error_response.error_message,
@@ -899,7 +952,7 @@ def serve():
     grpc_port = int(os.getenv("DOCREADER_GRPC_PORT", "50051"))
     health_port = int(os.getenv("DOCREADER_HEALTH_PORT", "8080"))
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=4),
+        futures.ThreadPoolExecutor(max_workers=_grpc_max_workers()),
         options=[
             # Unary clients keep the original 128MiB envelope; streaming frames
             # are bounded by the client at 2MiB, so this does not increase the

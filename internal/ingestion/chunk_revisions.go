@@ -198,6 +198,9 @@ func (s *Service) EditChunk(ctx context.Context, principal authz.Principal, chun
 	if err != nil {
 		return ChunkView{}, err
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, target.document, principal.SubjectID, "edit_chunk", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+		return ChunkView{}, err
+	}
 	currentRevision := effectiveChunkRevision(target.chunk.CurrentRevision)
 	if input.ExpectedRevision != nil && *input.ExpectedRevision != currentRevision {
 		return ChunkView{}, fmt.Errorf("%w: expected chunk revision %d, current is %d", apperror.ErrConflict, *input.ExpectedRevision, currentRevision)
@@ -241,6 +244,9 @@ func (s *Service) ActivateChunkRevision(ctx context.Context, principal authz.Pri
 	}
 	target, err := s.authorizeChunkForEdit(ctx, principal, chunkID)
 	if err != nil {
+		return ChunkView{}, err
+	}
+	if err := s.ensureNotUnderLegalHold(ctx, target.document, principal.SubjectID, "activate_chunk_revision", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
 		return ChunkView{}, err
 	}
 	var revRow models.ChunkRevision
@@ -404,19 +410,31 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 		noOp         bool
 	)
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		doc, lockErr := lockDocumentForUpdate(tx, principal.TenantID, target.document.ID)
+		if lockErr != nil {
+			if errors.Is(lockErr, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return lockErr
+		}
+		if doc.DeletedAt != nil {
+			return apperror.ErrNotFound
+		}
+		// Re-check legal hold inside the transaction to close the TOCTOU window
+		// across external embedding HTTP I/O.
+		holdAction := "activate_chunk_revision"
+		if spec.appendNew {
+			holdAction = "edit_chunk"
+		}
+		if err := s.ensureNotUnderLegalHoldWithVersions(ctx, doc, []string{target.version.ID}, principal.SubjectID, holdAction, principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+			return err
+		}
 		lockedVersion, writable, err := lockVersionForWrite(tx, principal.TenantID, target.version.ID)
 		if err != nil {
 			return err
 		}
 		if !writable {
 			return apperror.ErrNotReady
-		}
-		var doc models.Document
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ? AND deleted_at IS NULL", target.document.ID).First(&doc).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return apperror.ErrNotFound
-			}
-			return err
 		}
 		if modelName != "" && s.embeddings != nil {
 			var kb models.KnowledgeBase

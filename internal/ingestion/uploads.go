@@ -159,6 +159,9 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 		if _, err := s.authorizedDocument(ctx, principal, document, "write"); err != nil {
 			return UploadSessionResult{}, err
 		}
+		if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "upload_new_version", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+			return UploadSessionResult{}, err
+		}
 	} else if folderID == "" {
 		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, "", "write"); err != nil {
 			return UploadSessionResult{}, err
@@ -397,7 +400,7 @@ func (s *Service) ExpireUploadSessions(ctx context.Context, now time.Time, limit
 		limit = 100
 	}
 	var sessions []models.UploadSession
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session expiry sweep").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "upload session expiry sweep").
 		Where("status IN ? AND expires_at < ?", activeUploadStatuses(), now.UTC()).
 		Order("expires_at").Limit(limit).Find(&sessions).Error; err != nil {
 		return 0, fmt.Errorf("list expired upload sessions: %w", err)
@@ -411,7 +414,7 @@ func (s *Service) ExpireUploadSessions(ctx context.Context, now time.Time, limit
 		}
 		// A fresh query per row: reusing the list query would carry its WHERE
 		// clause into the update and produce UPDATE ... FROM.
-		result := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session expiry sweep").
+		result := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "upload session expiry sweep").
 			Model(&models.UploadSession{}).
 			Where("id = ? AND status IN ?", session.ID, activeUploadStatuses()).
 			Updates(map[string]any{
@@ -457,7 +460,7 @@ func (s *Service) UploadSessionStats(ctx context.Context) (int64, int64, error) 
 		Active   int64
 		Reserved int64
 	}
-	err := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session metrics").Model(&models.UploadSession{}).
+	err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "upload session metrics").Model(&models.UploadSession{}).
 		Select("COUNT(*) AS active, COALESCE(SUM(reserved_bytes), 0) AS reserved").
 		Where("status IN ?", activeUploadStatuses()).Scan(&row).Error
 	if err != nil {
@@ -474,7 +477,7 @@ func (s *Service) PurgeUploadSessions(ctx context.Context, before time.Time, lim
 	}
 	terminalStatuses := []string{uploadStatusCompleted, uploadStatusAborted, uploadStatusExpired}
 	var ids []string
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session retention purge").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "upload session retention purge").
 		Model(&models.UploadSession{}).
 		Where("status IN ? AND updated_at < ?", terminalStatuses, before.UTC()).
 		Order("updated_at ASC, id ASC").
@@ -485,7 +488,7 @@ func (s *Service) PurgeUploadSessions(ctx context.Context, before time.Time, lim
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	result := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session retention purge").
+	result := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "upload session retention purge").
 		Where("id IN ? AND status IN ?", ids, terminalStatuses).
 		Delete(&models.UploadSession{})
 	if result.Error != nil {

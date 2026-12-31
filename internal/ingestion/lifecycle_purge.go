@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -48,7 +49,7 @@ func (s *Service) PurgeExpired(ctx context.Context, limit int) (int, error) {
 
 	for round := 0; round < maxScanRounds && remaining > 0; round++ {
 		batchLimit := remaining
-		query := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired documents across tenants").
+		query := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: purge expired documents across tenants").
 			Where("deleted_at IS NOT NULL AND purge_after IS NOT NULL AND purge_after <= ? AND metadata_only = ?", now, false)
 		if cursorAfter != nil {
 			query = query.Where("(purge_after > ? OR (purge_after = ? AND id > ?))", *cursorAfter, *cursorAfter, cursorID)
@@ -445,6 +446,10 @@ func (s *Service) deletePurgedObjects(ctx context.Context, tenantID, documentID 
 	if s.objects == nil {
 		return
 	}
+	deleteCtx := ctx
+	if strings.TrimSpace(tenantID) != "" {
+		deleteCtx = tenantdb.WithTenant(ctx, tenantID)
+	}
 	seen := make(map[string]struct{}, len(versions)*2)
 	deleteKey := func(key string) {
 		if key == "" {
@@ -454,7 +459,7 @@ func (s *Service) deletePurgedObjects(ctx context.Context, tenantID, documentID 
 			return
 		}
 		seen[key] = struct{}{}
-		if err := s.objects.Delete(ctx, key); err != nil {
+		if err := s.objects.Delete(deleteCtx, key); err != nil {
 			slog.Warn("purge_object_delete_failed", "document_id", documentID, "key", key, "error", err)
 			if s.metrics != nil {
 				s.metrics.Inc("ingestion_purge_object_delete_failed_total", nil)
@@ -467,7 +472,7 @@ func (s *Service) deletePurgedObjects(ctx context.Context, tenantID, documentID 
 	}
 	if s.tablePrefix != "" && len(versions) > 0 {
 		prefix := fmt.Sprintf("%s/tenant=%s/kb=%s/doc=%s/", s.tablePrefix, tenantID, versions[0].KnowledgeBaseID, documentID)
-		if err := s.objects.DeletePrefix(ctx, prefix); err != nil {
+		if err := s.objects.DeletePrefix(deleteCtx, prefix); err != nil {
 			slog.Warn("purge_table_prefix_delete_failed", "document_id", documentID, "prefix", prefix, "error", err)
 			if s.metrics != nil {
 				s.metrics.Inc("ingestion_purge_object_delete_failed_total", nil)

@@ -397,7 +397,7 @@ func (s *Service) ExpireExports(ctx context.Context, limit int) (int, error) {
 	}
 	now := s.currentTime()
 	var rows []models.EDiscoveryExport
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "ediscovery: expire completed bundles across tenants").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "ediscovery: expire completed bundles across tenants").
 		Where("status = ? AND expires_at IS NOT NULL AND expires_at <= ?", ExportStatusCompleted, now).
 		Order("expires_at ASC").
 		Limit(limit).

@@ -17,7 +17,11 @@ import (
 // heartbeat.
 const CancelChannel = "rag:answer:cancel"
 
-const cancelSubscribeTimeout = 5 * time.Second
+const (
+	cancelSubscribeTimeout  = 5 * time.Second
+	cancelReconnectInitial  = 250 * time.Millisecond
+	cancelReconnectMaxDelay = 10 * time.Second
+)
 
 type cancelBroadcastPayload struct {
 	TenantID  string `json:"tenantId"`
@@ -80,6 +84,28 @@ func (s *Service) SetCancelClient(client redis.UniversalClient) {
 	s.cancelMu.Unlock()
 }
 
+// receiveSubscribeAck waits for the initial Redis SUBSCRIBE confirmation with
+// a hard socket read timeout AND aborts immediately if ctx is cancelled.
+// go-redis PubSub.Receive ignores ctx deadlines on the underlying socket read,
+// so ReceiveTimeout + close-on-cancel prevents stalled brokers from hanging
+// process startup or graceful shutdown.
+func receiveSubscribeAck(ctx context.Context, pubsub *redis.PubSub, timeout time.Duration) error {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = pubsub.Close()
+		case <-done:
+		}
+	}()
+	_, err := pubsub.ReceiveTimeout(ctx, timeout)
+	close(done)
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 // StartCancelSubscriber subscribes to CancelChannel so peer API and worker
 // replicas call CancelLocal immediately upon receiving a cancellation broadcast.
 // The initial handshake is bounded by cancelSubscribeTimeout so a stalled Redis
@@ -91,7 +117,10 @@ func (s *Service) StartCancelSubscriber(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	s.StopCancelSubscriber()
+	s.cancelLifecycleMu.Lock()
+	defer s.cancelLifecycleMu.Unlock()
+
+	s.stopCancelSubscriberLocked()
 
 	s.cancelMu.Lock()
 	client := s.cancelClient
@@ -102,10 +131,7 @@ func (s *Service) StartCancelSubscriber(ctx context.Context) error {
 
 	subCtx, cancel := context.WithCancel(ctx)
 	pubsub := client.Subscribe(subCtx, CancelChannel)
-	handshakeCtx, handshakeCancel := context.WithTimeout(subCtx, cancelSubscribeTimeout)
-	_, err := pubsub.Receive(handshakeCtx)
-	handshakeCancel()
-	if err != nil {
+	if err := receiveSubscribeAck(subCtx, pubsub, cancelSubscribeTimeout); err != nil {
 		_ = pubsub.Close()
 		cancel()
 		return fmt.Errorf("subscribe answer cancel channel %s: %w", CancelChannel, err)
@@ -119,24 +145,67 @@ func (s *Service) StartCancelSubscriber(ctx context.Context) error {
 
 	go func() {
 		defer close(done)
-		defer func() { _ = pubsub.Close() }()
-		ch := pubsub.Channel()
+		current := pubsub
+		defer func() {
+			if current != nil {
+				_ = current.Close()
+			}
+		}()
+		backoff := cancelReconnectInitial
 		for {
-			select {
-			case <-subCtx.Done():
+			ch := current.Channel()
+			disconnected := false
+			for !disconnected {
+				select {
+				case <-subCtx.Done():
+					return
+				case msg, ok := <-ch:
+					if !ok {
+						disconnected = true
+						break
+					}
+					backoff = cancelReconnectInitial
+					var payload cancelBroadcastPayload
+					if err := json.Unmarshal([]byte(msg.Payload), &payload); err != nil {
+						slog.Warn("answer_cancel_payload_invalid", "error", err)
+						continue
+					}
+					if strings.TrimSpace(payload.TenantID) != "" && strings.TrimSpace(payload.RequestID) != "" {
+						s.CancelLocal(payload.TenantID, payload.RequestID)
+					}
+				}
+			}
+			_ = current.Close()
+			current = nil
+			if subCtx.Err() != nil {
 				return
-			case msg, ok := <-ch:
-				if !ok {
+			}
+			slog.Warn("answer_cancel_subscriber_disconnected", "channel", CancelChannel, "retry_in", backoff.String())
+			for {
+				timer := time.NewTimer(backoff)
+				select {
+				case <-subCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				next := client.Subscribe(subCtx, CancelChannel)
+				recErr := receiveSubscribeAck(subCtx, next, cancelSubscribeTimeout)
+				if recErr == nil {
+					current = next
+					backoff = cancelReconnectInitial
+					slog.Info("answer_cancel_subscriber_reconnected", "channel", CancelChannel)
+					break
+				}
+				_ = next.Close()
+				if subCtx.Err() != nil {
 					return
 				}
-				var payload cancelBroadcastPayload
-				if err := json.Unmarshal([]byte(msg.Payload), &payload); err != nil {
-					slog.Warn("answer_cancel_payload_invalid", "error", err)
-					continue
+				backoff *= 2
+				if backoff > cancelReconnectMaxDelay {
+					backoff = cancelReconnectMaxDelay
 				}
-				if strings.TrimSpace(payload.TenantID) != "" && strings.TrimSpace(payload.RequestID) != "" {
-					s.CancelLocal(payload.TenantID, payload.RequestID)
-				}
+				slog.Warn("answer_cancel_subscriber_reconnect_failed", "channel", CancelChannel, "error", recErr, "retry_in", backoff.String())
 			}
 		}
 	}()
@@ -149,6 +218,12 @@ func (s *Service) StopCancelSubscriber() {
 	if s == nil {
 		return
 	}
+	s.cancelLifecycleMu.Lock()
+	defer s.cancelLifecycleMu.Unlock()
+	s.stopCancelSubscriberLocked()
+}
+
+func (s *Service) stopCancelSubscriberLocked() {
 	s.cancelMu.Lock()
 	cancel := s.cancelSubCancel
 	done := s.cancelSubDone

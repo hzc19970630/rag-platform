@@ -461,3 +461,71 @@ func TestCancelPendingOutboxCancelsPipelineRunStages(t *testing.T) {
 		t.Fatalf("soft-delete left %d unpublished outbox events for stages 1-5", pending)
 	}
 }
+
+func TestLegalHoldBlocksReparseRebuildTablesActivateVersionAndEditChunk(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	if err := db.AutoMigrate(&models.EmbeddingMigration{}, &models.ChunkRevision{}); err != nil {
+		t.Fatalf("migrate chunk revision tables: %v", err)
+	}
+	ctx := context.Background()
+	principal := ownerPrincipal()
+	now := time.Now().UTC()
+
+	if err := db.Create(&models.Chunk{
+		ID: "chunk-held-p", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", Ordinal: 0, Content: "parent", ContentHash: "hp",
+		Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed parent chunk: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "chunk-held-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", ParentID: "chunk-held-p", Ordinal: 0, Content: "preserved clause",
+		ContentHash: "hc", Status: StatusEvidenceReady, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed child chunk: %v", err)
+	}
+
+	guard := &stubLegalHoldGuard{
+		heldDocs: map[string]LegalHoldMatch{
+			"doc-a": {HoldID: "hold-1", CaseNumber: "CASE-HOLD", ScopeType: "document", CreatedBy: "user-a"},
+		},
+	}
+	service.SetLegalHoldGuard(guard)
+
+	if _, err := service.Reparse(ctx, principal, "doc-a"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Reparse under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+	if _, err := service.RebuildTables(ctx, principal, "doc-a"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("RebuildTables under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+	if _, err := service.ActivateVersion(ctx, principal, "doc-a", "ver-1"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("ActivateVersion under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+	if _, err := service.EditChunk(ctx, principal, "chunk-held-1", EditChunkInput{Content: "tampered"}); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("EditChunk under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+	if _, err := service.ActivateChunkRevision(ctx, principal, "chunk-held-1", 1); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("ActivateChunkRevision under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+	if _, err := service.SetIndexMode(ctx, principal, "doc-a", IndexModeLexical); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("SetIndexMode under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+	var doc models.Document
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc-a: %v", err)
+	}
+	if doc.IndexMode == IndexModeLexical {
+		t.Fatalf("SetIndexMode mutated documents.index_mode before legal hold rejection")
+	}
+	if _, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a",
+		DocumentID:      "doc-a",
+		Filename:        "held.txt",
+		MimeType:        "text/plain",
+		Content:         []byte("overwrite held document with new version"),
+		IdempotencyKey:  "upload-held-new-ver",
+	}); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Upload new version under legal hold = %v, want ErrLegalHoldActive", err)
+	}
+}

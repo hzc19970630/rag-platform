@@ -21,6 +21,7 @@ import (
 // eDiscovery exports.
 type Service struct {
 	db                  *gorm.DB
+	maintenanceDB       *gorm.DB
 	authz               *authz.Service
 	objects             ObjectStore
 	publisher           ExportPublisher
@@ -37,6 +38,22 @@ type Service struct {
 	hasExportsTable     atomic.Bool
 	hasDocVersionsTable atomic.Bool
 	hasDocumentsTable   atomic.Bool
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
+// retention-policy discovery, eDiscovery expiry sweeps, and unrecognized-prefix
+// fail-closed hold checks.
+func (s *Service) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Service) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 const (

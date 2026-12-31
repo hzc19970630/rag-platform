@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -33,9 +34,10 @@ const (
 // applies chunked streaming SM4-GCM encryption with per-object DEKs wrapped by
 // Cipher (and forces proxy multipart uploads so zero plaintext hits S3).
 type SSEOptions struct {
-	Mode     string
-	KMSKeyID string
-	Cipher   *secrets.Cipher
+	Mode                string
+	KMSKeyID            string
+	Cipher              *secrets.Cipher
+	UseWorkloadIdentity bool
 }
 
 type S3Store struct {
@@ -46,6 +48,7 @@ type S3Store struct {
 	// disabled and the API proxies parts instead.
 	signer         *minio.Client
 	bucket         string
+	region         string
 	maxObjectBytes int64
 	sseMode        string
 	sseKMSKeyID    string
@@ -73,7 +76,25 @@ func NewS3WithSSE(endpoint, publicEndpoint, accessKey, secretKey, region, bucket
 	if sseMode == SSEModeSM4 && sse.Cipher == nil {
 		return nil, fmt.Errorf("credential cipher is required when S3_SSE_MODE=sm4")
 	}
-	options := &minio.Options{Creds: credentials.NewStaticV4(accessKey, secretKey, ""), Secure: useTLS, Region: region}
+	var creds *credentials.Credentials
+	if sse.UseWorkloadIdentity || (strings.TrimSpace(accessKey) == "" && strings.TrimSpace(secretKey) == "") {
+		// Support AWS workload identity (EKS IRSA, ECS / EKS Pod Identity, EC2
+		// IMDS) and standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env
+		// credentials without static S3_ACCESS_KEY / S3_SECRET_KEY pairs.
+		// Unlike credentials.NewChainCredentials (which swallows errors and
+		// falls back to SignatureAnonymous), workloadIdentityProvider fails
+		// closed and surfaces the underlying IAM/STS error.
+		creds = credentials.New(&workloadIdentityProvider{
+			env: &credentials.EnvAWS{},
+			iam: &credentials.IAM{
+				Client: &http.Client{Timeout: 5 * time.Second},
+				Region: region,
+			},
+		})
+	} else {
+		creds = credentials.NewStaticV4(accessKey, secretKey, "")
+	}
+	options := &minio.Options{Creds: creds, Secure: useTLS, Region: region}
 	if forcePathStyle {
 		// S3-compatible endpoints such as MinIO cannot be addressed as
 		// bucket.host, so path-style has to be requested explicitly. Leaving the
@@ -106,7 +127,7 @@ func NewS3WithSSE(endpoint, publicEndpoint, accessKey, secretKey, region, bucket
 		}
 	}
 	return &S3Store{
-		client: client, core: core, signer: signer, bucket: bucket,
+		client: client, core: core, signer: signer, bucket: bucket, region: region,
 		maxObjectBytes: maxObjectBytes, sseMode: sseMode, sseKMSKeyID: sseKMSKeyID,
 		cipher: sse.Cipher,
 	}, nil
@@ -168,7 +189,7 @@ func (s *S3Store) EnsureBucket(ctx context.Context) error {
 	// this while bootstrapping, so on a fresh bucket the losers of that race get
 	// BucketAlreadyOwnedByYou; that is the state this call is asking for, and
 	// failing here would only depend on start-up ordering.
-	if err := s.client.MakeBucket(ctx, s.bucket, minio.MakeBucketOptions{}); err != nil {
+	if err := s.client.MakeBucket(ctx, s.bucket, minio.MakeBucketOptions{Region: s.region}); err != nil {
 		switch minio.ToErrorResponse(err).Code {
 		case "BucketAlreadyOwnedByYou", "BucketAlreadyExists":
 			return nil
@@ -483,4 +504,57 @@ func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 		}
 	}
 	return nil
+}
+
+// workloadIdentityProvider resolves AWS credentials from complete environment
+// variables (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY) or AWS workload
+// identity (EKS IRSA, ECS / EKS Pod Identity, EC2 IMDS). Unlike minio-go's
+// credentials.Chain, it fails closed and propagates IAM/STS errors rather than
+// silently downgrading requests to SignatureAnonymous.
+type workloadIdentityProvider struct {
+	env    *credentials.EnvAWS
+	iam    *credentials.IAM
+	mu     sync.Mutex
+	active credentials.Provider
+}
+
+func (p *workloadIdentityProvider) Retrieve() (credentials.Value, error) {
+	return p.RetrieveWithCredContext(nil)
+}
+
+func (p *workloadIdentityProvider) RetrieveWithCredContext(cc *credentials.CredContext) (credentials.Value, error) {
+	if p.env != nil {
+		if creds, err := p.env.RetrieveWithCredContext(cc); err == nil &&
+			strings.TrimSpace(creds.AccessKeyID) != "" &&
+			strings.TrimSpace(creds.SecretAccessKey) != "" {
+			p.mu.Lock()
+			p.active = p.env
+			p.mu.Unlock()
+			return creds, nil
+		}
+	}
+	if p.iam == nil {
+		return credentials.Value{}, fmt.Errorf("aws workload identity credentials provider is not configured")
+	}
+	creds, err := p.iam.RetrieveWithCredContext(cc)
+	if err != nil {
+		return credentials.Value{}, fmt.Errorf("aws workload identity credentials: %w", err)
+	}
+	if strings.TrimSpace(creds.AccessKeyID) == "" || strings.TrimSpace(creds.SecretAccessKey) == "" {
+		return credentials.Value{}, fmt.Errorf("aws workload identity credentials: empty access/secret key")
+	}
+	p.mu.Lock()
+	p.active = p.iam
+	p.mu.Unlock()
+	return creds, nil
+}
+
+func (p *workloadIdentityProvider) IsExpired() bool {
+	p.mu.Lock()
+	active := p.active
+	p.mu.Unlock()
+	if active == nil {
+		return true
+	}
+	return active.IsExpired()
 }

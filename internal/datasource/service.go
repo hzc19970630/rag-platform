@@ -168,6 +168,7 @@ type PermissionMappingView struct {
 // but still share the tenant boundary, credential cipher and ingestion port.
 type Service struct {
 	db            *gorm.DB
+	maintenanceDB *gorm.DB
 	authz         *authz.Service
 	cipher        *secrets.Cipher
 	fetcher       *Fetcher
@@ -178,6 +179,21 @@ type Service struct {
 	connectors  *ConnectorManager
 	runs        *SyncRunManager
 	maintenance *MaintenanceManager
+}
+
+// SetMaintenanceDB configures the BYPASSRLS handle used by cross-tenant
+// connector scheduling and stale-run expiry sweeps.
+func (s *Service) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Service) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
 }
 
 func NewService(db *gorm.DB, authorizer *authz.Service, cipher *secrets.Cipher, ingestionService *ingestion.Service, fetchOptions FetchOptions, maxItemsPerRun int) *Service {

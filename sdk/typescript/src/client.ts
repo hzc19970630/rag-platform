@@ -120,6 +120,8 @@ export type AskInput = {
   signal?: AbortSignal;
   /** Optional callback invoked as streaming delta chunks arrive. */
   onDelta?: (delta: string) => void;
+  /** Optional callback invoked if provisional deltas are revoked by citation/ACL validation. */
+  onRevoke?: (reason?: string) => void;
 };
 
 export type AskResult = {
@@ -347,7 +349,7 @@ export class RagClient {
   }
 
   async *askStream(
-    input: Omit<AskInput, "onDelta">,
+    input: Omit<AskInput, "onDelta" | "onRevoke">,
   ): AsyncGenerator<StreamEvent, void, void> {
     let sessionId = input.sessionId;
     if (!sessionId) {
@@ -393,26 +395,12 @@ export class RagClient {
       return true;
     };
 
-    for await (const event of this.streamEvents(
-      "POST",
-      `/sessions/${encodeURIComponent(sessionId)}/messages`,
-      askPayload,
-      input.signal,
-    )) {
-      if (process(event)) {
-        yield event;
-        if (complete) return;
-      }
-    }
-
-    for (let attempt = 0; attempt < 3 && !complete; attempt++) {
-      if (!tailTimeout && lastSequence === 0) break;
-      tailTimeout = false;
-      await delay(250 * (attempt + 1), input.signal);
+    let postError: unknown;
+    try {
       for await (const event of this.streamEvents(
-        "GET",
-        `/requests/${encodeURIComponent(requestId)}/events?stream=1&after=${lastSequence}`,
-        undefined,
+        "POST",
+        `/sessions/${encodeURIComponent(sessionId)}/messages`,
+        askPayload,
         input.signal,
       )) {
         if (process(event)) {
@@ -420,6 +408,68 @@ export class RagClient {
           if (complete) return;
         }
       }
+    } catch (err) {
+      if (input.signal?.aborted) throw err;
+      if (isTerminalStreamApiError(err)) throw err;
+      postError = err;
+    }
+
+    const maxConsecutiveReconnects = 5;
+    const maxTotalReconnects = 20;
+    let consecutive = 0;
+    let total = 0;
+    let lastError: unknown = postError;
+
+    while (!complete && consecutive < maxConsecutiveReconnects && total < maxTotalReconnects) {
+      if (!tailTimeout && lastSequence === 0 && postError === undefined) break;
+      tailTimeout = false;
+      total += 1;
+      await delay(Math.min(250 * 2 ** consecutive, 4_000), input.signal);
+      const before = lastSequence;
+      const replayHeaders: Record<string, string> | undefined =
+        before > 0 ? { "Last-Event-ID": `${requestId}:${before}` } : undefined;
+      try {
+        for await (const event of this.streamEvents(
+          "GET",
+          `/requests/${encodeURIComponent(requestId)}/events?stream=1&after=${before}`,
+          undefined,
+          input.signal,
+          replayHeaders,
+        )) {
+          if (process(event)) {
+            yield event;
+            if (complete) return;
+          }
+        }
+      } catch (err) {
+        if (input.signal?.aborted) throw err;
+        if (
+          err instanceof RagApiError &&
+          (err.status === 404 || err.code === "not_found") &&
+          lastSequence === 0 &&
+          postError !== undefined
+        ) {
+          throw postError;
+        }
+        if (isTerminalStreamApiError(err)) throw err;
+        lastError = err;
+      }
+      if (complete) return;
+      if (lastSequence > before) {
+        consecutive = 0;
+        lastError = undefined;
+        postError = undefined;
+      } else {
+        consecutive += 1;
+      }
+    }
+    if (!complete) {
+      if (lastError !== undefined) throw lastError;
+      throw new RagApiError(
+        0,
+        "stream_incomplete",
+        `answer stream ended before a terminal event (request ${requestId})`,
+      );
     }
   }
 
@@ -454,6 +504,14 @@ export class RagClient {
           ? (event.data as Record<string, unknown>)
           : {};
       switch (event.type) {
+        case "thinking":
+          if (data.revoked === true) {
+            content = "";
+            citations = [];
+            hasFinalAnswer = false;
+            input.onRevoke?.(typeof data.reason === "string" ? data.reason : undefined);
+          }
+          break;
         case "delta": {
           const chunk =
             typeof data.delta === "string"
@@ -573,7 +631,7 @@ export class RagClient {
       payload,
       signal,
     );
-    for await (const block of iterSseBlocks(response)) {
+    for await (const { block } of iterSseBlocks(response)) {
       const parsed = parseOpenAISseBlock(block);
       if (parsed === "DONE") {
         return;
@@ -612,22 +670,26 @@ export class RagClient {
     extraHeaders: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<Response> {
-    const effectiveSignal = this.combinedSignal(signal);
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.apiKey}`,
-      Accept: "application/json",
-      ...extraHeaders,
-    };
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method: "POST",
-      headers,
-      body: form,
-      signal: effectiveSignal,
-    });
-    if (!response.ok) {
-      throw await toApiError(response);
+    const { signal: effectiveSignal, cleanup } = this.combinedSignal(signal);
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.apiKey}`,
+        Accept: "application/json",
+        ...extraHeaders,
+      };
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: "POST",
+        headers,
+        body: form,
+        signal: effectiveSignal,
+      });
+      if (!response.ok) {
+        throw await toApiError(response);
+      }
+      return response;
+    } finally {
+      cleanup();
     }
-    return response;
   }
 
   private async *streamEvents(
@@ -635,10 +697,11 @@ export class RagClient {
     path: string,
     body: unknown,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): AsyncGenerator<StreamEvent, void, void> {
-    const response = await this.fetchWithRetry(method, path, "text/event-stream", body, signal);
-    for await (const block of iterSseBlocks(response)) {
-      const event = parseSseBlock(block);
+    const response = await this.fetchWithRetry(method, path, "text/event-stream", body, signal, extraHeaders);
+    for await (const { block, terminated } of iterSseBlocks(response)) {
+      const event = parseSseBlock(block, terminated);
       if (event) {
         yield event;
       }
@@ -663,8 +726,9 @@ export class RagClient {
     accept: string,
     body: unknown,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<Response> {
-    return this.fetchUrlWithRetry(method, `${this.baseUrl}${path}`, accept, body, signal);
+    return this.fetchUrlWithRetry(method, `${this.baseUrl}${path}`, accept, body, signal, extraHeaders);
   }
 
   private async fetchUrlWithRetry(
@@ -673,58 +737,68 @@ export class RagClient {
     accept: string,
     body: unknown,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<Response> {
     const normalizedMethod = method.toUpperCase();
     const retryable = RETRYABLE_METHODS.has(normalizedMethod);
     const maxAttempts = retryable ? this.maxRetries + 1 : 1;
-    const effectiveSignal = this.combinedSignal(signal);
+    const { signal: effectiveSignal, cleanup } = this.combinedSignal(signal);
     const hasBody = body !== undefined && normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
-    const headers = this.headers(accept, hasBody);
+    const headers = this.headers(accept, hasBody, extraHeaders);
     const serializedBody = hasBody ? JSON.stringify(body) : undefined;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      let response: Response;
-      try {
-        response = await this.fetchImpl(url, {
-          method,
-          headers,
-          body: serializedBody,
-          signal: effectiveSignal,
-        });
-      } catch (err) {
-        if (!retryable || attempt >= maxAttempts - 1 || effectiveSignal.aborted) {
-          throw err;
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        let response: Response;
+        try {
+          response = await this.fetchImpl(url, {
+            method,
+            headers,
+            body: serializedBody,
+            signal: effectiveSignal,
+          });
+        } catch (err) {
+          if (!retryable || attempt >= maxAttempts - 1 || effectiveSignal?.aborted) {
+            throw err;
+          }
+          const waitMs = computeBackoffMs(attempt, this.retryBaseDelayMs);
+          await delay(waitMs, effectiveSignal);
+          continue;
         }
-        const waitMs = computeBackoffMs(attempt, this.retryBaseDelayMs);
-        await delay(waitMs, effectiveSignal);
-        continue;
-      }
 
-      if (response.ok) {
-        return response;
-      }
+        if (response.ok) {
+          return response;
+        }
 
-      if (retryable && RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts - 1) {
-        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-        await response.body?.cancel().catch(() => {});
-        const waitMs =
-          retryAfterMs !== undefined
-            ? Math.min(retryAfterMs, MAX_RETRY_DELAY_MS)
-            : computeBackoffMs(attempt, this.retryBaseDelayMs);
-        await delay(waitMs, effectiveSignal);
-        continue;
-      }
+        if (retryable && RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts - 1) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+          await response.body?.cancel().catch(() => {});
+          const waitMs =
+            retryAfterMs !== undefined
+              ? Math.min(retryAfterMs, MAX_RETRY_DELAY_MS)
+              : computeBackoffMs(attempt, this.retryBaseDelayMs);
+          await delay(waitMs, effectiveSignal);
+          continue;
+        }
 
-      throw await toApiError(response);
+        throw await toApiError(response);
+      }
+    } finally {
+      cleanup();
     }
 
     throw new RagApiError(0, "retry_exhausted", "request failed after retries");
   }
 
-  private headers(accept: string, hasBody: boolean): Record<string, string> {
+  private headers(
+    accept: string,
+    hasBody: boolean,
+    extraHeaders?: Record<string, string>,
+  ): Record<string, string> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.apiKey}`,
       Accept: accept,
+      ...extraHeaders,
     };
     if (hasBody) {
       headers["Content-Type"] = "application/json";
@@ -732,11 +806,63 @@ export class RagClient {
     return headers;
   }
 
-  private combinedSignal(signal?: AbortSignal): AbortSignal {
+  private combinedSignal(signal?: AbortSignal): { signal?: AbortSignal; cleanup: () => void } {
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
+      return { signal, cleanup: () => {} };
+    }
     const timeout = AbortSignal.timeout(this.timeoutMs);
-    if (!signal) return timeout;
-    return AbortSignal.any([signal, timeout]);
+    if (!signal) return { signal: timeout, cleanup: () => {} };
+    return combineAbortSignals(signal, timeout);
   }
+}
+
+function combineAbortSignals(
+  first: AbortSignal,
+  second: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any([first, second]), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const forward = (source: AbortSignal) => {
+    if (!controller.signal.aborted) {
+      controller.abort(source.reason);
+    }
+  };
+  if (first.aborted) {
+    forward(first);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  if (second.aborted) {
+    forward(second);
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  const onFirst = () => {
+    second.removeEventListener("abort", onSecond);
+    forward(first);
+  };
+  const onSecond = () => {
+    first.removeEventListener("abort", onFirst);
+    forward(second);
+  };
+  first.addEventListener("abort", onFirst, { once: true });
+  second.addEventListener("abort", onSecond, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      first.removeEventListener("abort", onFirst);
+      second.removeEventListener("abort", onSecond);
+    },
+  };
+}
+
+function isTerminalStreamApiError(err: unknown): boolean {
+  if (!(err instanceof RagApiError)) return false;
+  if (err.status === 408 || err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504) {
+    return false;
+  }
+  if (err.status < 500) return true;
+  return Boolean(err.code && err.code !== "http_error");
 }
 
 function deriveOpenAIBaseUrl(baseUrl: string): string {
@@ -749,7 +875,9 @@ function deriveOpenAIBaseUrl(baseUrl: string): string {
   return `${baseUrl}/v1`;
 }
 
-async function* iterSseBlocks(response: Response): AsyncGenerator<string, void, void> {
+async function* iterSseBlocks(
+  response: Response,
+): AsyncGenerator<{ block: string; terminated: boolean }, void, void> {
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.toLowerCase().includes("text/event-stream")) {
     await response.body?.cancel().catch(() => {});
@@ -777,14 +905,14 @@ async function* iterSseBlocks(response: Response): AsyncGenerator<string, void, 
       while (separator >= 0) {
         const block = buffer.slice(0, separator);
         buffer = buffer.slice(separator + 2);
-        yield block;
+        yield { block, terminated: true };
         separator = buffer.indexOf("\n\n");
       }
     }
     buffer += decoder.decode();
     buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
     if (buffer.trim() !== "") {
-      yield buffer;
+      yield { block: buffer, terminated: false };
     }
   } finally {
     if (!finished) {
@@ -798,7 +926,7 @@ function stripSingleLeadingSpace(value: string): string {
   return value.startsWith(" ") ? value.slice(1) : value;
 }
 
-function parseSseBlock(block: string): StreamEvent | null {
+function parseSseBlock(block: string, terminated = true): StreamEvent | null {
   let eventType = "";
   let eventId = "";
   const dataLines: string[] = [];
@@ -820,6 +948,11 @@ function parseSseBlock(block: string): StreamEvent | null {
   try {
     parsed = JSON.parse(payload);
   } catch (err) {
+    // A TCP FIN mid-frame leaves an unterminated trailing JSON fragment at EOF;
+    // drop it per WHATWG SSE so askStream can reconnect from lastSequence.
+    if (!terminated) {
+      return null;
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new RagPlatformError(0, "invalid_sse_event", `failed to parse SSE event JSON: ${detail}`);
   }
@@ -837,10 +970,13 @@ function parseSseBlock(block: string): StreamEvent | null {
 }
 
 function parseOpenAISseBlock(block: string): OpenAIChatCompletionChunk | "DONE" | null {
+  let eventType = "";
   const dataLines: string[] = [];
   for (const line of block.split("\n")) {
     if (line === "" || line.startsWith(":")) continue;
-    if (line.startsWith("data:")) {
+    if (line.startsWith("event:")) {
+      eventType = stripSingleLeadingSpace(line.slice(6)).trim();
+    } else if (line.startsWith("data:")) {
       dataLines.push(stripSingleLeadingSpace(line.slice(5)));
     }
   }
@@ -857,6 +993,35 @@ function parseOpenAISseBlock(block: string): OpenAIChatCompletionChunk | "DONE" 
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new RagPlatformError(0, "invalid_sse_event", "OpenAI SSE JSON payload must be an object");
+  }
+  const record = parsed as Record<string, unknown>;
+  if ("error" in record && record.error !== undefined && record.error !== null) {
+    let code = "stream_error";
+    let message = "";
+    if (typeof record.error === "string") {
+      code = record.error || code;
+    } else if (typeof record.error === "object" && !Array.isArray(record.error)) {
+      const errObj = record.error as Record<string, unknown>;
+      if (typeof errObj.code === "string" && errObj.code) code = errObj.code;
+      else if (typeof errObj.type === "string" && errObj.type) code = errObj.type;
+      if (typeof errObj.message === "string") message = errObj.message;
+    }
+    throw new RagApiError(0, code, message);
+  }
+  if (eventType === "error" || record.type === "error") {
+    const nested =
+      record.data !== null && typeof record.data === "object" && !Array.isArray(record.data)
+        ? (record.data as Record<string, unknown>)
+        : undefined;
+    const code =
+      (typeof record.code === "string" && record.code) ||
+      (typeof nested?.code === "string" && nested.code) ||
+      "stream_error";
+    const message =
+      (typeof record.message === "string" && record.message) ||
+      (typeof nested?.message === "string" && nested.message) ||
+      "";
+    throw new RagApiError(0, code, message);
   }
   return parsed as OpenAIChatCompletionChunk;
 }

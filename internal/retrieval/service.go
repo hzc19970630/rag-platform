@@ -526,18 +526,20 @@ func (s *Service) coverageNotices(ctx context.Context, scope authz.Authorization
 	if denyAll {
 		return nil
 	}
-	query := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
-		Where("knowledge_base_id IN ? AND status = ? AND (storage_mode <> ? OR parse_truncated = ? OR skipped_images > 0 OR skipped_charts > 0 OR skipped_notes > 0)",
-			knowledgeBaseIDs, "EVIDENCE_READY", "full", true)
-	if filterClause != "" {
-		existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = document_versions.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = document_versions.id AND " + filterClause + ")"
-		args := append([]any{scope.TenantID}, filterArgs...)
-		query = query.Where(existsSQL, args...)
-	} else {
-		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = document_versions.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = document_versions.id)", scope.TenantID)
-	}
 	var versions []models.DocumentVersion
-	if err := query.Order("updated_at DESC").Limit(20).Find(&versions).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
+		query := tenantdb.MustScoped(tx, scope.TenantID).
+			Where("knowledge_base_id IN ? AND status = ? AND (storage_mode <> ? OR parse_truncated = ? OR skipped_images > 0 OR skipped_charts > 0 OR skipped_notes > 0)",
+				knowledgeBaseIDs, "EVIDENCE_READY", "full", true)
+		if filterClause != "" {
+			existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = document_versions.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = document_versions.id AND " + filterClause + ")"
+			args := append([]any{scope.TenantID}, filterArgs...)
+			query = query.Where(existsSQL, args...)
+		} else {
+			query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = document_versions.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = document_versions.id)", scope.TenantID)
+		}
+		return query.Order("updated_at DESC").Limit(20).Find(&versions).Error
+	}); err != nil {
 		return nil
 	}
 	notices := make([]CoverageNotice, 0, len(versions))

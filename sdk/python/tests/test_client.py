@@ -732,3 +732,123 @@ def test_build_timeout_respects_small_caller_timeouts() -> None:
             assert api._http.timeout == httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0)
 
     asyncio.run(check_async_timeout())
+
+
+def test_p0_7_sse_unicode_separators_keepalive_revocation_progress_reconnect_and_openai_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_platform.client import _iter_sse_lines_from_bytes
+
+    # 1. Byte-stream SSE preserves U+2028/U+2029 inside JSON, handles split UTF-8 & CRLF, skips empty data: keepalive.
+    raw = (
+        '\ufeffevent: delta\r\ndata: {"type":"delta","sequence":1,"data":{"delta":"你好\u2028世界\u2029!"}}\r\n\r\n'
+        "data:\r\n\r\n"
+        'event: complete\ndata: {"type":"complete","sequence":2,"data":{"status":"COMPLETED"}}\n\n'
+    ).encode("utf-8")
+    # Split every 5 bytes to cut across multi-byte UTF-8 and CRLF boundaries.
+    chunks = [raw[i : i + 5] for i in range(0, len(raw), 5)]
+    parsed = list(_iter_sse(_iter_sse_lines_from_bytes(iter(chunks))))
+    assert len(parsed) == 2
+    assert parsed[0]["data"]["delta"] == "你好\u2028世界\u2029!"
+    assert parsed[1]["type"] == "complete"
+
+    # 2. thinking.revoked resets provisional deltas and invokes on_revoke (sync & async).
+    revoked_sse = (
+        'event: delta\ndata: {"request_id":"req-rv","sequence":1,"type":"delta","data":{"delta":"Leaked draft"}}\n\n'
+        'event: thinking\ndata: {"request_id":"req-rv","sequence":2,"type":"thinking","data":{"revoked":true,"reason":"citation_rejected"}}\n\n'
+        'event: answer\ndata: {"request_id":"req-rv","sequence":3,"type":"answer","data":{"content":"Refused.","status":"REFUSED"}}\n\n'
+        'event: complete\ndata: {"request_id":"req-rv","sequence":4,"type":"complete","data":{"status":"REFUSED"}}\n\n'
+    ).encode("utf-8")
+
+    def revoke_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=revoked_sse)
+
+    sync_revokes: list[str] = []
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(revoke_handler)) as api:
+        res = api.ask("q", session_id="s1", request_id="req-rv", on_revoke=sync_revokes.append)
+        assert res.content == "Refused."
+        assert res.status == "REFUSED"
+        assert sync_revokes == ["citation_rejected"]
+
+    # 3. Progress-resetting reconnects work across >3 windows and send Last-Event-ID.
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    seen_ids: list[str | None] = []
+    step = 0
+
+    def multi_window_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal step
+        if request.url.path.endswith("/sessions/s1/messages"):
+            body = (
+                'event: delta\ndata: {"request_id":"req-mw","sequence":1,"type":"delta","data":{"delta":"w0-"}}\n\n'
+                'event: error\ndata: {"request_id":"req-mw","sequence":0,"type":"error","data":{"code":"tail_timeout"}}\n\n'
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode("utf-8"))
+        seen_ids.append(request.headers.get("last-event-id"))
+        step += 1
+        seq = step + 1
+        if step < 5:
+            body = (
+                f'event: delta\ndata: {{"request_id":"req-mw","sequence":{seq},"type":"delta","data":{{"delta":"w{step}-"}}}}\n\n'
+                'event: error\ndata: {"request_id":"req-mw","sequence":0,"type":"error","data":{"code":"tail_timeout"}}\n\n'
+            )
+        else:
+            body = f'event: complete\ndata: {{"request_id":"req-mw","sequence":{seq},"type":"complete","data":{{"status":"COMPLETED"}}}}\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode("utf-8"))
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(multi_window_handler)) as api:
+        mw = api.ask("long q", session_id="s1", request_id="req-mw")
+        assert mw.content == "w0-w1-w2-w3-w4-"
+        assert seen_ids == ["req-mw:1", "req-mw:2", "req-mw:3", "req-mw:4", "req-mw:5"]
+
+    # 4. OpenAI chat_completions_stream raises RagApiError on mid-stream error frame.
+    openai_err = (
+        'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
+        'data: {"error":{"code":"model_error","type":"server_error","message":"upstream failed"}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    def openai_err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=openai_err)
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(openai_err_handler)) as api:
+        with pytest.raises(RagApiError) as err_info:
+            list(api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]))
+        assert err_info.value.code == "model_error"
+        assert "upstream failed" in err_info.value.message
+
+    # 5. Async client parity: revocation, OpenAI mid-stream error, and premature EOF error.
+    async def run_async() -> None:
+        async def noop_sleep(_: float) -> None:
+            return None
+
+        monkeypatch.setattr(asyncio, "sleep", noop_sleep)
+        async_revokes: list[str] = []
+
+        async def on_rev(reason: str) -> None:
+            async_revokes.append(reason)
+
+        async with AsyncRagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(revoke_handler)) as api:
+            ares = await api.ask("q", session_id="s1", request_id="req-rv", on_revoke=on_rev)
+            assert ares.content == "Refused."
+            assert async_revokes == ["citation_rejected"]
+
+        async with AsyncRagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(openai_err_handler)) as api:
+            with pytest.raises(RagApiError) as aerr:
+                async for _ in api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]):
+                    pass
+            assert aerr.value.code == "model_error"
+
+        trunc = b'event: delta\ndata: {"request_id":"req-tr","sequence":1,"type":"delta","data":{"delta":"cut"}}\n\n'
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=trunc)
+            ),
+        ) as api:
+            with pytest.raises(RagApiError) as terr:
+                async for _ in api.ask_stream("q", session_id="s1", request_id="req-tr"):
+                    pass
+            assert terr.value.code == "stream_incomplete"
+
+    asyncio.run(run_async())

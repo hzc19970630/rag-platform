@@ -173,12 +173,12 @@ func TestChunkRevisionsStrictRLSIsolation(t *testing.T) {
 		t.Fatalf("probe chunk_revisions policy: %v", err)
 	}
 	if !strictPolicy {
-		t.Skip("chunk_revisions has no tenant_isolation policy; apply migration 0048")
+		skipOrFailInCI(t, "chunk_revisions has no tenant_isolation policy; apply migration 0048")
 	}
 
 	var hasRole bool
 	if err := conn.QueryRowContext(ctx, "SELECT to_regrole('rag_app') IS NOT NULL").Scan(&hasRole); err != nil || !hasRole {
-		t.Skip("rag_app does not exist; run make m13-rls-setup")
+		skipOrFailInCI(t, "rag_app does not exist; run make m13-rls-setup")
 	}
 
 	tx, err := conn.BeginTx(ctx, nil)
@@ -255,7 +255,15 @@ func TestMarkDocumentStaleMarksGraphSnapshotUnderStrictRLSPostgres(t *testing.T)
 		t.Fatalf("probe graph_snapshots policy: %v", err)
 	}
 	if !strictPolicy {
-		t.Skip("graph_snapshots has no strict tenant_isolation policy")
+		skipOrFailInCI(t, "graph_snapshots has no strict tenant_isolation policy")
+	}
+
+	var hasRole bool
+	if err := db.Raw("SELECT to_regrole('rag_app') IS NOT NULL").Scan(&hasRole).Error; err != nil {
+		t.Fatalf("probe rag_app: %v", err)
+	}
+	if !hasRole {
+		skipOrFailInCI(t, "rag_app does not exist; run make m13-rls-setup (never silently fall back to superuser)")
 	}
 
 	now := time.Now().UTC()
@@ -341,10 +349,6 @@ func TestMarkDocumentStaleMarksGraphSnapshotUnderStrictRLSPostgres(t *testing.T)
 		}
 	}
 
-	var hasRole bool
-	if err := db.Raw("SELECT to_regrole('rag_app') IS NOT NULL").Scan(&hasRole).Error; err != nil {
-		t.Fatalf("probe rag_app: %v", err)
-	}
 	runStale := func(targetDB *gorm.DB) error {
 		proj := knowledgeprojection.NewService(knowledgeprojection.Options{
 			DB:    targetDB,
@@ -352,17 +356,13 @@ func TestMarkDocumentStaleMarksGraphSnapshotUnderStrictRLSPostgres(t *testing.T)
 		})
 		return proj.MarkDocumentStale(ctx, tenA, kbA, docA, verA, "chunk_edited")
 	}
-	if hasRole {
-		if err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Exec("SET LOCAL ROLE rag_app").Error; err != nil {
-				return err
-			}
-			return runStale(tx)
-		}); err != nil {
-			t.Fatalf("MarkDocumentStale as rag_app under strict RLS: %v", err)
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL ROLE rag_app").Error; err != nil {
+			return err
 		}
-	} else if err := runStale(db); err != nil {
-		t.Fatalf("MarkDocumentStale: %v", err)
+		return runStale(tx)
+	}); err != nil {
+		t.Fatalf("MarkDocumentStale as rag_app under strict RLS: %v", err)
 	}
 
 	var gotA, gotB models.GraphSnapshot

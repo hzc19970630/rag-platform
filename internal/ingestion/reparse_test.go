@@ -535,3 +535,149 @@ func TestReparseVersionRejectsConcurrentNewerVersion(t *testing.T) {
 		t.Fatalf("LatestVersionID = %s, want untouched newer version %s", reloaded.LatestVersionID, newerVersionID)
 	}
 }
+
+// P0-2 Regression: Reparsing an EVIDENCE_READY document must keep the live
+// version searchable while the candidate runs and if the candidate fails, then
+// atomically cut over and supersede the old version when StageIndex succeeds.
+func TestReparseKeepsPreviousVersionSearchableUntilCutoverOrOnFailure(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	now := time.Now().UTC()
+	if err := db.Create(&models.Chunk{
+		ID: "chunk-live-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", Ordinal: 0, Content: "live searchable text",
+		ContentHash: "h-live", Status: StatusEvidenceReady, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed live chunk: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-live-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", ContentHash: "h-live", ACLVersion: 1,
+		Status: StatusEvidenceReady, PackageJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed live package: %v", err)
+	}
+
+	reparsed, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("Reparse: %v", err)
+	}
+
+	// 1. Immediately after enqueuing Reparse, doc-a and ver-1 MUST remain live.
+	var doc models.Document
+	var oldVer models.DocumentVersion
+	var liveChunk models.Chunk
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("load doc: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != "ver-1" {
+		t.Fatalf("live document blacked out during reparse: status=%s latest=%s", doc.Status, doc.LatestVersionID)
+	}
+	if err := db.First(&oldVer, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("load old version: %v", err)
+	}
+	if oldVer.Status != StatusEvidenceReady {
+		t.Fatalf("old version superseded prematurely: status=%s", oldVer.Status)
+	}
+	if err := db.First(&liveChunk, "id = ?", "chunk-live-1").Error; err != nil {
+		t.Fatalf("load live chunk: %v", err)
+	}
+	if liveChunk.Status != StatusEvidenceReady {
+		t.Fatalf("live chunk marked stale prematurely: status=%s", liveChunk.Status)
+	}
+
+	// 2. If the candidate fails, doc-a and ver-1 STILL remain live and searchable.
+	if err := failStageRecords(db, Task{
+		Envelope: Envelope{
+			TenantID: "tenant-a", PipelineRunID: reparsed.Pipeline.ID,
+			DocumentVersionID: reparsed.Version.ID, IdempotencyKey: reparsed.Stages[0].IdempotencyKey,
+		},
+	}, "ocr_unavailable", "simulated parse failure", now); err != nil {
+		t.Fatalf("failStageRecords: %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after failed reparse: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != "ver-1" {
+		t.Fatalf("failed reparse broke live document: status=%s latest=%s", doc.Status, doc.LatestVersionID)
+	}
+	// A transient failure on the newest shadow candidate must STILL pass isCurrent
+	// so Asynq retries and operator RetryDeadLetter execute rather than being swallowed.
+	retryWorker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
+	stillCurrent, err := retryWorker.isCurrent(ctx, Task{
+		Stage: StageParse,
+		Envelope: Envelope{
+			TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: reparsed.Version.ID, PipelineRunID: reparsed.Pipeline.ID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("isCurrent after transient shadow failure: %v", err)
+	}
+	if !stillCurrent {
+		t.Fatalf("transiently failed latest shadow candidate must remain current for retries")
+	}
+
+	// 3. A subsequent successful reparse supersedes the failed shadow candidate
+	// and cuts over atomically at StageIndex.
+	reparsed2, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("second Reparse: %v", err)
+	}
+	staleAfterNewer, err := retryWorker.isCurrent(ctx, Task{
+		Stage: StageParse,
+		Envelope: Envelope{
+			TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: reparsed.Version.ID, PipelineRunID: reparsed.Pipeline.ID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("isCurrent on superseded failed shadow candidate: %v", err)
+	}
+	if staleAfterNewer {
+		t.Fatalf("older failed shadow candidate must become stale once a newer reparse exists")
+	}
+	// Seed embedded chunks on candidate version and execute StageIndex.
+	if err := db.Create(&models.Chunk{
+		ID: "cand-parent", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: reparsed2.Version.ID, Ordinal: 0, Content: "new text",
+		ContentHash: "h-new-p", Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed candidate parent: %v", err)
+	}
+	parentID := "cand-parent"
+	if err := db.Create(&models.Chunk{
+		ID: "cand-child", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: reparsed2.Version.ID, ParentID: parentID, Ordinal: 0, Content: "new text",
+		ContentHash: "h-new-c", Status: StatusEmbedded, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed candidate child: %v", err)
+	}
+	writer := &recordingIndexWriter{}
+	worker := NewPipelineWorker(db, objects, nil, nil, writer, nil, 0)
+	if err := worker.index(ctx, Task{
+		Stage: StageIndex,
+		Envelope: Envelope{
+			SchemaVersion: SchemaTask,
+			TenantID:      "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: reparsed2.Version.ID, PipelineRunID: reparsed2.Pipeline.ID,
+			IdempotencyKey: reparsed2.Pipeline.ID + ":" + StageIndex,
+		},
+	}); err != nil {
+		t.Fatalf("candidate StageIndex cutover: %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after cutover: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != reparsed2.Version.ID {
+		t.Fatalf("StageIndex failed to atomically cut over: status=%s latest=%s want %s", doc.Status, doc.LatestVersionID, reparsed2.Version.ID)
+	}
+	if err := db.First(&oldVer, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("reload old version after cutover: %v", err)
+	}
+	if oldVer.Status != StatusCancelled || oldVer.ErrorCode != "superseded" {
+		t.Fatalf("old version not superseded after cutover: status=%s code=%s", oldVer.Status, oldVer.ErrorCode)
+	}
+}

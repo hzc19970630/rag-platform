@@ -23,10 +23,24 @@ import (
 const maxRelationInBatch = 1000
 
 type Store struct {
-	db *gorm.DB
+	db            *gorm.DB
+	maintenanceDB *gorm.DB
 }
 
 func New(db *gorm.DB) *Store { return &Store{db: db} }
+
+func (s *Store) SetMaintenanceDB(db *gorm.DB) {
+	if s != nil {
+		s.maintenanceDB = db
+	}
+}
+
+func (s *Store) maintDB() *gorm.DB {
+	if s != nil && s.maintenanceDB != nil {
+		return s.maintenanceDB
+	}
+	return s.db
+}
 
 var _ relationstore.RelationStore = (*Store)(nil)
 
@@ -102,7 +116,7 @@ func (s *Store) SnapshotByRun(ctx context.Context, runID string) (*relationstore
 			return nil, fmt.Errorf("load graph snapshot for run: %w", err)
 		}
 	} else {
-		err := tenantdb.Unscoped(s.db.WithContext(ctx), "relationstore: lookup snapshot by globally unique projection_run_id").
+		err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "relationstore: lookup snapshot by globally unique projection_run_id").
 			Where("projection_run_id = ?", runID).First(&row).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, fmt.Errorf("load graph snapshot for run: %w", err)
@@ -123,7 +137,8 @@ func (s *Store) resolveSnapshotTenant(ctx context.Context, snapshotID string) (s
 	var row struct {
 		TenantID string `gorm:"column:tenant_id"`
 	}
-	err := s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).
+	err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "relationstore: resolve snapshot tenant").
+		Model(&models.GraphSnapshot{}).
 		Select("tenant_id").Where("id = ?", snapshotID).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return "", false, nil
@@ -581,7 +596,7 @@ func (s *Store) MarkStale(ctx context.Context, snapshotIDs []string, now time.Ti
 			return updateBatch(tenantdb.MustScoped(tx, tenantID))
 		})
 	}
-	return updateBatch(tenantdb.Unscoped(s.db.WithContext(ctx), "maintenance sweep: mark stale graph snapshots across tenants"))
+	return updateBatch(tenantdb.Unscoped(s.maintDB().WithContext(ctx), "maintenance sweep: mark stale graph snapshots across tenants"))
 }
 
 func (s *Store) MarkStaleByKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string, now time.Time) error {
@@ -612,7 +627,7 @@ func (s *Store) MarkStaleByDocument(ctx context.Context, tenantID, knowledgeBase
 
 func (s *Store) StaleSnapshotIDs(ctx context.Context) ([]string, error) {
 	var staleIDs []string
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "maintenance sweep: detect stale graph snapshots across tenants").Table("graph_snapshots gs").
+	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "maintenance sweep: detect stale graph snapshots across tenants").Table("graph_snapshots gs").
 		Select("gs.id").
 		Where("gs.status IN ?", []string{models.GraphSnapshotActive, models.GraphSnapshotPending}).
 		Where(`gs.acl_version <> (SELECT kb.acl_version FROM knowledge_bases kb WHERE kb.id = gs.knowledge_base_id)

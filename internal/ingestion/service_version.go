@@ -170,6 +170,13 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		}
 	}
 	if !isNewDocument {
+		source := "api"
+		if createMissing {
+			source = "connector"
+		}
+		if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "upload_new_version", input.RequestID, principal.IPAddress, principal.UserAgent, source); err != nil {
+			return UploadResult{}, err
+		}
 		if restoreDeleted && document.DeletedAt != nil {
 			if err := s.clearTombstone(ctx, principal.TenantID, document.ID); err != nil {
 				return UploadResult{}, err
@@ -260,7 +267,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 	cleanupObject := input.StoredObject == nil
 	defer func() {
 		if cleanupObject {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), objectCleanupTimeout)
+			cleanupCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), principal.TenantID), objectCleanupTimeout)
 			defer cancel()
 			_ = s.objects.Delete(cleanupCtx, objectKey)
 		}
@@ -284,11 +291,10 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 			return err
 		}
 		if !isNewDocument || (createMissing && documentID != "") {
-			var lockedDoc models.Document
-			loadErr := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND id = ?", input.KnowledgeBaseID, documentID).
-				First(&lockedDoc).Error
+			lockedDoc, loadErr := lockDocumentForUpdate(tx, principal.TenantID, documentID)
 			switch {
+			case loadErr == nil && lockedDoc.KnowledgeBaseID != input.KnowledgeBaseID:
+				return apperror.ErrNotFound
 			case loadErr == nil:
 				if !restoreDeleted && lockedDoc.DeletedAt != nil {
 					return apperror.ErrNotFound
@@ -308,6 +314,13 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 				return err
 			}
 		} else {
+			source := "api"
+			if createMissing {
+				source = "connector"
+			}
+			if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "upload_new_version", input.RequestID, principal.IPAddress, principal.UserAgent, source); err != nil {
+				return err
+			}
 			var currentVersion models.DocumentVersion
 			if document.LatestVersionID != "" && tenantdb.MustScoped(tx, principal.TenantID).First(&currentVersion, "id = ?", document.LatestVersionID).Error == nil {
 				if err := tx.Model(&currentVersion).Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by a newer document version"}).Error; err != nil {
@@ -319,6 +332,9 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 				if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.EvidencePackage{}).Where("document_version_id = ?", currentVersion.ID).Update("status", StatusStale).Error; err != nil {
 					return err
 				}
+			}
+			if err := cancelOtherPipelines(tx, principal.TenantID, document.ID, versionID); err != nil {
+				return err
 			}
 			now := time.Now()
 			updates := map[string]any{"filename": input.Filename, "mime_type": mimeType, "status": StatusStored, "latest_version_id": versionID, "updated_at": now}

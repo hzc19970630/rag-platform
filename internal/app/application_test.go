@@ -500,3 +500,20 @@ func TestMergeIndexReportsPreservesLegacyChunksHistogramWhenVariantEmpty(t *test
 		t.Fatalf("populated variant histogram should replace legacy histogram, got %+v", mergedPopulated.DimensionHistogram)
 	}
 }
+
+func TestMaintenancePoolOptionsCapsWorkerAndAPI(t *testing.T) {
+	base := persistence.PoolOptions{MaxOpenConns: 20, MaxIdleConns: 10, ConnMaxLifetime: 30 * time.Minute}
+	workerPool := maintenancePoolOptions(base, RoleWorker)
+	if workerPool.MaxOpenConns != 6 || workerPool.MaxIdleConns != 2 || workerPool.ConnMaxLifetime != base.ConnMaxLifetime {
+		t.Fatalf("unexpected worker maintenance pool: %+v", workerPool)
+	}
+	apiPool := maintenancePoolOptions(base, RoleAPI)
+	if apiPool.MaxOpenConns != 10 || apiPool.MaxIdleConns != 4 || apiPool.ConnMaxLifetime != base.ConnMaxLifetime {
+		t.Fatalf("unexpected api maintenance pool: %+v", apiPool)
+	}
+	small := persistence.PoolOptions{MaxOpenConns: 3, MaxIdleConns: 3}
+	cappedSmall := maintenancePoolOptions(small, RoleWorker)
+	if cappedSmall.MaxOpenConns != 3 || cappedSmall.MaxIdleConns != 2 {
+		t.Fatalf("unexpected small maintenance pool: %+v", cappedSmall)
+	}
+}

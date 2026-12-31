@@ -166,6 +166,23 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 	var knowledgeBase struct{ ACLVersion int64 }
 	packageID := task.PackageID
 	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Establish global lock order (documents -> document_versions) so
+		// concurrent StageIndex cutovers, Reparse, ActivateVersion, and Upload
+		// never AB-BA deadlock in PostgreSQL.
+		var doc models.Document
+		docQuery := tenantdb.MustScoped(tx, version.TenantID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			docQuery = docQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := docQuery.Where("id = ?", version.DocumentID).First(&doc).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrVersionSuperseded
+			}
+			return err
+		}
+		if doc.DeletedAt != nil || doc.Status == StatusCancelled {
+			return apperror.ErrVersionSuperseded
+		}
 		locked, writable, err := lockVersionForWrite(tx, version.TenantID, version.ID)
 		if err != nil {
 			return err
@@ -174,6 +191,38 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 			return apperror.ErrVersionSuperseded
 		}
 		version = locked
+		if doc.LatestVersionID != "" && doc.LatestVersionID != version.ID {
+			if doc.Status != StatusEvidenceReady {
+				return apperror.ErrVersionSuperseded
+			}
+			var currentLatest models.DocumentVersion
+			if err := tenantdb.MustScoped(tx, version.TenantID).Select("id, version").First(&currentLatest, "id = ?", doc.LatestVersionID).Error; err == nil {
+				if version.Version <= currentLatest.Version {
+					return apperror.ErrVersionSuperseded
+				}
+			}
+			// Refuse shadow cutover if a newer non-cancelled version already exists
+			// (for example a concurrent upload or newer reparse).
+			var newerCount int64
+			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.DocumentVersion{}).
+				Where("document_id = ? AND version > ? AND status <> ?", version.DocumentID, version.Version, StatusCancelled).
+				Count(&newerCount).Error; err != nil {
+				return err
+			}
+			if newerCount > 0 {
+				return apperror.ErrVersionSuperseded
+			}
+			if w.legalHold != nil {
+				match, holdErr := w.legalHold.CheckDocumentHold(tenantdb.WithTenant(ctx, version.TenantID), version.TenantID, version.KnowledgeBaseID, version.DocumentID, []string{doc.LatestVersionID, version.ID})
+				if holdErr != nil {
+					return holdErr
+				}
+				if match != nil {
+					w.legalHold.RecordBlockedDeletion(tenantdb.WithTenant(ctx, version.TenantID), version.TenantID, task.ActorID, "reparse_cutover", "document", version.DocumentID, task.RequestID, "", "", *match, "worker")
+					return apperror.Terminalf(apperror.CodeLegalHoldActive, "legal hold %s (case %s) blocks replacing live document version", match.HoldID, match.CaseNumber)
+				}
+			}
+		}
 		var chunks []models.Chunk
 		// Indexing is also replayed after a restart, so chunks that a previous
 		// attempt already marked ready still belong in the package.
@@ -220,7 +269,24 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 		if result.RowsAffected == 0 {
 			return apperror.ErrVersionSuperseded
 		}
-		return tx.Model(&models.Document{}).Where("id = ? AND latest_version_id = ?", version.DocumentID, version.ID).Update("status", StatusEvidenceReady).Error
+		// P0-2 (Atomic Zero-Downtime Cutover): If a prior ready version was kept
+		// live during shadow reparse, supersede it NOW atomically as we flip
+		// latest_version_id to the newly ready replacement.
+		if doc.LatestVersionID != "" && doc.LatestVersionID != version.ID {
+			if err := supersedeVersion(tx, version.TenantID, doc.LatestVersionID, "superseded by reparse"); err != nil {
+				return err
+			}
+			if err := cancelOtherPipelines(tx, version.TenantID, version.DocumentID, version.ID); err != nil {
+				return err
+			}
+		}
+		docUpdates := map[string]any{"status": StatusEvidenceReady, "latest_version_id": version.ID, "updated_at": now}
+		if strings.TrimSpace(version.IndexMode) != "" {
+			docUpdates["index_mode"] = version.IndexMode
+		}
+		return tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).
+			Where("id = ?", version.DocumentID).
+			Updates(docUpdates).Error
 	})
 	if err != nil {
 		return err

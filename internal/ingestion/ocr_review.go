@@ -258,6 +258,9 @@ func (s *Service) RetryDocumentPageOCR(ctx context.Context, principal authz.Prin
 	if err != nil {
 		return OCRPageRetryResult{}, err
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "retry_page_ocr", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+		return OCRPageRetryResult{}, err
+	}
 	if document.LatestVersionID == "" {
 		return OCRPageRetryResult{}, apperror.ErrNotReady
 	}
@@ -398,10 +401,14 @@ func (s *Service) probePDFTotalPages(ctx context.Context, document models.Docume
 	return res.TotalPages
 }
 
-func ensureDocumentIdleForMutation(ctx context.Context, db *gorm.DB, tenantID, documentID, knowledgeBaseID, versionID string) error {
-	if _, active, err := findActivePipeline(db.WithContext(ctx), tenantID, documentID, versionID); err != nil {
-		return err
-	} else if active {
+func ensureDocumentIdleForMutation(ctx context.Context, db *gorm.DB, tenantID, documentID, knowledgeBaseID, _ string) error {
+	var activeCount int64
+	if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).Model(&models.PipelineRun{}).
+		Where("document_id = ? AND status NOT IN ?", documentID, terminalPipelineStatuses).
+		Count(&activeCount).Error; err != nil {
+		return fmt.Errorf("check active pipeline: %w", err)
+	}
+	if activeCount > 0 {
 		return fmt.Errorf("%w: document is currently processing", apperror.ErrConflict)
 	}
 	var migrating int64

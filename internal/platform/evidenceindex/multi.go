@@ -158,6 +158,16 @@ func (w *MultiWriter) IndexVersion(ctx context.Context, versionID string) error 
 	if err != nil {
 		return fmt.Errorf("load metadata for publish version %s: %w", versionID, err)
 	}
+	isLatest, err := w.isDocumentLatestVersion(ctx, meta.tenantID, meta.documentID, versionID)
+	if err != nil {
+		return fmt.Errorf("check latest version for publish %s: %w", versionID, err)
+	}
+	if !isLatest {
+		// Another version became latest (for example via rollback or a newer
+		// upload) before this post-commit external index call ran; skip writing
+		// stale chunks and never delete the newly active version.
+		return nil
+	}
 	rows, err := w.loadPublishableChunks(ctx, meta.tenantID, versionID)
 	if err != nil {
 		return fmt.Errorf("load publishable chunks for version %s: %w", versionID, err)
@@ -380,12 +390,39 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 	return meta, revisions, nil
 }
 
+func (w *MultiWriter) isDocumentLatestVersion(ctx context.Context, tenantID, documentID, versionID string) (bool, error) {
+	if w.pg == nil || w.pg.db == nil || strings.TrimSpace(documentID) == "" {
+		return true, nil
+	}
+	var doc models.Document
+	err := tenantdb.InTx(ctx, w.pg.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Select("latest_version_id, deleted_at").Where("id = ?", documentID).First(&doc).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return doc.DeletedAt == nil && doc.LatestVersionID == versionID, nil
+}
+
 func (w *MultiWriter) loadSupersededVersionIDs(ctx context.Context, tenantID, documentID, currentVersionID string) ([]string, error) {
 	if w.pg == nil || w.pg.db == nil || strings.TrimSpace(documentID) == "" {
 		return nil, nil
 	}
 	var ids []string
 	err := tenantdb.InTx(ctx, w.pg.db, tenantID, func(tx *gorm.DB) error {
+		var doc models.Document
+		if err := tenantdb.MustScoped(tx, tenantID).Select("latest_version_id, deleted_at").Where("id = ?", documentID).First(&doc).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if doc.DeletedAt != nil || doc.LatestVersionID != currentVersionID {
+			return nil
+		}
 		return tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
 			Where("document_id = ? AND id <> ?", documentID, currentVersionID).
 			Order("id").

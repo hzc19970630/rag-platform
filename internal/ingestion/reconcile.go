@@ -50,6 +50,9 @@ func (s *Service) reconcile(ctx context.Context, tenantID string, staleAfter tim
 	if staleAfter <= 0 {
 		staleAfter = 5 * time.Minute
 	}
+	if tenantID != "" {
+		ctx = tenantdb.WithTenant(ctx, tenantID)
+	}
 	report := ReconcileReport{}
 	now := time.Now()
 	cutoff := now.Add(-staleAfter)
@@ -92,11 +95,10 @@ func (s *Service) reconcile(ctx context.Context, tenantID string, staleAfter tim
 // reconcileBase returns the session for one sweep step. The all-tenant pass is
 // the only unscoped sweep; the per-tenant pass scopes every by-tenant query.
 func (s *Service) reconcileBase(ctx context.Context, tenantID string) *gorm.DB {
-	base := s.db.WithContext(ctx)
 	if tenantID == "" {
-		return tenantdb.Unscoped(base, "reconcile-all-tenants")
+		return tenantdb.Unscoped(s.maintDB().WithContext(ctx), "reconcile-all-tenants")
 	}
-	return base
+	return s.db.WithContext(tenantdb.WithTenant(ctx, tenantID))
 }
 
 func (s *Service) repairDocumentStatuses(ctx context.Context, base *gorm.DB, tenantID string, now time.Time) (int64, error) {
@@ -282,8 +284,9 @@ func (s *Service) requeueStaleStages(ctx context.Context, base *gorm.DB, tenantI
 			}
 			return requeued, cancelled, fmt.Errorf("load stage document: %w", err)
 		}
-		if document.DeletedAt != nil || document.LatestVersionID != version.ID {
-			if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		isShadowReparseCandidate := document.Status == StatusEvidenceReady && document.LatestVersionID != version.ID && version.Status != StatusCancelled && version.Status != StatusFailed && version.Status != StatusEvidenceReady
+		if document.DeletedAt != nil || version.Status == StatusCancelled || (document.LatestVersionID != version.ID && !isShadowReparseCandidate) {
+			if err := tenantdb.InTx(ctx, s.db, pipeline.TenantID, func(tx *gorm.DB) error {
 				if err := cancelStages(tx, pipeline.ID, "superseded"); err != nil {
 					return err
 				}
@@ -321,7 +324,7 @@ func (s *Service) enqueueReconciledTask(ctx context.Context, task Task) (bool, e
 	}
 	now := time.Now()
 	queued := false
-	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = tenantdb.InTx(ctx, s.db, task.TenantID, func(tx *gorm.DB) error {
 		requeued, err := pipeline.RequeueEvent(tx, models.OutboxEvent{
 			TenantID: task.TenantID, AggregateType: "pipeline_run", AggregateID: task.PipelineRunID,
 			EventType: "document." + task.Stage, IdempotencyKey: task.IdempotencyKey, Payload: string(payload),
@@ -343,7 +346,7 @@ func (s *Service) enqueueReconciledTask(ctx context.Context, task Task) (bool, e
 }
 
 func (s *Service) failReconciledStage(ctx context.Context, task Task, code, message string) error {
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return tenantdb.InTx(ctx, s.db, task.TenantID, func(tx *gorm.DB) error {
 		now := time.Now()
 		if err := failStageRecords(tx, task, code, message, now); err != nil {
 			return err

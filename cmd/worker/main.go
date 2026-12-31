@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -115,7 +116,14 @@ func runWorker() error {
 	logger.Info("embedding_adapter_ready", "source", cfg.Embedding.Source, "model", cfg.Embedding.Model, "dimension", cfg.Embedding.Dimension)
 	chunker, chunkStrategy := buildDefaultChunker(cfg)
 	logger.Info("chunking_policy_ready", "strategy", chunkStrategy, "size", cfg.Chunk.Size, "overlap", cfg.Chunk.Overlap, "min_size", cfg.Chunk.MinSize, "markers", len(cfg.Chunk.Markers))
-	pipeline := ingestion.NewPipelineWorker(application.DB, application.Objects, application.Docreader, embedder, application.Index, chunker, time.Duration(cfg.TaskTimeoutSeconds)*time.Second)
+	workerObjects := application.GuardedObjects
+	if workerObjects == nil {
+		workerObjects = application.Objects
+	}
+	pipeline := ingestion.NewPipelineWorker(application.DB, workerObjects, application.Docreader, embedder, application.Index, chunker, time.Duration(cfg.TaskTimeoutSeconds)*time.Second)
+	if application.LegalHold != nil {
+		pipeline.SetLegalHoldGuard(app.NewLegalHoldGuard(application.LegalHold))
+	}
 	pipeline.SetParseTransport(cfg.StreamChunkBytes, time.Duration(cfg.ParseTimeoutSeconds)*time.Second)
 	pipeline.SetEmbeddingBudget(cfg.EmbeddingChunkWarningThreshold, cfg.EmbeddingMaxChunksPerDocument)
 	pipeline.SetEmbeddingTimeout(time.Duration(cfg.Embedding.StageTimeoutSec) * time.Second)
@@ -138,7 +146,7 @@ func runWorker() error {
 		}
 		pipeline.SetOCR(
 			ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
-				DB:                application.MaintenanceDB,
+				DB:                application.DB,
 				Chatter:           application.Chatter,
 				Model:             strings.TrimSpace(cfg.Chat.OCRVisionModel),
 				ModelResolver:     resolver,
@@ -171,23 +179,53 @@ func runWorker() error {
 	defer func() {
 		drainBackground(cancelBackground, &bgWG, shutdownTimeout, logger)
 	}()
-	startBG := func(fn func()) {
+	startBG := func(name string, fn func()) {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			fn()
+			backoff := time.Second
+			for bgCtx.Err() == nil {
+				panicked := false
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							panicked = true
+							logger.Error("worker_bg_panic", "loop", name, "panic", r, "stack", string(debug.Stack()))
+						}
+					}()
+					fn()
+				}()
+				if !panicked || bgCtx.Err() != nil {
+					return
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-bgCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
 		}()
 	}
-	startBG(func() {
-		ingestion.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
+	outboxDB := application.MaintenanceDB
+	if outboxDB == nil {
+		outboxDB = application.DB
+	}
+	startBG("ingestion_outbox", func() {
+		ingestion.NewOutboxPublisher(outboxDB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
 	})
-	startBG(func() {
-		datasource.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
+	startBG("datasource_outbox", func() {
+		datasource.NewOutboxPublisher(outboxDB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
 	})
-	startBG(func() {
-		knowledgeprojection.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
+	startBG("projection_outbox", func() {
+		knowledgeprojection.NewOutboxPublisher(outboxDB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
 	})
-	startBG(func() {
+	startBG("maintenance", func() {
 		runMaintenance(bgCtx, application, cfg, logger, metricsRegistry)
 	})
 
@@ -511,7 +549,11 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 	})
 	m.runSubtask(ctx, "outbox_purge_published", func(subCtx context.Context) {
 		recorder, _ := m.gauges.(metrics.Recorder)
-		purger := outbox.New(outbox.Options{DB: application.DB, Label: "outbox retention", Metrics: recorder})
+		outboxDB := application.MaintenanceDB
+		if outboxDB == nil {
+			outboxDB = application.DB
+		}
+		purger := outbox.New(outbox.Options{DB: outboxDB, Label: "outbox retention", Metrics: recorder})
 		if purged, err := purger.PurgePublished(subCtx, 7*24*time.Hour, 500); err != nil {
 			logger.Error("outbox_purge_published_failed", "error", err)
 		} else if purged > 0 {

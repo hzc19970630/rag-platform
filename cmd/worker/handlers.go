@@ -28,6 +28,10 @@ import (
 	"gorm.io/gorm"
 )
 
+func wrapDecodeError(label string, err error) error {
+	return fmt.Errorf("decode %s: %w: %w", label, err, asynq.SkipRetry)
+}
+
 // wrapTerminalError marks terminal domain errors with asynq.SkipRetry while
 // preserving the underlying error chain so ErrorHandler hooks can inspect it.
 func wrapTerminalError(err error) error {
@@ -78,7 +82,7 @@ func (h *taskHandlers) register(mux *asynq.ServeMux) {
 func (h *taskHandlers) ediscoveryExport(ctx context.Context, task *asynq.Task) (err error) {
 	var message tasks.EDiscoveryExport
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
-		return fmt.Errorf("decode ediscovery export task: %w", err)
+		return wrapDecodeError("ediscovery export task", err)
 	}
 	if h.application.LegalHold == nil {
 		return wrapTerminalError(apperror.Terminalf("ediscovery_unavailable", "legal hold service is not configured"))
@@ -105,7 +109,7 @@ func (h *taskHandlers) ediscoveryExport(ctx context.Context, task *asynq.Task) (
 func (h *taskHandlers) embeddingMigration(ctx context.Context, task *asynq.Task) (err error) {
 	var message tasks.EmbeddingMigration
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
-		return fmt.Errorf("decode embedding migration task: %w", err)
+		return wrapDecodeError("embedding migration task", err)
 	}
 	if h.application.Embeddings == nil {
 		return wrapTerminalError(apperror.Terminalf("embedding_migration_unavailable", "embedding migration service is not configured"))
@@ -132,7 +136,7 @@ func (h *taskHandlers) embeddingMigration(ctx context.Context, task *asynq.Task)
 func (h *taskHandlers) answer(ctx context.Context, task *asynq.Task) (err error) {
 	var message tasks.Answer
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
-		return fmt.Errorf("decode answer task: %w", err)
+		return wrapDecodeError("answer task", err)
 	}
 	ctx = tenantdb.WithTenant(ctx, message.TenantID)
 	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
@@ -161,7 +165,7 @@ func (h *taskHandlers) answer(ctx context.Context, task *asynq.Task) (err error)
 func (h *taskHandlers) ingest(ctx context.Context, task *asynq.Task) (err error) {
 	var message ingestion.Task
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
-		return fmt.Errorf("decode ingestion task: %w", err)
+		return wrapDecodeError("ingestion task", err)
 	}
 	ctx = tenantdb.WithTenant(ctx, message.TenantID)
 	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
@@ -197,7 +201,7 @@ func (h *taskHandlers) ingest(ctx context.Context, task *asynq.Task) (err error)
 func (h *taskHandlers) sync(ctx context.Context, task *asynq.Task) (err error) {
 	var message datasource.SyncTask
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
-		return fmt.Errorf("decode connector sync task: %w", err)
+		return wrapDecodeError("connector sync task", err)
 	}
 	ctx = tenantdb.WithTenant(ctx, message.TenantID)
 	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
@@ -234,7 +238,7 @@ func (h *taskHandlers) relation(ctx context.Context, task *asynq.Task) error {
 func (h *taskHandlers) projection(ctx context.Context, task *asynq.Task, decodeLabel, metricPrefix string) (err error) {
 	var message knowledgeprojection.Task
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
-		return fmt.Errorf("decode %s task: %w", decodeLabel, err)
+		return wrapDecodeError(decodeLabel+" task", err)
 	}
 	ctx = tenantdb.WithTenant(ctx, message.TenantID)
 	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
@@ -280,7 +284,7 @@ func recordAnswerFailure(logger *slog.Logger, application *app.Application, ctx 
 		logger.Warn("answer_job_failed", "job_id", message.JobID, "request_id", message.RequestID, "error", taskErr)
 		return
 	}
-	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), message.TenantID), 5*time.Second)
 	defer cancel()
 	if err := application.Conversation.FailAnswerJob(recordCtx, message.JobID, conversation.CodeWorkerError, taskErr.Error()); err != nil {
 		logger.Error("answer_job_failure_record_failed", "job_id", message.JobID, "error", err)
@@ -306,7 +310,7 @@ func recordEmbeddingMigrationFailure(logger *slog.Logger, application *app.Appli
 		code = terminal.Code
 	}
 	if application != nil && application.Embeddings != nil && strings.TrimSpace(message.TenantID) != "" && strings.TrimSpace(message.MigrationID) != "" {
-		recordCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), message.TenantID), 15*time.Second)
 		defer cancel()
 		if err := application.Embeddings.MarkFailed(recordCtx, message.TenantID, message.MigrationID, taskErr.Error()); err != nil {
 			logger.Error("embedding_migration_failure_record_failed", "tenant_id", message.TenantID, "migration_id", message.MigrationID, "error", err)
@@ -333,7 +337,7 @@ func recordEDiscoveryExportFailure(logger *slog.Logger, application *app.Applica
 		code = terminal.Code
 	}
 	if application != nil && application.DB != nil && strings.TrimSpace(message.TenantID) != "" && strings.TrimSpace(message.ExportID) != "" {
-		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), message.TenantID), 5*time.Second)
 		defer cancel()
 		now := time.Now().UTC()
 		if err := tenantdb.InTx(recordCtx, application.DB, message.TenantID, func(tx *gorm.DB) error {
@@ -375,7 +379,11 @@ func recordDeadLetter(logger *slog.Logger, application *app.Application, ctx con
 	if task.Type() == queue.TaskTypeRelation {
 		var message tasks.Projection
 		if err := json.Unmarshal(task.Payload(), &message); err == nil && message.UnitID != "" {
-			recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if application == nil || application.Projection == nil {
+				logger.Warn("dead_letter_skipped_projection", "task_type", task.Type())
+				return
+			}
+			recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), message.TenantID), 5*time.Second)
 			defer cancel()
 			if err := application.Projection.AbandonRelationUnit(recordCtx, message.TenantID, message.ProjectionRunID, message.UnitID, taskErr); err != nil {
 				logger.Error("relation_unit_abandon_failed", "unit_id", message.UnitID, "error", err)
@@ -396,7 +404,11 @@ func recordDeadLetter(logger *slog.Logger, application *app.Application, ctx con
 		logger.Error("dead_letter_payload_invalid", "error", err)
 		return
 	}
-	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if application == nil || application.Tasks == nil {
+		logger.Warn("dead_letter_skipped_no_tasks_service", "idempotency_key", message.IdempotencyKey, "stage", message.Stage)
+		return
+	}
+	recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), message.TenantID), 5*time.Second)
 	defer cancel()
 	if err := application.Tasks.RecordDeadLetter(recordCtx, message, taskErr); err != nil {
 		logger.Error("dead_letter_record_failed", "idempotency_key", message.IdempotencyKey, "error", err)
@@ -421,7 +433,7 @@ func recordSyncFailure(logger *slog.Logger, application *app.Application, ctx co
 		logger.Warn("connector_sync_failed", "run_id", message.SyncRunID, "connector_id", message.ConnectorID, "error", taskErr)
 		return
 	}
-	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), message.TenantID), 5*time.Second)
 	defer cancel()
 	if err := application.DataSources.Maintenance().FailRun(recordCtx, message, taskErr); err != nil {
 		logger.Error("connector_sync_failure_record_failed", "run_id", message.SyncRunID, "error", err)

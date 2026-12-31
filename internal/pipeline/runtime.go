@@ -12,6 +12,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/inboxlease"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 )
@@ -72,17 +73,32 @@ func (r *Runtime) lease() inboxlease.Lease {
 // another worker holds a live lease. A failed attempt that retained its lease
 // is reported as ErrLeaseRetained so the queue retries later instead of
 // acknowledging the delivery as a duplicate.
+func (r *Runtime) inTx(ctx context.Context, fn func(tx *gorm.DB) error) error {
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		return tenantdb.InTx(ctx, r.db, tenantID, fn)
+	}
+	return r.db.WithContext(ctx).Transaction(fn)
+}
+
 func (r *Runtime) Claim(ctx context.Context, key, taskType string, stageRunID uint64) (bool, error) {
 	claimed, err := inboxlease.Claim(ctx, r.db, key, taskType, stageRunID, r.lease())
 	if err != nil || claimed {
 		return claimed, err
 	}
 	var row models.TaskInbox
-	if err := r.db.WithContext(ctx).Where("idempotency_key = ?", key).First(&row).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	queryErr := func() error {
+		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+			return tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+				return tenantdb.MustScoped(tx, tenantID).Where("idempotency_key = ?", key).First(&row).Error
+			})
+		}
+		return r.db.WithContext(ctx).Where("idempotency_key = ?", key).First(&row).Error
+	}()
+	if queryErr != nil {
+		if errors.Is(queryErr, gorm.ErrRecordNotFound) {
 			return false, nil
 		}
-		return false, err
+		return false, queryErr
 	}
 	if row.Status == InboxFailed && row.LeaseUntil != nil && row.LeaseUntil.After(time.Now()) {
 		return false, ErrLeaseRetained
@@ -134,19 +150,27 @@ func (r *Runtime) RetainFailedInbox(ctx context.Context, key, message string) er
 
 func retainFailedInbox(ctx context.Context, db *gorm.DB, key, owner, message string) error {
 	now := time.Now()
-	query := db.WithContext(ctx).Model(&models.TaskInbox{}).
-		Where("idempotency_key = ? AND status = ?", key, InboxProcessing)
-	if owner != "" {
-		query = query.Where("lease_owner = ?", owner)
+	run := func(tx *gorm.DB) error {
+		query := tx.Model(&models.TaskInbox{}).
+			Where("idempotency_key = ? AND status = ?", key, InboxProcessing)
+		if owner != "" {
+			query = query.Where("lease_owner = ?", owner)
+		}
+		return query.Updates(map[string]any{
+			"status": InboxFailed, "last_error": message, "updated_at": now,
+		}).Error
 	}
-	return query.Updates(map[string]any{
-		"status": InboxFailed, "last_error": message, "updated_at": now,
-	}).Error
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		return tenantdb.InTx(ctx, db, tenantID, func(tx *gorm.DB) error {
+			return run(tenantdb.MustScoped(tx, tenantID))
+		})
+	}
+	return run(db.WithContext(ctx))
 }
 
 func (r *Runtime) Start(ctx context.Context, stage Stage) error {
 	now := time.Now()
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return r.inTx(ctx, func(tx *gorm.DB) error {
 		return stage.Start(tx, now)
 	})
 }
@@ -158,7 +182,7 @@ func (r *Runtime) Start(ctx context.Context, stage Stage) error {
 func (r *Runtime) Complete(ctx context.Context, key string, stage Stage) error {
 	now := time.Now()
 	owner := r.owner.Peek()
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return r.inTx(ctx, func(tx *gorm.DB) error {
 		var events []models.OutboxEvent
 		if multi, ok := stage.(MultiStage); ok {
 			next, err := multi.SucceedMany(tx, now)
@@ -175,7 +199,12 @@ func (r *Runtime) Complete(ctx context.Context, key string, stage Stage) error {
 				events = []models.OutboxEvent{*next}
 			}
 		}
-		inboxQuery := tx.Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
+		var inboxQuery *gorm.DB
+		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+			inboxQuery = tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
+		} else {
+			inboxQuery = tx.Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
+		}
 		if owner != "" {
 			inboxQuery = inboxQuery.Where("lease_owner = ?", owner)
 		}
@@ -199,17 +228,25 @@ func (r *Runtime) Complete(ctx context.Context, key string, stage Stage) error {
 
 func (r *Runtime) Fail(ctx context.Context, stage Stage, code, message string) error {
 	now := time.Now()
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return r.inTx(ctx, func(tx *gorm.DB) error {
 		return stage.Fail(tx, code, message, now)
 	})
 }
 
 func (r *Runtime) FinishInbox(ctx context.Context, key, status string, processErr error) error {
-	query := r.db.WithContext(ctx).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
-	if owner := r.owner.Peek(); owner != "" {
-		query = query.Where("lease_owner = ?", owner)
+	run := func(tx *gorm.DB) error {
+		query := tx.Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
+		if owner := r.owner.Peek(); owner != "" {
+			query = query.Where("lease_owner = ?", owner)
+		}
+		return query.Updates(inboxFinishValues(status, processErr, time.Now())).Error
 	}
-	return query.Updates(inboxFinishValues(status, processErr, time.Now())).Error
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		return tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+			return run(tenantdb.MustScoped(tx, tenantID))
+		})
+	}
+	return run(r.db.WithContext(ctx))
 }
 
 // SettleInbox marks a row finished from a recovery path that repaired work

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import email.utils
 import json
 import math
@@ -331,28 +332,73 @@ class RagClient:
                 complete = True
             return True
 
-        for event in self._stream_iter("ask", json=payload, session_id=session_id):
-            if process(event):
-                yield event
-                if complete:
-                    return
-
-        for attempt in range(3):
-            if complete:
-                return
-            if not tail_timeout and last_sequence == 0:
-                break
-            tail_timeout = False
-            time.sleep(0.25 * (attempt + 1))
-            for event in self._stream_iter(
-                "events",
-                params={"stream": "1", "after": str(last_sequence)},
-                request_id=request_id,
-            ):
+        post_error: Exception | None = None
+        try:
+            for event in self._stream_iter("ask", json=payload, session_id=session_id):
                 if process(event):
                     yield event
                     if complete:
                         return
+        except Exception as err:
+            if isinstance(err, (httpx.ConnectError, httpx.InvalidURL, httpx.UnsupportedProtocol)):
+                raise
+            if _is_terminal_stream_api_error(err):
+                raise
+            post_error = err
+
+        max_consecutive = 5
+        max_total = 20
+        consecutive = 0
+        total = 0
+        last_error: Exception | None = post_error
+
+        while not complete and consecutive < max_consecutive and total < max_total:
+            if not tail_timeout and last_sequence == 0 and post_error is None:
+                break
+            tail_timeout = False
+            total += 1
+            time.sleep(min(0.25 * (2**consecutive), 4.0))
+            before = last_sequence
+            extra_headers = {"Last-Event-ID": f"{request_id}:{before}"} if before > 0 else None
+            try:
+                for event in self._stream_iter(
+                    "events",
+                    params={"stream": "1", "after": str(before)},
+                    extra_headers=extra_headers,
+                    request_id=request_id,
+                ):
+                    if process(event):
+                        yield event
+                        if complete:
+                            return
+            except Exception as err:
+                if (
+                    isinstance(err, RagApiError)
+                    and (err.status == 404 or err.code == "not_found")
+                    and last_sequence == 0
+                    and post_error is not None
+                ):
+                    raise post_error from err
+                if _is_terminal_stream_api_error(err):
+                    raise
+                last_error = err
+            if complete:
+                return
+            if last_sequence > before:
+                consecutive = 0
+                last_error = None
+                post_error = None
+            else:
+                consecutive += 1
+
+        if not complete:
+            if last_error is not None:
+                raise last_error
+            raise RagApiError(
+                0,
+                "stream_incomplete",
+                f"answer stream ended before a terminal event (request {request_id})",
+            )
 
     def ask(
         self,
@@ -365,6 +411,7 @@ class RagClient:
         session_override: str | None = None,
         tag_ids: list[str] | None = None,
         on_delta: Callable[[str], None] | None = None,
+        on_revoke: Callable[[str], None] | None = None,
     ) -> AskResult:
         if not session_id:
             if not knowledge_base_id:
@@ -388,7 +435,14 @@ class RagClient:
             event_type = event.get("type")
             raw_data = event.get("data")
             data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
-            if event_type == "delta":
+            if event_type == "thinking":
+                if data.get("revoked") is True:
+                    result.content = ""
+                    result.citations = []
+                    has_final_answer = False
+                    if on_revoke is not None:
+                        on_revoke(str(data.get("reason") or ""))
+            elif event_type == "delta":
                 chunk = _extract_delta(data)
                 if chunk:
                     if not has_final_answer:
@@ -498,7 +552,9 @@ class RagClient:
             body["max_tokens"] = max_tokens
         if rag_options is not None:
             body["rag_options"] = rag_options
-        yield from self._stream_iter("chat_completions", json=body)
+        for event in self._stream_iter("chat_completions", json=body):
+            _raise_if_openai_stream_error(event)
+            yield event
 
     # --- Internal Transport Helpers ---
 
@@ -554,6 +610,7 @@ class RagClient:
         *,
         json: Any = None,
         params: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None = None,
         **path_args: str,
     ) -> Iterator[dict[str, Any]]:
         method, path = OPERATIONS[operation]
@@ -561,6 +618,8 @@ class RagClient:
         normalized_method = method.upper()
         has_body = json is not None and normalized_method not in ("GET", "HEAD")
         headers = self._headers("text/event-stream", has_body=has_body)
+        if extra_headers:
+            headers.update(extra_headers)
         retryable = normalized_method in _RETRYABLE_METHODS
         max_attempts = (self._max_retries + 1) if retryable else 1
 
@@ -595,7 +654,7 @@ class RagClient:
                                 f"expected an event stream, got {content_type!r}",
                             )
                         stream_started = True
-                        yield from _iter_sse(response.iter_lines())
+                        yield from _iter_sse(_iter_sse_lines_from_bytes(response.iter_bytes()))
                         return
             except httpx.TransportError:
                 if stream_started or not retryable or attempt >= max_attempts - 1:
@@ -692,6 +751,99 @@ def _strip_single_leading_space(value: str) -> str:
     return value[1:] if value.startswith(" ") else value
 
 
+def _is_terminal_stream_api_error(err: Exception) -> bool:
+    if not isinstance(err, RagApiError):
+        return False
+    if err.status in (408, 429, 502, 503, 504):
+        return False
+    if err.status < 500:
+        return True
+    return bool(err.code and err.code != "http_error")
+
+
+def _raise_if_openai_stream_error(event: dict[str, Any]) -> None:
+    err_val = event.get("error")
+    if err_val is not None:
+        code = "stream_error"
+        message = ""
+        if isinstance(err_val, str) and err_val:
+            code = err_val
+        elif isinstance(err_val, dict):
+            code = str(err_val.get("code") or err_val.get("type") or code)
+            message = str(err_val.get("message") or "")
+        raise RagApiError(0, code, message)
+    if event.get("type") == "error":
+        nested = event.get("data") if isinstance(event.get("data"), dict) else {}
+        code = str(event.get("code") or nested.get("code") or "stream_error")
+        message = str(event.get("message") or nested.get("message") or "")
+        raise RagApiError(0, code, message)
+
+
+def _split_sse_buffer(buf: str, pending_cr: bool, *, final: bool = False) -> tuple[list[str], str, bool]:
+    """Split text strictly on WHATWG SSE line endings (CRLF, LF, CR).
+
+    Unlike str.splitlines(), this never splits on Unicode line/paragraph
+    separators (U+2028, U+2029, U+0085), which are valid inside JSON strings.
+    """
+    lines: list[str] = []
+    idx = 0
+    length = len(buf)
+    if pending_cr:
+        pending_cr = False
+        if idx < length and buf[idx] == "\n":
+            idx += 1
+    start = idx
+    while idx < length:
+        ch = buf[idx]
+        if ch == "\n":
+            lines.append(buf[start:idx])
+            idx += 1
+            start = idx
+        elif ch == "\r":
+            lines.append(buf[start:idx])
+            if idx + 1 < length:
+                if buf[idx + 1] == "\n":
+                    idx += 2
+                else:
+                    idx += 1
+                start = idx
+            else:
+                pending_cr = True
+                idx += 1
+                start = idx
+        else:
+            idx += 1
+    rem = buf[start:]
+    if final and rem:
+        lines.append(rem)
+        rem = ""
+    return lines, rem, pending_cr
+
+
+def _iter_sse_lines_from_bytes(chunks: Iterator[bytes]) -> Iterator[str]:
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    buf = ""
+    pending_cr = False
+    first_chunk = True
+    for raw in chunks:
+        if not raw:
+            continue
+        text = decoder.decode(raw, final=False)
+        if first_chunk and text:
+            first_chunk = False
+            if text.startswith("\ufeff"):
+                text = text[1:]
+        buf += text
+        lines, buf, pending_cr = _split_sse_buffer(buf, pending_cr, final=False)
+        yield from lines
+    tail = decoder.decode(b"", final=True)
+    if first_chunk and tail.startswith("\ufeff"):
+        tail = tail[1:]
+    buf += tail
+    lines, _, _ = _split_sse_buffer(buf, pending_cr, final=True)
+    yield from lines
+
+
 def _iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
     data: list[str] = []
     event_type: str | None = None
@@ -702,9 +854,11 @@ def _iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
             if data:
                 payload = "\n".join(data)
                 data = []
-                if payload.strip() == "[DONE]":
+                trimmed = payload.strip()
+                if trimmed == "[DONE]":
                     return
-                yield _decode_event(payload, event_type=event_type, event_id=event_id)
+                if trimmed:
+                    yield _decode_event(payload, event_type=event_type, event_id=event_id)
             event_type = None
             event_id = None
             continue
@@ -718,8 +872,15 @@ def _iter_sse(lines: Iterator[str]) -> Iterator[dict[str, Any]]:
             data.append(_strip_single_leading_space(line[5:]))
     if data:
         payload = "\n".join(data)
-        if payload.strip() != "[DONE]":
-            yield _decode_event(payload, event_type=event_type, event_id=event_id)
+        trimmed = payload.strip()
+        if trimmed and trimmed != "[DONE]":
+            try:
+                yield _decode_event(payload, event_type=event_type, event_id=event_id)
+            except RagApiError as err:
+                # Ignore an incomplete JSON fragment truncated by TCP FIN at EOF
+                # so ask_stream resumes cleanly from last_sequence.
+                if err.code != "invalid_sse_event":
+                    raise
 
 
 def _decode_event(
