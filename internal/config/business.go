@@ -7,10 +7,10 @@ import (
 )
 
 // RetrievalValues exposes the deployment retrieval tier as schema-keyed values.
-// It delegates to retrieval.Params.ToValues() so the 17-key mapping has a
-// single declaration.
+// It delegates to configschema.RetrievalParams.ToValues() so the 17-key mapping
+// has a single declaration.
 func RetrievalValues(cfg RetrievalConfig) map[string]any {
-	return cfg.Params().ToValues()
+	return configschema.RetrievalParams(cfg).ToValues()
 }
 
 // ChunkingValues exposes the deployment chunking tier as schema-keyed values.

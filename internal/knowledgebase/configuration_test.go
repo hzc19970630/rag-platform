@@ -12,7 +12,6 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
-	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/quality"
@@ -22,19 +21,18 @@ import (
 )
 
 func TestBuildKnowledgeBaseConfiguration(t *testing.T) {
-	defaults := config.RetrievalConfig{
+	defaults := retrieval.Params{
 		TopK: 10, EmbeddingTopK: 20, KeywordTopK: 20, VectorThreshold: 0.6, KeywordThreshold: 0,
 		RerankEnabled: false, RerankTopK: 10, RerankThreshold: 0, ContextTokenLimit: 3000,
 		AdjacentExpansion: 0, MaxAdjacentChunks: 2, RRFK: 60, ExpansionScoreFactor: 0.5,
 	}
-	readOnly := ReadOnlySystemConfiguration(config.Config{
-		ParserVersion:    "docreader-test",
-		SupportedFormats: []string{"pdf-text", "markdown"},
-		Embedding:        config.EmbeddingConfig{Source: "remote", Model: "embed", Dimension: 1024, APIKey: "secret"},
-		Chunk:            config.ChunkConfig{Size: 800, Overlap: 120, Markers: []string{"\n\n", "."}, MinSize: 10},
-		Chat:             config.ChatConfig{Source: "remote", Model: "chat", APIKey: "secret"},
-		Rerank:           config.RerankConfig{Source: "none"},
-	})
+	readOnly := ReadOnlySystemConfigurationV1{
+		Embedding: ReadOnlyEmbeddingV1{Source: "remote", Model: "embed", Dimension: 1024},
+		Chunking:  ReadOnlyChunkingV1{Size: 800, Overlap: 120, SplitMarkers: "\n\n,.", MinSize: 10},
+		Chat:      ReadOnlyChatV1{Source: "remote", Model: "chat"},
+		Rerank:    ReadOnlyRerankV1{Source: "none"},
+		Parser:    ReadOnlyParserV1{Version: "docreader-test", SupportedFormats: []string{"pdf-text", "markdown"}},
+	}
 	topK := 5
 	override := retrieval.ParamsOverride{TopK: &topK}
 	encodedOverride, _ := json.Marshal(override)
@@ -67,13 +65,6 @@ func TestBuildKnowledgeBaseConfiguration(t *testing.T) {
 	}
 }
 
-func TestReadOnlySystemConfigurationFallsBackToDefaultParserVersion(t *testing.T) {
-	view := ReadOnlySystemConfiguration(config.Config{})
-	if view.Parser.Version != config.DefaultParserVersion {
-		t.Fatalf("expected default parser version, got %q", view.Parser.Version)
-	}
-}
-
 func TestDefaultRetrievalParamsMatchesConfigSchema(t *testing.T) {
 	got := DefaultRetrievalParams()
 	encoded, err := json.Marshal(got)
@@ -100,8 +91,8 @@ func TestReplaceRetrievalConfigWholeReplacementAndClear(t *testing.T) {
 	seedAuthorization(t, db)
 	service := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "test-embedding", Dimension: 3})
 	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1", RequestID: "req-1"}
-	defaults := config.RetrievalConfig{TopK: 10, EmbeddingTopK: 20, KeywordTopK: 20, VectorThreshold: 0.6, ContextTokenLimit: 3000, RerankTopK: 10, MaxAdjacentChunks: 2, RRFK: 60, ExpansionScoreFactor: 0.5, RerankThreshold: 0, AdjacentExpansion: 0, KeywordThreshold: 0, RerankEnabled: false}
-	readOnly := ReadOnlySystemConfiguration(config.Config{})
+	defaults := retrieval.Params{TopK: 10, EmbeddingTopK: 20, KeywordTopK: 20, VectorThreshold: 0.6, ContextTokenLimit: 3000, RerankTopK: 10, MaxAdjacentChunks: 2, RRFK: 60, ExpansionScoreFactor: 0.5, RerankThreshold: 0, AdjacentExpansion: 0, KeywordThreshold: 0, RerankEnabled: false}
+	readOnly := ReadOnlySystemConfigurationV1{}
 
 	topK := 4
 	threshold := 0.3
@@ -152,8 +143,8 @@ func TestReplaceRetrievalConfigPermissionsAndValidation(t *testing.T) {
 	seedAuthorization(t, db)
 	service := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "test-embedding", Dimension: 3})
 	viewer := authz.Principal{SubjectID: "viewer", TenantID: "tenant-1"}
-	defaults := config.RetrievalConfig{TopK: 10, EmbeddingTopK: 20, KeywordTopK: 20, VectorThreshold: 0.6, ContextTokenLimit: 3000, RerankTopK: 10, MaxAdjacentChunks: 2, RRFK: 60, ExpansionScoreFactor: 0.5}
-	if _, err := service.Configuration(context.Background(), viewer, "kb-1", defaults, ReadOnlySystemConfiguration(config.Config{})); err != nil {
+	defaults := retrieval.Params{TopK: 10, EmbeddingTopK: 20, KeywordTopK: 20, VectorThreshold: 0.6, ContextTokenLimit: 3000, RerankTopK: 10, MaxAdjacentChunks: 2, RRFK: 60, ExpansionScoreFactor: 0.5}
+	if _, err := service.Configuration(context.Background(), viewer, "kb-1", defaults, ReadOnlySystemConfigurationV1{}); err != nil {
 		t.Fatalf("viewer must be able to read configuration: %v", err)
 	}
 	if _, err := service.ReplaceRetrievalConfig(context.Background(), viewer, "kb-1", retrieval.ParamsOverride{}); err != apperror.ErrForbidden {

@@ -8,5 +8,5 @@ import (
 // retrievalDefaults converts the YAML tier into the retrieval domain's own
 // parameter type at the composition boundary.
 func retrievalDefaults(cfg config.RetrievalConfig) retrieval.Params {
-	return cfg.Params()
+	return retrieval.Params(cfg)
 }

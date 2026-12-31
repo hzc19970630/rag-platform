@@ -798,11 +798,9 @@ func workerTaskForStage(t *testing.T, db *gorm.DB, stage string) Task {
 		}
 	}
 	return Task{
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
-			StageRunID: fmt.Sprint(stageRow.ID), IdempotencyKey: key,
-		},
+		SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
+		StageRunID: fmt.Sprint(stageRow.ID), IdempotencyKey: key,
 		TaskType: TypeTask, Stage: stage,
 	}
 }

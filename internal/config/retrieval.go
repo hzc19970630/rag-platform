@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/configschema"
-	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gopkg.in/yaml.v3"
 )
 
@@ -59,12 +58,6 @@ type retrievalFileKeys struct {
 	Retrieval map[string]any `yaml:"retrieval"`
 }
 
-// Params converts the typed YAML configuration into the retrieval domain's
-// canonical parameter struct without duplicating field-by-field mappings.
-func (r RetrievalConfig) Params() retrieval.Params {
-	return retrieval.Params(r)
-}
-
 // Validate enforces the documented ranges. Every tier goes through this check,
 // so a session override cannot escape the same bounds as a knowledge-base one.
 func (r RetrievalConfig) Validate() error {
@@ -74,10 +67,10 @@ func (r RetrievalConfig) Validate() error {
 // defaultRetrievalConfig mirrors config/config.yaml. The file is the operator
 // facing tier; these values are only the fallback used when the file is absent
 // so a development stack still starts. The values delegate to
-// retrieval.DefaultParams() (backed by configschema) so the safe defaults have
-// one declaration.
+// configschema.DefaultRetrievalParams() so the safe defaults have one
+// declaration.
 func defaultRetrievalConfig() RetrievalConfig {
-	return RetrievalConfig(retrieval.DefaultParams())
+	return RetrievalConfig(configschema.DefaultRetrievalParams())
 }
 
 // applyRetrievalDefaults reads the global retrieval parameter file. When

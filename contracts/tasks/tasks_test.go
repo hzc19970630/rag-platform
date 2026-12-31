@@ -4,12 +4,10 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
-
-	"github.com/hzc19970630/rag-platform/internal/contracts/evidence"
 )
 
-func envelope() evidence.Envelope {
-	return evidence.Envelope{
+func sampleIngestion() Ingestion {
+	return Ingestion{
 		SchemaVersion: "IngestionTaskV1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
 		DocumentID: "doc-a", DocumentVersionID: "ver-a", PipelineRunID: "run-a", StageRunID: "7",
 		TraceID: "trace-a", RequestID: "req-a", ActorID: "user-a", IdempotencyKey: "key-a",
@@ -18,7 +16,12 @@ func envelope() evidence.Envelope {
 }
 
 func TestIngestionJSONContract(t *testing.T) {
-	task := Ingestion{Envelope: envelope(), TaskType: TypeIngestion, Stage: "parse", ObjectKey: "tenant/doc/source", PackageID: "pkg-a", Queue: "interactive"}
+	task := sampleIngestion()
+	task.TaskType = TypeIngestion
+	task.Stage = "parse"
+	task.ObjectKey = "tenant/doc/source"
+	task.PackageID = "pkg-a"
+	task.Queue = "interactive"
 	raw, err := json.Marshal(task)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -44,8 +47,10 @@ func TestIngestionJSONContract(t *testing.T) {
 
 func TestTaskTraceParentContract(t *testing.T) {
 	const traceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	ingestionTask := sampleIngestion()
+	ingestionTask.TraceParent = traceParent
 	for name, value := range map[string]any{
-		"Ingestion": Ingestion{Envelope: envelope(), TraceParent: traceParent},
+		"Ingestion": ingestionTask,
 		"Sync":      Sync{SchemaVersion: SchemaSync, TraceParent: traceParent},
 		"Projection": Projection{
 			SchemaVersion: SchemaWiki, TraceParent: traceParent,

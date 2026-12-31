@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/hzc19970630/rag-platform/internal/configschema"
-	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
 
 func TestSearchAndExternalParserDefaults(t *testing.T) {
@@ -324,10 +323,10 @@ func TestModelEgressEnforceValidatesOpenSearchAndExternalParserEndpoints(t *test
 	}
 }
 
-func TestRetrievalDefaultsConvergeWithConfigSchemaAndRetrievalParams(t *testing.T) {
+func TestRetrievalDefaultsConvergeWithConfigSchema(t *testing.T) {
 	defaults := defaultRetrievalConfig()
-	if !reflect.DeepEqual(defaults.Params(), retrieval.DefaultParams()) {
-		t.Fatalf("defaultRetrievalConfig().Params() = %+v, want %+v", defaults.Params(), retrieval.DefaultParams())
+	if !reflect.DeepEqual(configschema.RetrievalParams(defaults), configschema.DefaultRetrievalParams()) {
+		t.Fatalf("configschema.RetrievalParams(defaultRetrievalConfig()) = %+v, want %+v", configschema.RetrievalParams(defaults), configschema.DefaultRetrievalParams())
 	}
 	if !reflect.DeepEqual(RetrievalValues(defaults), configschema.DefaultRetrievalValues()) {
 		t.Fatalf("RetrievalValues(defaultRetrievalConfig()) = %+v, want %+v", RetrievalValues(defaults), configschema.DefaultRetrievalValues())

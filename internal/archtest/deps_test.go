@@ -209,6 +209,30 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 			imports: []string{module + "/internal/ingestion"},
 			rule:    RuleConfigNoDomain,
 		},
+		{
+			name:    "removed legacy edge contracts/tasks imports internal/contracts/evidence",
+			pkg:     module + "/contracts/tasks",
+			imports: []string{module + "/internal/contracts/evidence"},
+			rule:    RuleContractIsolation,
+		},
+		{
+			name:    "removed legacy edge retrieval imports search adapter",
+			pkg:     module + "/internal/retrieval",
+			imports: []string{module + "/internal/platform/search"},
+			rule:    RuleDomainAdapter,
+		},
+		{
+			name:    "removed legacy edge knowledgebase imports global config",
+			pkg:     module + "/internal/knowledgebase",
+			imports: []string{module + "/internal/config"},
+			rule:    RuleDomainConfig,
+		},
+		{
+			name:    "removed legacy edge config imports retrieval domain",
+			pkg:     module + "/internal/config",
+			imports: []string{module + "/internal/retrieval"},
+			rule:    RuleConfigNoDomain,
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -229,12 +253,8 @@ func TestLegacyDependencyAllowlistLocked(t *testing.T) {
 		imp  string
 		rule string
 	}{
-		{"contracts/tasks", "internal/contracts/evidence", RuleContractIsolation},
 		{"internal/transport/views", "internal/platform/persistence/models", RuleTransportModels},
-		{"internal/retrieval", "internal/platform/search", RuleDomainAdapter},
 		{"internal/knowledgeprojection", "internal/platform/search", RuleDomainAdapter},
-		{"internal/knowledgebase", "internal/config", RuleDomainConfig},
-		{"internal/config", "internal/retrieval", RuleConfigNoDomain},
 	}
 	got := make([]struct {
 		pkg  string

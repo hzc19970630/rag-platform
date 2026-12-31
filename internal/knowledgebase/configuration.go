@@ -10,7 +10,6 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
-	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -133,31 +132,15 @@ type KnowledgeBaseConfigurationV1 struct {
 	PresetVersion    string                        `json:"presetVersion,omitempty"`
 }
 
-// ReadOnlySystemConfiguration projects the non-secret environment/YAML surface.
-// It deliberately carries no model endpoints, credentials or object keys.
-func ReadOnlySystemConfiguration(cfg config.Config) ReadOnlySystemConfigurationV1 {
-	parserVersion := strings.TrimSpace(cfg.ParserVersion)
-	if parserVersion == "" {
-		parserVersion = config.DefaultParserVersion
-	}
-	return ReadOnlySystemConfigurationV1{
-		Embedding: ReadOnlyEmbeddingV1{Source: cfg.Embedding.Source, Model: cfg.Embedding.Model, Dimension: cfg.Embedding.Dimension},
-		Chunking:  ReadOnlyChunkingV1{Size: cfg.Chunk.Size, Overlap: cfg.Chunk.Overlap, SplitMarkers: strings.Join(cfg.Chunk.Markers, ","), MinSize: cfg.Chunk.MinSize},
-		Chat:      ReadOnlyChatV1{Source: cfg.Chat.Source, Model: cfg.Chat.Model},
-		Rerank:    ReadOnlyRerankV1{Source: cfg.Rerank.Source, Model: cfg.Rerank.Model},
-		Parser:    ReadOnlyParserV1{Version: parserVersion, SupportedFormats: append([]string(nil), cfg.SupportedFormats...)},
-	}
-}
-
-func BuildKnowledgeBaseConfiguration(knowledgeBase models.KnowledgeBase, defaults config.RetrievalConfig, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
-	tier := configschema.NewTier(config.RetrievalValues(defaults), map[string]bool{})
+func BuildKnowledgeBaseConfiguration(knowledgeBase models.KnowledgeBase, defaults retrieval.Params, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
+	tier := configschema.NewTier(defaults.ToValues(), map[string]bool{})
 	return BuildKnowledgeBaseConfigurationWithTenant(knowledgeBase, defaults, "", tier, readOnly)
 }
 
 // BuildKnowledgeBaseConfigurationWithTenant resolves the full chain: schema
 // defaults, deployment YAML, tenant override, knowledge-base override. The
 // per-field state reports where each effective value came from.
-func BuildKnowledgeBaseConfigurationWithTenant(knowledgeBase models.KnowledgeBase, defaults config.RetrievalConfig, tenantRaw string, deployment configschema.Tier, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
+func BuildKnowledgeBaseConfigurationWithTenant(knowledgeBase models.KnowledgeBase, defaults retrieval.Params, tenantRaw string, deployment configschema.Tier, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
 	strategy, err := retrieval.ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
 	if err != nil {
 		return KnowledgeBaseConfigurationV1{}, err
@@ -170,8 +153,7 @@ func BuildKnowledgeBaseConfigurationWithTenant(knowledgeBase models.KnowledgeBas
 	if err != nil {
 		return KnowledgeBaseConfigurationV1{}, err
 	}
-	resolvedDefaults := retrievalParamsFromConfig(defaults)
-	effective, err := retrieval.ResolveParamsWithTenant(resolvedDefaults, tenantRaw, knowledgeBase.RetrievalConfig, "")
+	effective, err := retrieval.ResolveParamsWithTenant(defaults, tenantRaw, knowledgeBase.RetrievalConfig, "")
 	if err != nil {
 		return KnowledgeBaseConfigurationV1{}, err
 	}
@@ -223,7 +205,7 @@ func BuildKnowledgeBaseConfigurationWithTenant(knowledgeBase models.KnowledgeBas
 		ACLVersion:       knowledgeBase.ACLVersion,
 		IndexingStrategy: strategy,
 		Retrieval: RetrievalConfigurationV1{
-			GlobalDefaults:        retrievalParamsView(resolvedDefaults),
+			GlobalDefaults:        retrievalParamsView(defaults),
 			TenantOverride:        tenantOverride,
 			KnowledgeBaseOverride: override,
 			Effective:             retrievalParamsView(effective),
@@ -262,24 +244,18 @@ func DefaultRetrievalParams() RetrievalParamsV1 {
 	return retrievalParamsView(retrieval.DefaultParams())
 }
 
-// retrievalParamsFromConfig keeps the config conversion in the knowledge-base
-// configuration view, the one domain allowed to read the global config type.
-func retrievalParamsFromConfig(cfg config.RetrievalConfig) retrieval.Params {
-	return retrieval.Params(cfg)
-}
-
 func retrievalParamsView(params retrieval.Params) RetrievalParamsV1 {
 	return RetrievalParamsV1(params)
 }
 
-func (s *Service) Configuration(ctx context.Context, principal authz.Principal, id string, defaults config.RetrievalConfig, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
-	tier := configschema.NewTier(config.RetrievalValues(defaults), map[string]bool{})
+func (s *Service) Configuration(ctx context.Context, principal authz.Principal, id string, defaults retrieval.Params, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
+	tier := configschema.NewTier(defaults.ToValues(), map[string]bool{})
 	return s.ConfigurationWithTenant(ctx, principal, id, defaults, tier, readOnly)
 }
 
 // ConfigurationWithTenant includes the tenant tier and the deployment tier's
 // explicit keys in the per-field source report.
-func (s *Service) ConfigurationWithTenant(ctx context.Context, principal authz.Principal, id string, defaults config.RetrievalConfig, deployment configschema.Tier, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
+func (s *Service) ConfigurationWithTenant(ctx context.Context, principal authz.Principal, id string, defaults retrieval.Params, deployment configschema.Tier, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {
 	if _, err := s.authorizedScope(ctx, principal, id, "read"); err != nil {
 		return KnowledgeBaseConfigurationV1{}, err
 	}

@@ -369,12 +369,10 @@ func (s *Service) failReconciledStage(ctx context.Context, task Task, code, mess
 
 func taskFromRecords(pipeline models.PipelineRun, version models.DocumentVersion, stage models.StageRun) Task {
 	return Task{
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID,
-			DocumentID: version.DocumentID, DocumentVersionID: version.ID, PipelineRunID: pipeline.ID,
-			StageRunID: fmt.Sprint(stage.ID), TraceID: pipeline.TraceID, RequestID: pipeline.RequestID,
-			IdempotencyKey: stage.IdempotencyKey, ContentHash: version.ContentHash, CreatedAt: time.Now().UTC(),
-		},
+		SchemaVersion: SchemaTask, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID,
+		DocumentID: version.DocumentID, DocumentVersionID: version.ID, PipelineRunID: pipeline.ID,
+		StageRunID: fmt.Sprint(stage.ID), TraceID: pipeline.TraceID, RequestID: pipeline.RequestID,
+		IdempotencyKey: stage.IdempotencyKey, ContentHash: version.ContentHash, CreatedAt: time.Now().UTC(),
 		TaskType: TypeTask, Stage: stage.Stage, ObjectKey: version.SourceObjectKey,
 		PackageID: stableID("pkg", version.ID),
 	}

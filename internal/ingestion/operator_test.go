@@ -45,10 +45,8 @@ func seedDeadLetterFixture(t *testing.T, db *gorm.DB) Task {
 		t.Fatalf("seed inbox: %v", err)
 	}
 	return Task{
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-1",
-			DocumentVersionID: "ver-1", StageRunID: "1", IdempotencyKey: "run-1:parse",
-		},
+		SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-1",
+		DocumentVersionID: "ver-1", StageRunID: "1", IdempotencyKey: "run-1:parse",
 		TaskType: TypeTask, Stage: StageParse,
 	}
 }

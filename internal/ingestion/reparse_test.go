@@ -600,10 +600,8 @@ func TestReparseKeepsPreviousVersionSearchableUntilCutoverOrOnFailure(t *testing
 
 	// 2. If the candidate fails, doc-a and ver-1 STILL remain live and searchable.
 	if err := failStageRecords(db, Task{
-		Envelope: Envelope{
-			TenantID: "tenant-a", PipelineRunID: reparsed.Pipeline.ID,
-			DocumentVersionID: reparsed.Version.ID, IdempotencyKey: reparsed.Stages[0].IdempotencyKey,
-		},
+		TenantID: "tenant-a", PipelineRunID: reparsed.Pipeline.ID,
+		DocumentVersionID: reparsed.Version.ID, IdempotencyKey: reparsed.Stages[0].IdempotencyKey,
 	}, "ocr_unavailable", "simulated parse failure", now); err != nil {
 		t.Fatalf("failStageRecords: %v", err)
 	}
@@ -617,11 +615,9 @@ func TestReparseKeepsPreviousVersionSearchableUntilCutoverOrOnFailure(t *testing
 	// so Asynq retries and operator RetryDeadLetter execute rather than being swallowed.
 	retryWorker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
 	stillCurrent, err := retryWorker.isCurrent(ctx, Task{
-		Stage: StageParse,
-		Envelope: Envelope{
-			TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: reparsed.Version.ID, PipelineRunID: reparsed.Pipeline.ID,
-		},
+		Stage:    StageParse,
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: reparsed.Version.ID, PipelineRunID: reparsed.Pipeline.ID,
 	})
 	if err != nil {
 		t.Fatalf("isCurrent after transient shadow failure: %v", err)
@@ -637,11 +633,9 @@ func TestReparseKeepsPreviousVersionSearchableUntilCutoverOrOnFailure(t *testing
 		t.Fatalf("second Reparse: %v", err)
 	}
 	staleAfterNewer, err := retryWorker.isCurrent(ctx, Task{
-		Stage: StageParse,
-		Envelope: Envelope{
-			TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: reparsed.Version.ID, PipelineRunID: reparsed.Pipeline.ID,
-		},
+		Stage:    StageParse,
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: reparsed.Version.ID, PipelineRunID: reparsed.Pipeline.ID,
 	})
 	if err != nil {
 		t.Fatalf("isCurrent on superseded failed shadow candidate: %v", err)
@@ -668,13 +662,11 @@ func TestReparseKeepsPreviousVersionSearchableUntilCutoverOrOnFailure(t *testing
 	writer := &recordingIndexWriter{}
 	worker := NewPipelineWorker(db, objects, nil, nil, writer, nil, 0)
 	if err := worker.index(ctx, Task{
-		Stage: StageIndex,
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask,
-			TenantID:      "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: reparsed2.Version.ID, PipelineRunID: reparsed2.Pipeline.ID,
-			IdempotencyKey: reparsed2.Pipeline.ID + ":" + StageIndex,
-		},
+		Stage:         StageIndex,
+		SchemaVersion: SchemaTask,
+		TenantID:      "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: reparsed2.Version.ID, PipelineRunID: reparsed2.Pipeline.ID,
+		IdempotencyKey: reparsed2.Pipeline.ID + ":" + StageIndex,
 	}); err != nil {
 		t.Fatalf("candidate StageIndex cutover: %v", err)
 	}
@@ -749,10 +741,8 @@ func TestRebuildTablesKeepsPreviousVersionAndTablesLiveUntilCutoverOrOnFailure(t
 
 	// 2. If rebuild fails, live version remains untouched and queryable.
 	if err := failStageRecords(db, Task{
-		Envelope: Envelope{
-			TenantID: "tenant-a", PipelineRunID: rebuilt.Pipeline.ID,
-			DocumentVersionID: rebuilt.Version.ID, IdempotencyKey: rebuilt.Stages[0].IdempotencyKey,
-		},
+		TenantID: "tenant-a", PipelineRunID: rebuilt.Pipeline.ID,
+		DocumentVersionID: rebuilt.Version.ID, IdempotencyKey: rebuilt.Stages[0].IdempotencyKey,
 	}, "tablehouse_error", "simulated rebuild failure", now); err != nil {
 		t.Fatalf("failStageRecords: %v", err)
 	}
@@ -784,12 +774,10 @@ func TestRebuildTablesKeepsPreviousVersionAndTablesLiveUntilCutoverOrOnFailure(t
 	}
 	worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
 	if err := worker.index(ctx, Task{
-		Stage: StageIndex,
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: rebuilt2.Version.ID, PipelineRunID: rebuilt2.Pipeline.ID,
-			IdempotencyKey: rebuilt2.Pipeline.ID + ":" + StageIndex,
-		},
+		Stage:         StageIndex,
+		SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: rebuilt2.Version.ID, PipelineRunID: rebuilt2.Pipeline.ID,
+		IdempotencyKey: rebuilt2.Pipeline.ID + ":" + StageIndex,
 	}); err != nil {
 		t.Fatalf("rebuild StageIndex cutover: %v", err)
 	}
@@ -904,12 +892,10 @@ func TestUploadNewVersionKeepsPreviousVersionLiveUntilCutoverOrOnFailure(t *test
 	}
 	worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
 	if err := worker.index(ctx, Task{
-		Stage: StageIndex,
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: v3.Version.ID, PipelineRunID: v3.Pipeline.ID,
-			IdempotencyKey: v3.Pipeline.ID + ":" + StageIndex,
-		},
+		Stage:         StageIndex,
+		SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: v3.Version.ID, PipelineRunID: v3.Pipeline.ID,
+		IdempotencyKey: v3.Pipeline.ID + ":" + StageIndex,
 	}); err != nil {
 		t.Fatalf("v3 StageIndex cutover: %v", err)
 	}
@@ -967,12 +953,10 @@ func TestShadowUploadPreservesChineseAndSpaceFilenamesAcrossCutover(t *testing.T
 		}
 		worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
 		if err := worker.index(ctx, Task{
-			Stage: StageIndex,
-			Envelope: Envelope{
-				SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-				DocumentID: "doc-a", DocumentVersionID: upload.Version.ID, PipelineRunID: upload.Pipeline.ID,
-				IdempotencyKey: upload.Pipeline.ID + ":" + StageIndex,
-			},
+			Stage:         StageIndex,
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: upload.Version.ID, PipelineRunID: upload.Pipeline.ID,
+			IdempotencyKey: upload.Pipeline.ID + ":" + StageIndex,
 		}); err != nil {
 			t.Fatalf("StageIndex cutover %s: %v", tag, err)
 		}
@@ -1075,12 +1059,10 @@ func TestReparseForIndexModeDoesNotMutateLiveDocumentBeforeCutover(t *testing.T)
 	}
 	worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
 	if err := worker.index(ctx, Task{
-		Stage: StageIndex,
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: switched.Version.ID, PipelineRunID: switched.Pipeline.ID,
-			IdempotencyKey: switched.Pipeline.ID + ":" + StageIndex,
-		},
+		Stage:         StageIndex,
+		SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: switched.Version.ID, PipelineRunID: switched.Pipeline.ID,
+		IdempotencyKey: switched.Pipeline.ID + ":" + StageIndex,
 	}); err != nil {
 		t.Fatalf("StageIndex cutover: %v", err)
 	}

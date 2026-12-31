@@ -7,8 +7,6 @@ package tasks
 import (
 	"strconv"
 	"time"
-
-	"github.com/hzc19970630/rag-platform/internal/contracts/evidence"
 )
 
 const (
@@ -35,11 +33,23 @@ const (
 // Ingestion is one Evidence pipeline stage. It carries ids and an object key,
 // never document content.
 type Ingestion struct {
-	evidence.Envelope
-	TaskType  string `json:"task_type"`
-	Stage     string `json:"stage"`
-	ObjectKey string `json:"object_key,omitempty"`
-	PackageID string `json:"package_id,omitempty"`
+	SchemaVersion     string    `json:"schema_version"`
+	TenantID          string    `json:"tenant_id"`
+	KnowledgeBaseID   string    `json:"knowledge_base_id"`
+	DocumentID        string    `json:"document_id"`
+	DocumentVersionID string    `json:"document_version_id"`
+	PipelineRunID     string    `json:"pipeline_run_id"`
+	StageRunID        string    `json:"stage_run_id"`
+	TraceID           string    `json:"trace_id"`
+	RequestID         string    `json:"request_id"`
+	ActorID           string    `json:"actor_id"`
+	IdempotencyKey    string    `json:"idempotency_key"`
+	ContentHash       string    `json:"content_hash"`
+	CreatedAt         time.Time `json:"created_at"`
+	TaskType          string    `json:"task_type"`
+	Stage             string    `json:"stage"`
+	ObjectKey         string    `json:"object_key,omitempty"`
+	PackageID         string    `json:"package_id,omitempty"`
 	// Queue selects the worker pool. Empty means the ingestion pool; operator
 	// retries use the interactive pool so they are not stuck behind bulk work.
 	Queue string `json:"queue,omitempty"`

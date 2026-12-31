@@ -45,40 +45,16 @@ type LegacyDependencyEntry struct {
 // uncovered when closing archtest blind spots. Locked by deps_test.go.
 var LegacyDependencyAllowlist = []LegacyDependencyEntry{
 	{
-		Package: "contracts/tasks",
-		Import:  "internal/contracts/evidence",
-		Rule:    RuleContractIsolation,
-		Reason:  "legacy Envelope embedding in contracts/tasks; scheduled for decoupling in Stage A",
-	},
-	{
 		Package: "internal/transport/views",
 		Import:  "internal/platform/persistence/models",
 		Rule:    RuleTransportModels,
 		Reason:  "legacy view mappers reading ORM structs directly (capped at 8 files by ratchet)",
 	},
 	{
-		Package: "internal/retrieval",
-		Import:  "internal/platform/search",
-		Rule:    RuleDomainAdapter,
-		Reason:  "legacy FolderSQLFilter re-export in internal/retrieval/ports.go; scheduled for move to contracts",
-	},
-	{
 		Package: "internal/knowledgeprojection",
 		Import:  "internal/platform/search",
 		Rule:    RuleDomainAdapter,
 		Reason:  "frozen projection package reads search helpers directly; scheduled for Stage A isolation",
-	},
-	{
-		Package: "internal/knowledgebase",
-		Import:  "internal/config",
-		Rule:    RuleDomainConfig,
-		Reason:  "legacy default config dependency; scheduled for parameter injection cleanup",
-	},
-	{
-		Package: "internal/config",
-		Import:  "internal/retrieval",
-		Rule:    RuleConfigNoDomain,
-		Reason:  "legacy retrieval defaults loader in internal/config/retrieval.go; scheduled for decoupling",
 	},
 }
 

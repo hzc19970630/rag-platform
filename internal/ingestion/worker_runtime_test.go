@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -36,10 +37,8 @@ func seedWorkerStage(t *testing.T, db *gorm.DB, pipelineID, stage, status string
 		t.Fatalf("seed inbox: %v", err)
 	}
 	return Task{
-		Envelope: Envelope{
-			TenantID: "tenant-a", KnowledgeBaseID: "kb-1", DocumentID: "doc-1", DocumentVersionID: "ver-1",
-			PipelineRunID: pipelineID, StageRunID: "1", IdempotencyKey: key,
-		},
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-1", DocumentID: "doc-1", DocumentVersionID: "ver-1",
+		PipelineRunID: pipelineID, StageRunID: "1", IdempotencyKey: key,
 		TaskType: TypeTask, Stage: stage,
 	}
 }
@@ -358,4 +357,22 @@ func (partialOCRReader) ParseBlocksStreamOCR(ctx context.Context, _ SourceObject
 		ParserVersion: "v1",
 		Blocks:        []DocumentBlock{{BlockID: "b1", Kind: "paragraph", PageNumber: 2, Text: "native text layer"}},
 	}, nil
+}
+
+func TestTaskEnvelopeFieldsMatchEvidenceEnvelope(t *testing.T) {
+	envType := reflect.TypeOf(Envelope{})
+	taskType := reflect.TypeOf(Task{})
+	for i := 0; i < envType.NumField(); i++ {
+		ef := envType.Field(i)
+		tf, ok := taskType.FieldByName(ef.Name)
+		if !ok {
+			t.Fatalf("tasks.Ingestion missing field %s from evidence.Envelope", ef.Name)
+		}
+		if tf.Type != ef.Type {
+			t.Fatalf("tasks.Ingestion.%s type = %v, want %v", ef.Name, tf.Type, ef.Type)
+		}
+		if tf.Tag.Get("json") != ef.Tag.Get("json") {
+			t.Fatalf("tasks.Ingestion.%s json tag = %q, want %q", ef.Name, tf.Tag.Get("json"), ef.Tag.Get("json"))
+		}
+	}
 }

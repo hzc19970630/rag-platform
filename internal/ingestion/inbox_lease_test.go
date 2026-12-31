@@ -16,7 +16,7 @@ import (
 
 func leaseTask(key string) Task {
 	return Task{
-		Envelope: Envelope{StageRunID: "1", IdempotencyKey: key},
+		StageRunID: "1", IdempotencyKey: key,
 		TaskType: TypeTask, Stage: StageParse,
 	}
 }
@@ -38,11 +38,9 @@ func seedLeaseRun(t *testing.T, db *gorm.DB, runID string) {
 func TestProcessAcknowledgesStaleDelivery(t *testing.T) {
 	db := newTestDB(t)
 	task := Task{
-		Envelope: Envelope{
-			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-			DocumentID: "doc-a", DocumentVersionID: "ver-a", PipelineRunID: "run-gone",
-			StageRunID: "1", IdempotencyKey: "run-gone:parse",
-		},
+		SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-a", DocumentVersionID: "ver-a", PipelineRunID: "run-gone",
+		StageRunID: "1", IdempotencyKey: "run-gone:parse",
 		TaskType: TypeTask, Stage: StageParse,
 	}
 	if err := (&PipelineWorker{db: db}).Process(context.Background(), task); err != nil {
@@ -307,11 +305,9 @@ func TestPipelineWorkerFencesStageCommitsAndExternalIndexCallsOnLostLease(t *tes
 				Update("lease_owner", "other-worker").Error
 		}}
 		task := Task{
-			Envelope: Envelope{
-				SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-				DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
-				StageRunID: "1", IdempotencyKey: "run-1:parse",
-			},
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
+			StageRunID: "1", IdempotencyKey: "run-1:parse",
 			TaskType: TypeTask, Stage: StageParse,
 		}
 		err := worker.Process(ctx, task)
@@ -358,11 +354,9 @@ func TestPipelineWorkerFencesStageCommitsAndExternalIndexCallsOnLostLease(t *tes
 				Update("lease_owner", "other-worker").Error
 		}}
 		task := Task{
-			Envelope: Envelope{
-				SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-				DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
-				StageRunID: "4", IdempotencyKey: "run-1:embed",
-			},
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
+			StageRunID: "4", IdempotencyKey: "run-1:embed",
 			TaskType: TypeTask, Stage: StageEmbed,
 		}
 		err := worker.Process(ctx, task)
@@ -400,11 +394,9 @@ func TestPipelineWorkerFencesStageCommitsAndExternalIndexCallsOnLostLease(t *tes
 		spyWriter := &spyTxIndexWriter{}
 		worker.indexWriter = spyWriter
 		task := Task{
-			Envelope: Envelope{
-				SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
-				DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
-				StageRunID: "3", IdempotencyKey: "run-1:chunk",
-			},
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: "ver-1", PipelineRunID: "run-1",
+			StageRunID: "3", IdempotencyKey: "run-1:chunk",
 			TaskType: TypeTask, Stage: StageChunk,
 		}
 		if err := worker.Process(ctx, task); err != nil {
@@ -545,12 +537,10 @@ func TestIngestionGlobalLockOrderAndStageChunkDocumentFence(t *testing.T) {
 		_ = db.Callback().Update().After("gorm:update").Register("test:lock_order_u", capture)
 
 		task := Task{
-			Envelope: Envelope{
-				TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a",
-				DocumentVersionID: "ver-1", PipelineRunID: "run-1", StageRunID: "1",
-				IdempotencyKey: "run-1:parse",
-			},
-			TaskType: TypeTask, Stage: StageParse,
+			TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a",
+			DocumentVersionID: "ver-1", PipelineRunID: "run-1", StageRunID: "1",
+			IdempotencyKey: "run-1:parse",
+			TaskType:       TypeTask, Stage: StageParse,
 		}
 
 		// a) workerStage.Succeed: pipeline_runs -> stage_runs

@@ -6,7 +6,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
-	"github.com/hzc19970630/rag-platform/internal/platform/search"
 )
 
 // RecallRequest is the scope-bearing recall query. Authorization filters are
@@ -121,7 +120,7 @@ type KnowledgeJoin interface {
 // (identified by tableAlias) to folders and D4 per-document source ACLs
 // readable in scope.
 func FolderSQLFilter(tableAlias string, knowledgeBaseIDs []string, scope authz.AuthorizationScope) (clause string, args []any, denyAll bool) {
-	return search.FolderSQLFilter(tableAlias, knowledgeBaseIDs, scope)
+	return ports.FolderSQLFilter(tableAlias, knowledgeBaseIDs, scope)
 }
 
 // HasRestrictedFolders reports whether any requested knowledge base is subject

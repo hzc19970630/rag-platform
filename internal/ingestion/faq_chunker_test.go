@@ -301,7 +301,7 @@ func TestWorkerChunkFAQTagEndToEndAndB24Editable(t *testing.T) {
 		chunker:     NewRuneChunker(RuneChunkerOptions{Size: 900}),
 		indexWriter: spyIdx,
 	}
-	if err := worker.chunk(ctx, Task{Envelope: Envelope{DocumentVersionID: faqRes.Version.ID}}); err != nil {
+	if err := worker.chunk(ctx, Task{DocumentVersionID: faqRes.Version.ID}); err != nil {
 		t.Fatalf("worker.chunk FAQ failed: %v", err)
 	}
 
@@ -364,7 +364,7 @@ func TestWorkerChunkFAQTagEndToEndAndB24Editable(t *testing.T) {
 	_ = objects.Put(ctx, plainNormKey, rawNorm, "application/json")
 	db.Model(&models.DocumentVersion{}).Where("id = ?", plainRes.Version.ID).
 		Updates(map[string]any{"normalized_key": plainNormKey, "status": StatusParsed})
-	if err := worker.chunk(ctx, Task{Envelope: Envelope{DocumentVersionID: plainRes.Version.ID}}); err != nil {
+	if err := worker.chunk(ctx, Task{DocumentVersionID: plainRes.Version.ID}); err != nil {
 		t.Fatalf("plain worker.chunk failed: %v", err)
 	}
 	db.Model(&models.TableAsset{}).Where("document_version_id = ?", plainRes.Version.ID).Count(&tableAssetCount)

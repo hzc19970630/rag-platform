@@ -7,7 +7,6 @@ import (
 
 	"github.com/hibiken/asynq"
 	"github.com/hzc19970630/rag-platform/contracts/tasks"
-	"github.com/hzc19970630/rag-platform/internal/contracts/evidence"
 )
 
 func deadPublisher() *Publisher {
@@ -28,7 +27,7 @@ func TestPublisherSurfacesRedisFailures(t *testing.T) {
 	projection := tasks.Projection{IdempotencyKey: "projection:1", Attempt: 1}
 
 	failures := map[string]error{
-		"ingestion": publisher.Publish(ctx, tasks.Ingestion{Envelope: evidence.Envelope{IdempotencyKey: "ingestion:1"}}),
+		"ingestion": publisher.Publish(ctx, tasks.Ingestion{IdempotencyKey: "ingestion:1"}),
 		"sync":      publisher.PublishSync(ctx, tasks.Sync{IdempotencyKey: "sync:1"}),
 		"wiki":      publisher.PublishWiki(ctx, projection),
 		"relation":  publisher.PublishRelation(ctx, projection),
@@ -44,7 +43,7 @@ func TestPublisherSurfacesRedisFailures(t *testing.T) {
 	if err := publisher.RemoveArchived(ctx, tasks.Ingestion{}); err != nil {
 		t.Fatalf("empty idempotency key must be a no-op: %v", err)
 	}
-	if err := publisher.RemoveArchived(ctx, tasks.Ingestion{Envelope: evidence.Envelope{IdempotencyKey: "ingestion:1"}}); err == nil {
+	if err := publisher.RemoveArchived(ctx, tasks.Ingestion{IdempotencyKey: "ingestion:1"}); err == nil {
 		t.Fatal("archived removal must surface the Redis failure")
 	}
 	if _, err := publisher.QueueDepth(ctx); err == nil {
