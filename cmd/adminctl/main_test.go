@@ -280,3 +280,102 @@ func TestAdminctlSealsAuditRowsWithConfiguredHMACAndSM3Signer(t *testing.T) {
 		t.Fatalf("sm audit row failed strict VerifyEntry: %s", reason)
 	}
 }
+
+func TestAdminctlResetMFAAndStatusMFAEnabled(t *testing.T) {
+	ctx := context.Background()
+	db := openAdminctlTestDB(t)
+	defer closeDB(db)
+
+	var out, errOut bytes.Buffer
+	if err := run(ctx, db, 12, []string{
+		"bootstrap", "--tenant-id", "t-mfa", "--tenant-name", "MFA Org",
+		"--email", "owner@mfa.test", "--password-stdin", "--json",
+	}, strings.NewReader("StrongInit#2026!\n"), &out, &errOut); err != nil {
+		t.Fatalf("bootstrap: %v (%s)", err, errOut.String())
+	}
+	var bootResp identity.BootstrapLocalAdminResult
+	if err := json.Unmarshal(out.Bytes(), &bootResp); err != nil {
+		t.Fatalf("decode bootstrap: %v", err)
+	}
+
+	// Mark MFA enabled and create an active AuthSession directly to simulate enrolled admin.
+	enrolledAt := db.NowFunc().UTC()
+	if err := db.Model(&models.User{}).Where("id = ?", bootResp.UserID).Updates(map[string]any{
+		"mfa_enabled":              true,
+		"mfa_totp_secret_cipher":   "v2:k1:ciphertext",
+		"mfa_totp_pending_cipher":  "v2:k1:pending",
+		"mfa_recovery_code_hashes": `[{"salt":"aa","hash":"bb"}]`,
+		"mfa_enrolled_at":          &enrolledAt,
+		"mfa_last_totp_step":       int64(42),
+	}).Error; err != nil {
+		t.Fatalf("seed mfa columns: %v", err)
+	}
+	if err := db.Create(&models.AuthSession{
+		ID: "ses-mfa-1", UserID: bootResp.UserID, TenantID: "t-mfa", TokenID: "tok-mfa-1",
+		ExpiresAt: enrolledAt.Add(3600 * 1e9), LastSeenAt: enrolledAt, CreatedAt: enrolledAt, UpdatedAt: enrolledAt,
+	}).Error; err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	// Status human & JSON both include mfa_enabled / mfaEnabled=true.
+	out.Reset()
+	errOut.Reset()
+	if err := run(ctx, db, 12, []string{"status"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("status human: %v", err)
+	}
+	if !strings.Contains(out.String(), "mfa_enabled=true") {
+		t.Fatalf("expected mfa_enabled=true in status output, got %q", out.String())
+	}
+	out.Reset()
+	if err := run(ctx, db, 12, []string{"status", "--json"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("status --json: %v", err)
+	}
+	var listed []identity.LocalAdminInfo
+	if err := json.Unmarshal(out.Bytes(), &listed); err != nil || len(listed) != 1 || !listed[0].MFAEnabled {
+		t.Fatalf("expected mfaEnabled=true in status json, got %v (%s)", err, out.String())
+	}
+
+	// reset-mfa with mismatched --tenant-id fails without modifying MFA state.
+	out.Reset()
+	errOut.Reset()
+	if err := run(ctx, db, 12, []string{"reset-mfa", "--email", "owner@mfa.test", "--tenant-id", "wrong-org"}, strings.NewReader(""), &out, &errOut); err == nil {
+		t.Fatal("expected reset-mfa with wrong tenant-id to fail")
+	}
+
+	// reset-mfa --email ... --tenant-id t-mfa --json clears MFA, revokes sessions, logs audit.
+	out.Reset()
+	errOut.Reset()
+	if err := run(ctx, db, 12, []string{"reset-mfa", "--email", "owner@mfa.test", "--tenant-id", "t-mfa", "--json"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("reset-mfa --json: %v (%s)", err, errOut.String())
+	}
+	var resetInfo identity.LocalAdminInfo
+	if err := json.Unmarshal(out.Bytes(), &resetInfo); err != nil || resetInfo.MFAEnabled || resetInfo.Email != "owner@mfa.test" {
+		t.Fatalf("unexpected reset-mfa json: %v (%s)", err, out.String())
+	}
+
+	var session models.AuthSession
+	if err := db.First(&session, "id = ?", "ses-mfa-1").Error; err != nil || session.RevokedAt == nil {
+		t.Fatalf("expected active session to be revoked, got %+v err=%v", session, err)
+	}
+	var auditCount int64
+	db.Model(&models.AuditLog{}).Where("tenant_id = ? AND action = ?", "t-mfa", "local_admin_mfa_reset").Count(&auditCount)
+	if auditCount != 1 {
+		t.Fatalf("expected 1 local_admin_mfa_reset audit row, got %d", auditCount)
+	}
+
+	// Human-readable reset-mfa and updated status reflect mfa_enabled=false.
+	out.Reset()
+	if err := run(ctx, db, 12, []string{"reset-mfa", "--email", "owner@mfa.test"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("reset-mfa human: %v", err)
+	}
+	if !strings.Contains(out.String(), "mfa_enabled=false") {
+		t.Fatalf("unexpected reset-mfa human output: %q", out.String())
+	}
+	out.Reset()
+	if err := run(ctx, db, 12, []string{"status"}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("status after reset: %v", err)
+	}
+	if !strings.Contains(out.String(), "mfa_enabled=false") {
+		t.Fatalf("expected mfa_enabled=false in status output after reset, got %q", out.String())
+	}
+}

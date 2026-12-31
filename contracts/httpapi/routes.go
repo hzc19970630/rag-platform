@@ -128,6 +128,18 @@ var Routes = []Route{
 		Success: ok((*RefreshResponse)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/auth/logout", OperationID: "post_auth_logout", Tag: "auth", Public: true,
 		Success: noContent(), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/auth/mfa/status", OperationID: "get_auth_mfa_status", Tag: "auth",
+		Success: ok((*MFAStatusResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/auth/mfa/setup", OperationID: "post_auth_mfa_setup", Tag: "auth",
+		Success: ok((*MFASetupResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/auth/mfa/confirm", OperationID: "post_auth_mfa_confirm", Tag: "auth",
+		Request: jsonBody((*MFAConfirmRequest)(nil)), Success: ok((*MFAConfirmResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/auth/mfa/disable", OperationID: "post_auth_mfa_disable", Tag: "auth",
+		Request: jsonBody((*MFADisableRequest)(nil)), Success: ok((*MFAStatusResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/auth/mfa/recovery-codes/regenerate", OperationID: "post_auth_mfa_recovery_codes_regenerate", Tag: "auth",
+		Request: jsonBody((*MFARecoveryCodesRegenerateRequest)(nil)), Success: ok((*MFARecoveryCodesResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/auth/mfa/verify", OperationID: "post_auth_mfa_verify", Tag: "auth", Public: true,
+		Request: jsonBody((*MFAVerifyRequest)(nil)), Success: ok((*DevLoginResponse)(nil)), Errors: commonErrors},
 
 	// identity
 	{Method: http.MethodGet, Path: "/api/v1/me", OperationID: "get_me", Tag: "identity",

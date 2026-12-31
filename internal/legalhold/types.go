@@ -197,4 +197,5 @@ type ExportDownload struct {
 	Filename     string
 	SizeBytes    int64
 	BundleSHA256 string
+	DigestAlg    string
 }

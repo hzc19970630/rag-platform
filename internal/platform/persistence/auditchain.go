@@ -35,7 +35,26 @@ const (
 	// GenesisAuditHash is the prev_hash of the first chained audit entry for a
 	// tenant (64 hex zeros).
 	GenesisAuditHash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+	// ExportSignatureVersion identifies the unified v2 compliance export signing
+	// format where signatures are computed directly over raw export payload bytes
+	// rather than re-hashing a 32-byte digest.
+	ExportSignatureVersion         = "v2"
+	ExportSigningInputPayload      = "payload"
+	ExportSigningInputDigestLegacy = "digest"
 )
+
+// ExportIntegrity holds unified cryptographic integrity metadata for a
+// compliance export signed over its raw payload bytes (SignatureVersion "v2").
+type ExportIntegrity struct {
+	DigestAlg        string
+	Digest           string
+	SHA256           string
+	Signature        string
+	SignAlg          string
+	SignKID          string
+	SignatureVersion string
+}
 
 // AuditChainSignerOptions configures profile-aware audit hash chaining and
 // export signing (standard SHA-256/HMAC-SHA256 or GM SM3/HMAC-SM3/SM2-SM3).
@@ -396,6 +415,102 @@ func (s *AuditChainSigner) SignExportPayload(data []byte) (sig, alg, kid string)
 		return "", "", ""
 	}
 	return sig, alg, kid
+}
+
+// SignExportBytes computes the profile-aware content digest and signs the raw
+// export body bytes directly (v2 / signingInput="payload", eliminating double-
+// hashing across audit, provenance, and eDiscovery exports). Fails closed when
+// SM2 signing errors.
+func (s *AuditChainSigner) SignExportBytes(body []byte) (ExportIntegrity, error) {
+	profile := s.Profile()
+	digestAlg := cryptoagile.DigestAlgorithm(profile)
+	digestHex := cryptoagile.DigestHex(profile, body)
+	sig, signAlg, signKID, err := s.SignExportPayloadStrict(body)
+	if err != nil {
+		return ExportIntegrity{}, err
+	}
+	sha256Val := ""
+	if !profile.IsSM() {
+		sha256Val = digestHex
+	}
+	return ExportIntegrity{
+		DigestAlg:        digestAlg,
+		Digest:           digestHex,
+		SHA256:           sha256Val,
+		Signature:        sig,
+		SignAlg:          signAlg,
+		SignKID:          signKID,
+		SignatureVersion: ExportSignatureVersion,
+	}, nil
+}
+
+func (s *AuditChainSigner) exportVerifyPolicy() (sm2Enabled, sm2Configured, hmacConfigured, allowUnkeyedLegacy bool, sm2Signer *cryptoagile.SM2Signer) {
+	if s == nil {
+		return false, false, false, false, nil
+	}
+	s.mu.RLock()
+	p := s.profile
+	sm2Signer = s.sm2Signer
+	hmacConfigured = len(s.hmacKey) > 0
+	allowUnkeyedLegacy = s.allowUnkeyedLegacy
+	s.mu.RUnlock()
+	if p == "" {
+		p = cryptoagile.ProfileStandard
+	}
+	sm2Configured = sm2Signer != nil
+	sm2Enabled = p.IsSM() && sm2Signer != nil && sm2Signer.CanSign()
+	return sm2Enabled, sm2Configured, hmacConfigured, allowUnkeyedLegacy, sm2Signer
+}
+
+// VerifyExportBytes checks a v2 export signature produced by SignExportBytes
+// directly over raw payload bytes.
+func (s *AuditChainSigner) VerifyExportBytes(body []byte, sig, alg, kid string) bool {
+	sigNorm := strings.ToLower(strings.TrimSpace(sig))
+	if sigNorm == "" {
+		return false
+	}
+	sm2Enabled, sm2Configured, hmacConfigured, allowUnkeyedLegacy, sm2Signer := s.exportVerifyPolicy()
+	switch strings.ToLower(strings.TrimSpace(alg)) {
+	case AuditSignAlgSM2SM3:
+		if sm2Signer == nil {
+			return false
+		}
+		return sm2Signer.VerifyHex(body, sigNorm, kid)
+	case AuditHashAlgHMACSHA256:
+		if (sm2Enabled || sm2Configured) && !hmacConfigured {
+			return false
+		}
+		key, ok := s.lookupHMACKey(kid)
+		if !ok {
+			return false
+		}
+		expected := cryptoagile.MACHex(cryptoagile.ProfileStandard, key, body)
+		return hmac.Equal([]byte(expected), []byte(sigNorm))
+	case AuditHashAlgHMACSM3:
+		if (sm2Enabled || sm2Configured) && !hmacConfigured {
+			return false
+		}
+		key, ok := s.lookupHMACKey(kid)
+		if !ok {
+			return false
+		}
+		expected := cryptoagile.MACHex(cryptoagile.ProfileSM, key, body)
+		return hmac.Equal([]byte(expected), []byte(sigNorm))
+	case AuditHashAlgSHA256:
+		if (sm2Enabled || sm2Configured || hmacConfigured) && !allowUnkeyedLegacy {
+			return false
+		}
+		expected := cryptoagile.DigestHex(cryptoagile.ProfileStandard, body)
+		return hmac.Equal([]byte(expected), []byte(sigNorm))
+	case AuditHashAlgSM3:
+		if (sm2Enabled || sm2Configured || hmacConfigured) && !allowUnkeyedLegacy {
+			return false
+		}
+		expected := cryptoagile.DigestHex(cryptoagile.ProfileSM, body)
+		return hmac.Equal([]byte(expected), []byte(sigNorm))
+	default:
+		return false
+	}
 }
 
 // SignChainHead produces an optional SM2-with-SM3 attestation over a tenant's

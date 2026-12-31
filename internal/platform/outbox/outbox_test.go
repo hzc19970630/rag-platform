@@ -1,12 +1,15 @@
 package outbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -501,4 +504,302 @@ func TestORFilterParenthesizationInPurgeAndClaim(t *testing.T) {
 	if count != 1 || len(claimedKeys) != 1 || claimedKeys[0] != "a-unpub" {
 		t.Fatalf("OR-filter publishBatch claimed %v (count=%d), want [a-unpub]", claimedKeys, count)
 	}
+}
+
+type signalLogHandler struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	inner   slog.Handler
+	logged  chan struct{}
+	once    sync.Once
+	trigger string
+}
+
+func newSignalLogHandler(trigger string) *signalLogHandler {
+	h := &signalLogHandler{
+		logged:  make(chan struct{}),
+		trigger: trigger,
+	}
+	h.inner = slog.NewJSONHandler(&h.buf, nil)
+	return h
+}
+
+func (h *signalLogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.inner.Enabled(ctx, level)
+}
+
+func (h *signalLogHandler) Handle(ctx context.Context, rec slog.Record) error {
+	h.mu.Lock()
+	err := h.inner.Handle(ctx, rec)
+	matched := strings.Contains(h.buf.String(), h.trigger)
+	h.mu.Unlock()
+	if matched {
+		h.once.Do(func() { close(h.logged) })
+	}
+	return err
+}
+
+func (h *signalLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler { return h }
+func (h *signalLogHandler) WithGroup(name string) slog.Handler       { return h }
+
+func (h *signalLogHandler) String() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.buf.String()
+}
+
+func TestPublishBatchDoesNotSwallowPartialFailuresAndLogsWarning(t *testing.T) {
+	errQueueA := errors.New("redis timeout on task 2")
+	errQueueB := errors.New("quota exceeded on task 4")
+
+	t.Run("mixed batch flushes successes and returns joined error for all failures", func(t *testing.T) {
+		publisher, db := testPublisher(t, 4, func(_ context.Context, task testTask) error {
+			switch task.N {
+			case 2:
+				return errQueueA
+			case 4:
+				return errQueueB
+			default:
+				return nil
+			}
+		})
+		seedEvents(t, db, `{"n":1}`, `{"n":2}`, `{"n":3}`, `{"n":4}`)
+
+		published, err := publisher.publishBatch(context.Background())
+		if published != 2 {
+			t.Fatalf("published = %d, want 2", published)
+		}
+		if err == nil {
+			t.Fatal("mixed batch with 2 failures MUST return non-nil error")
+		}
+		if !errors.Is(err, errQueueA) || !errors.Is(err, errQueueB) {
+			t.Fatalf("error must join all per-event publish errors, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "published=2 failed=2 claimed=4") {
+			t.Fatalf("error missing batch counts summary: %v", err)
+		}
+		if remaining := unpublishedCount(t, db); remaining != 2 {
+			t.Fatalf("expected 2 published and 2 unpublished remaining, got %d unpublished", remaining)
+		}
+	})
+
+	t.Run("PublishPending propagates partial failure error and drains past malformed batches", func(t *testing.T) {
+		publisher, db := testPublisher(t, 2, func(_ context.Context, task testTask) error {
+			if task.N == 2 {
+				return errQueueA
+			}
+			return nil
+		})
+		// Batch 1: 2 malformed rows (both parked, err==nil, claimed==batchSize -> must continue to batch 2!).
+		// Batch 2: 1 valid + 1 failing -> partial failure must propagate non-nil error.
+		seedEvents(t, db, `{bad-1`, `{bad-2`, `{"n":1}`, `{"n":2}`)
+
+		err := publisher.PublishPending(context.Background())
+		if !errors.Is(err, errQueueA) {
+			t.Fatalf("PublishPending error = %v, want joined %v", err, errQueueA)
+		}
+		// Event 3 ({"n":1}) was published despite batch 1 containing only malformed rows!
+		var ev3 models.OutboxEvent
+		if err := db.First(&ev3, "idempotency_key = ?", "event-2").Error; err != nil {
+			t.Fatalf("load event-2: %v", err)
+		}
+		if ev3.PublishedAt == nil {
+			t.Fatal("PublishPending stopped at malformed-only batch instead of draining batch 2")
+		}
+	})
+
+	t.Run("Run logs outbox_publish_failed on partial batch failure", func(t *testing.T) {
+		handler := newSignalLogHandler("outbox_publish_failed")
+		prev := slog.Default()
+		slog.SetDefault(slog.New(handler))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		publisher, db := testPublisher(t, 4, func(_ context.Context, task testTask) error {
+			if task.N == 2 {
+				return errQueueA
+			}
+			return nil
+		})
+		publisher.options.Interval = 5 * time.Millisecond
+		seedEvents(t, db, `{"n":1}`, `{"n":2}`)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			publisher.Run(ctx)
+			close(runDone)
+		}()
+
+		select {
+		case <-handler.logged:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-runDone
+			t.Fatalf("timed out waiting for outbox_publish_failed log; got: %s", handler.String())
+		}
+		cancel()
+		<-runDone
+
+		logged := handler.String()
+		for _, want := range []string{
+			`"msg":"outbox_publish_failed"`,
+			`redis timeout on task 2`,
+			`"published":1`,
+			`"failed":1`,
+			`"claimed":2`,
+		} {
+			if !strings.Contains(logged, want) {
+				t.Fatalf("Run warning log missing %q:\n%s", want, logged)
+			}
+		}
+	})
+}
+
+func TestRunThrottlesRepeatedWarningsAcrossChangingEventIDsAndFlushFailurePublishedZero(t *testing.T) {
+	t.Run("Run throttles identical root-cause failures even when event IDs and counts differ", func(t *testing.T) {
+		handler := newSignalLogHandler("outbox_publish_failed")
+		prev := slog.Default()
+		slog.SetDefault(slog.New(handler))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		var (
+			mu         sync.Mutex
+			tickErr    = errors.New("redis connection refused")
+			callCount  int
+			batchReady = make(chan int, 16)
+		)
+		publisher, db := testPublisher(t, 2, func(_ context.Context, _ testTask) error {
+			mu.Lock()
+			callCount++
+			n := callCount
+			err := tickErr
+			mu.Unlock()
+			batchReady <- n
+			return err
+		})
+		publisher.options.Interval = 5 * time.Millisecond
+
+		// Batch 1 has 2 events (ids 1, 2); batch 2 has 1 event (id 3); batch 3 has 1 event (id 4).
+		// All fail with the exact same root cause ("redis connection refused") despite different event IDs and counts.
+		seedEvents(t, db, `{"n":1}`, `{"n":2}`, `{"n":3}`, `{"n":4}`)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			publisher.Run(ctx)
+			close(runDone)
+		}()
+
+		// Wait for all 4 events to be attempted across at least 2 distinct batches (batch 1: ids 1-2, batch 2: ids 3-4).
+		for i := 0; i < 4; i++ {
+			select {
+			case <-batchReady:
+			case <-time.After(2 * time.Second):
+				cancel()
+				<-runDone
+				t.Fatalf("timed out waiting for publish attempt %d", i+1)
+			}
+		}
+		// Seed a 5th event with a distinct single-event batch (id 5, claimed=1) and wait for it to fail too.
+		if err := db.Create(&models.OutboxEvent{
+			TenantID: "tenant-1", AggregateType: "doc", AggregateID: "v-5", EventType: "document.parse",
+			IdempotencyKey: "event-5", Payload: `{"n":5}`,
+		}).Error; err != nil {
+			t.Fatalf("seed event 5: %v", err)
+		}
+		select {
+		case <-batchReady:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-runDone
+			t.Fatal("timed out waiting for event 5 attempt")
+		}
+
+		// Now switch to a NEW root-cause error and seed event 6 -> MUST log a 2nd warning immediately!
+		mu.Lock()
+		tickErr = errors.New("redis auth failed")
+		mu.Unlock()
+		if err := db.Create(&models.OutboxEvent{
+			TenantID: "tenant-1", AggregateType: "doc", AggregateID: "v-6", EventType: "document.parse",
+			IdempotencyKey: "event-6", Payload: `{"n":6}`,
+		}).Error; err != nil {
+			t.Fatalf("seed event 6: %v", err)
+		}
+		select {
+		case <-batchReady:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-runDone
+			t.Fatal("timed out waiting for event 6 attempt")
+		}
+		// Wait deterministically for the 2nd warning to appear in the log buffer before cancelling.
+		deadline := time.After(2 * time.Second)
+		for !strings.Contains(handler.String(), "redis auth failed") {
+			select {
+			case <-deadline:
+				cancel()
+				<-runDone
+				t.Fatalf("timed out waiting for new root-cause warning; logs:\n%s", handler.String())
+			default:
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+		cancel()
+		<-runDone
+
+		logged := handler.String()
+		if got := strings.Count(logged, `"msg":"outbox_publish_failed"`); got != 2 {
+			t.Fatalf("expected exactly 2 throttled warnings (1 for redis connection refused across changing event IDs + 1 for redis auth failed), got %d:\n%s", got, logged)
+		}
+	})
+
+	t.Run("flushPublished DB failure reports outcome.published == 0", func(t *testing.T) {
+		publisher, db := testPublisher(t, 4, func(_ context.Context, task testTask) error {
+			if task.N == 3 {
+				return errors.New("publish error on 3")
+			}
+			return nil
+		})
+		seedEvents(t, db, `{"n":1}`, `{"n":2}`, `{"n":3}`)
+
+		// Inject a DB error specifically on the flushPublished() UPDATE (which sets published_at).
+		const cbName = "test:fail_flush_published"
+		if err := db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+			if values, ok := tx.Statement.Dest.(map[string]any); ok {
+				if _, hasPub := values["published_at"]; hasPub {
+					_ = tx.AddError(errors.New("db commit failure on mark published"))
+				}
+			}
+		}); err != nil {
+			t.Fatalf("register callback: %v", err)
+		}
+		defer func() { _ = db.Callback().Update().Remove(cbName) }()
+
+		outcome, err := publisher.publishBatchOutcome(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "mark published") {
+			t.Fatalf("expected mark published error, got %v", err)
+		}
+		if outcome.published != 0 {
+			t.Fatalf("outcome.published = %d, want 0 when flushPublished fails", outcome.published)
+		}
+		if outcome.failed != 1 || outcome.claimed != 3 {
+			t.Fatalf("unexpected outcome counts: %+v", outcome)
+		}
+		if !strings.Contains(err.Error(), "published=0 failed=1 claimed=3") {
+			t.Fatalf("batch error summary must reflect published=0 on flush failure, got: %v", err)
+		}
+
+		// Also verify an all-success batch whose flushPublished fails reports published=0.
+		if err := db.Model(&models.OutboxEvent{}).Where("1 = 1").Delete(&models.OutboxEvent{}).Error; err != nil {
+			t.Fatalf("clear events: %v", err)
+		}
+		seedEvents(t, db, `{"n":10}`, `{"n":11}`)
+		pubCount, err := publisher.publishBatch(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "mark published") {
+			t.Fatalf("expected mark published error on all-success batch, got %v", err)
+		}
+		if pubCount != 0 {
+			t.Fatalf("publishBatch returned published=%d, want 0 when flushPublished fails", pubCount)
+		}
+	})
 }

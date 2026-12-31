@@ -233,6 +233,10 @@ func LoadFrom(lookup Lookup) Config {
 			CookieSecure:        reader.boolean("AUTH_COOKIE_SECURE", profileBoolDefault(profile, "AUTH_COOKIE_SECURE", appEnv == "production")),
 			DevAuthEnabled:      reader.boolean("DEV_AUTH_ENABLED", profileBoolDefault(profile, "DEV_AUTH_ENABLED", appEnv != "production")),
 			APIKeyPepper:        value(lookup, "API_KEY_PEPPER", "local-api-key-pepper-change-me"),
+			MFA: MFAConfig{
+				Issuer:              strings.TrimSpace(value(lookup, "AUTH_MFA_ISSUER", "RAG Platform")),
+				ChallengeTTLSeconds: int(reader.positive("AUTH_MFA_CHALLENGE_TTL_SECONDS", 300)),
+			},
 			OIDC: OIDCConfig{
 				Enabled:       reader.boolean("OIDC_ENABLED", false),
 				Issuer:        strings.TrimSuffix(value(lookup, "OIDC_ISSUER", ""), "/"),
@@ -279,6 +283,7 @@ func LoadFrom(lookup Lookup) Config {
 			},
 			LocalAdmin: LocalAdminConfig{
 				Enabled:            reader.boolean("LOCAL_ADMIN_LOGIN_ENABLED", false),
+				MFARequired:        reader.boolean("LOCAL_ADMIN_MFA_REQUIRED", false),
 				RateLimitPerMinute: int(reader.positive("LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE", 5)),
 				PasswordMinLength:  int(reader.positive("LOCAL_ADMIN_PASSWORD_MIN_LENGTH", 12)),
 			},

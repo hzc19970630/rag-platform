@@ -98,6 +98,9 @@ func RegisterComplianceHardeningRoutes(protected *gin.RouterGroup, deps Complian
 		}
 		c.Header("X-Audit-Export-Signature", exported.Signature)
 		c.Header("X-Audit-Export-Algorithm", exported.SignAlg)
+		if exported.SignatureVersion != "" {
+			c.Header("X-Audit-Export-Signature-Version", exported.SignatureVersion)
+		}
 		if exported.SignKID != "" {
 			c.Header("X-Audit-Export-Key-ID", exported.SignKID)
 		}

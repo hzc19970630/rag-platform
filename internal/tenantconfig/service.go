@@ -117,7 +117,7 @@ func (s *Service) Put(ctx context.Context, principal authz.Principal, input Inpu
 	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
 		return View{}, err
 	}
-	override, retrievalJSON, err := normalizeRetrieval(input.Retrieval)
+	_, retrievalJSON, err := normalizeRetrieval(input.Retrieval)
 	if err != nil {
 		return View{}, err
 	}
@@ -126,7 +126,14 @@ func (s *Service) Put(ctx context.Context, principal authz.Principal, input Inpu
 		return View{}, err
 	}
 	before, beforeErr := s.loadTenant(ctx, principal.TenantID)
-	if s.quality != nil && override.RerankEnabled != nil && *override.RerankEnabled && !tenantRerankEnabled(before) {
+	beforeOverride := map[string]json.RawMessage{}
+	if beforeErr == nil {
+		if parsed, parseErr := parseObject(before.RetrievalConfig); parseErr == nil {
+			beforeOverride = parsed
+		}
+	}
+	afterOverride, _ := parseObject(retrievalJSON)
+	if s.quality != nil && !s.effectiveRerankEnabled(beforeOverride) && s.effectiveRerankEnabled(afterOverride) {
 		if err := s.quality.RequireRecentEval(ctx, principal.TenantID, ""); err != nil {
 			return View{}, err
 		}
@@ -251,6 +258,25 @@ func (s *Service) ChunkingForKnowledgeBase(ctx context.Context, tenantID, knowle
 		return ChunkPolicy{}, err
 	}
 	return resolved, nil
+}
+
+// DeploymentRetrievalTier exposes the deployment retrieval tier so sibling
+// services (such as knowledgebase save-time validation) resolve effective
+// defaults identically to tenantconfig and configpreview.
+func (s *Service) DeploymentRetrievalTier() configschema.Tier {
+	if s == nil {
+		return configschema.Tier{}
+	}
+	return s.deployment.Retrieval
+}
+
+func (s *Service) effectiveRerankEnabled(tenantOverride map[string]json.RawMessage) bool {
+	states := configschema.Resolve(configschema.DomainRetrieval, s.deployment.Retrieval, tenantOverride, nil, nil)
+	var enabled bool
+	if state, ok := states["rerank_enabled"]; ok {
+		_ = json.Unmarshal(state.Value, &enabled)
+	}
+	return enabled
 }
 
 func tenantRerankEnabled(row models.Tenant) bool {

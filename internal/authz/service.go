@@ -12,7 +12,15 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const defaultMaxCachedTenants = 256
+const (
+	defaultMaxCachedTenants = 256
+	defaultRevisionCacheTTL = 2 * time.Second
+)
+
+type revisionCacheEntry struct {
+	revision int64
+	expires  time.Time
+}
 
 type Service struct {
 	policyStore     PolicyStore
@@ -26,14 +34,24 @@ type Service struct {
 	tenants map[string]*tenantPolicy
 	// scopes is an in-process L1 cache; Redis is the optional L2 shared cache.
 	scopes map[string]map[string]scopeCacheEntry
-	// revisionByTenant records the last revision observed for each tenant so a
-	// tenant policy can be reused without a rebuild.
-	revisionByTenant   map[string]int64
+	// revisionByTenant caches each tenant's observed revision with a short TTL
+	// so steady-state authorization checks avoid hitting PostgreSQL on every call
+	// while still bounding staleness if a Redis invalidation message is lost.
+	revisionByTenant   map[string]revisionCacheEntry
+	revisionCacheTTL   time.Duration
 	maxCachedTenants   int
 	tenantAccessSeq    atomic.Int64
+	invalidationGen    atomic.Int64
 	tenantRefreshLocks sync.Map // map[string]*sync.Mutex
 	redis              redis.UniversalClient
 	now                func() time.Time
+}
+
+func (s *Service) effectiveRevisionCacheTTL() time.Duration {
+	if s != nil && s.revisionCacheTTL > 0 {
+		return s.revisionCacheTTL
+	}
+	return defaultRevisionCacheTTL
 }
 
 func (s *Service) tenantLock(tenantID string) *sync.Mutex {
@@ -56,7 +74,8 @@ func NewService(stores Stores) (*Service, error) {
 		membershipStore:  stores.Membership,
 		tenants:          map[string]*tenantPolicy{},
 		scopes:           map[string]map[string]scopeCacheEntry{},
-		revisionByTenant: map[string]int64{},
+		revisionByTenant: map[string]revisionCacheEntry{},
+		revisionCacheTTL: defaultRevisionCacheTTL,
 		maxCachedTenants: defaultMaxCachedTenants,
 		now:              time.Now,
 	}, nil

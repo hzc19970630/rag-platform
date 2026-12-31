@@ -1,0 +1,136 @@
+{
+  "schema_version": "B7aCorpusBenchmarkReportV1",
+  "mode": "local-docreader",
+  "is_synthetic_dry_run": false,
+  "generated_at": "2026-12-31T11:21:24Z",
+  "disclaimer": "LOCAL DOCREADER MEASUREMENT: Metrics were measured directly against services/docreader native parsers and offline CPU OCR engines on the configured binary corpus at run time.",
+  "corpus": {
+    "name": "b7a-multiformat-real-binary-corpus-v1",
+    "document_count": 4,
+    "total_pages": 6,
+    "table_document_count": 4,
+    "domains": [
+      "finance",
+      "governance"
+    ]
+  },
+  "profiles": {
+    "local_offline_tesseract": {
+      "profile": "local_offline_tesseract",
+      "display_name": "Air-Gapped Offline CPU OCR (Tesseract 5)",
+      "deployment_tier": "offline_cpu",
+      "endpoint": "local-docreader://local_offline_tesseract",
+      "summary": {
+        "documents_total": 4,
+        "documents_succeeded": 4,
+        "documents_failed": 0,
+        "total_pages": 6,
+        "mean_cer": 0.0,
+        "mean_cjk_latin_token_f1": 1.0,
+        "mean_table_cell_f1": 0.9833,
+        "mean_table_structure_f1": 0.8801,
+        "mean_table_teds": 0.9524,
+        "mean_table_teds_struct": 0.9524,
+        "latency_mean_ms_per_page": 85.96,
+        "latency_p50_ms_per_page": 2.05,
+        "latency_p95_ms_per_page": 381.53,
+        "failure_rate": 0.0,
+        "fallback_rate": 0.0
+      },
+      "documents": [
+        {
+          "id": "digital_financial_report",
+          "filename": "digital_financial_report.pdf",
+          "domain": "finance",
+          "category": "digital_pdf_spaced_tables",
+          "page_count": 2,
+          "status": "EVIDENCE_READY",
+          "succeeded": true,
+          "elapsed_ms": 4.1,
+          "ms_per_page": 2.05,
+          "cer": 0.0,
+          "cjk_latin_token_f1": 1.0,
+          "table_cell_f1": 1.0,
+          "table_structure_f1": 1.0,
+          "table_teds": 1.0,
+          "table_teds_struct": 1.0,
+          "fallback_triggered": false,
+          "fallback_reason": "",
+          "engines_observed": [
+            "docreader_native"
+          ],
+          "error": ""
+        },
+        {
+          "id": "scanned_invoice_ocr",
+          "filename": "scanned_invoice_ocr.pdf",
+          "domain": "finance",
+          "category": "scanned_image_only_pdf_ocr",
+          "page_count": 1,
+          "status": "EVIDENCE_READY",
+          "succeeded": true,
+          "elapsed_ms": 507.97,
+          "ms_per_page": 507.97,
+          "cer": 0.0,
+          "cjk_latin_token_f1": 1.0,
+          "table_cell_f1": 1.0,
+          "table_structure_f1": 1.0,
+          "table_teds": 1.0,
+          "table_teds_struct": 1.0,
+          "fallback_triggered": false,
+          "fallback_reason": "",
+          "engines_observed": [
+            "tesseract"
+          ],
+          "error": ""
+        },
+        {
+          "id": "governance_policy_table",
+          "filename": "governance_policy_table.docx",
+          "domain": "governance",
+          "category": "ooxml_docx_merged_table",
+          "page_count": 1,
+          "status": "EVIDENCE_READY",
+          "succeeded": true,
+          "elapsed_ms": 2.22,
+          "ms_per_page": 2.22,
+          "cer": 0.0,
+          "cjk_latin_token_f1": 1.0,
+          "table_cell_f1": 0.9333,
+          "table_structure_f1": 0.5205,
+          "table_teds": 0.8095,
+          "table_teds_struct": 0.8095,
+          "fallback_triggered": false,
+          "fallback_reason": "",
+          "engines_observed": [
+            "docreader_native"
+          ],
+          "error": ""
+        },
+        {
+          "id": "regional_ledger",
+          "filename": "regional_ledger.xlsx",
+          "domain": "finance",
+          "category": "ooxml_xlsx_multisheet",
+          "page_count": 2,
+          "status": "EVIDENCE_READY",
+          "succeeded": true,
+          "elapsed_ms": 1.49,
+          "ms_per_page": 0.74,
+          "cer": 0.0,
+          "cjk_latin_token_f1": 1.0,
+          "table_cell_f1": 1.0,
+          "table_structure_f1": 1.0,
+          "table_teds": 1.0,
+          "table_teds_struct": 1.0,
+          "fallback_triggered": false,
+          "fallback_reason": "",
+          "engines_observed": [
+            "docreader_native"
+          ],
+          "error": ""
+        }
+      ]
+    }
+  }
+}

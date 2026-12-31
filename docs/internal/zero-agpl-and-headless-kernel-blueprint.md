@@ -86,7 +86,7 @@ flowchart LR
     end
 
     subgraph Kernel["RAG Platform: Headless 企业治理知识内核 (MIT 零 AGPL)"]
-        GW["统一契约入口: OpenAPI 232路由 + OpenAI /v1 + 无状态 MCP (21工具) + 完整 TS/Py SDK"]
+        GW["统一契约入口: OpenAPI 238路由 + OpenAI /v1 + 无状态 MCP (21工具) + 完整 TS/Py SDK"]
         GOV["纵深治理层: 76表 PG FORCE RLS + 目录/部门/源文档ACL + SCIM/OIDC + 国密/DLP/审计链/PROV-O/法律保留"]
         ING["高可靠入库与解析: 隔离 PDFium/RapidOCR + MinerU/Docling 路由 + D4 v2 增量连接器 + TableHouse 列式表"]
         RET["证据优先检索问答: 零AGPL混合检索 + 无CTE迭代过滤HNSW + 强制引用校验与拒答 + 在线向量迁移"]

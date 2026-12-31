@@ -195,6 +195,84 @@ func TestSignExportPayloadFailsClosedWhenSM2Errors(t *testing.T) {
 	if sigLegacy != "" || algLegacy != "" || kidLegacy != "" {
 		t.Fatalf("SignExportPayload must not downgrade to HMAC/SM3 on SM2 error, got sig=%q alg=%q kid=%q", sigLegacy, algLegacy, kidLegacy)
 	}
+
+	if _, err := signer.SignExportBytes([]byte("export-payload")); err == nil {
+		t.Fatal("SignExportBytes must fail closed on SM2 error")
+	}
+}
+
+func TestSignAndVerifyExportBytesStandardAndHMAC(t *testing.T) {
+	body := []byte("{\"id\":1,\"action\":\"audit_export\"}\n")
+
+	// 1. Unkeyed standard signer: single-pass SHA-256 (no double hash).
+	std := NewAuditChainSigner("", "")
+	got, err := std.SignExportBytes(body)
+	if err != nil {
+		t.Fatalf("SignExportBytes(std): %v", err)
+	}
+	wantSHA := cryptoagile.DigestHex(cryptoagile.ProfileStandard, body)
+	if got.DigestAlg != AuditHashAlgSHA256 || got.Digest != wantSHA || got.SHA256 != wantSHA ||
+		got.Signature != wantSHA || got.SignAlg != AuditHashAlgSHA256 || got.SignKID != "" ||
+		got.SignatureVersion != ExportSignatureVersion {
+		t.Fatalf("unexpected unkeyed SignExportBytes: %+v", got)
+	}
+	if !std.VerifyExportBytes(body, got.Signature, got.SignAlg, got.SignKID) {
+		t.Fatal("VerifyExportBytes failed on valid unkeyed sha256 export")
+	}
+	if std.VerifyExportBytes([]byte("tampered"), got.Signature, got.SignAlg, got.SignKID) {
+		t.Fatal("VerifyExportBytes accepted tampered payload")
+	}
+
+	// 2. HMAC-SHA256 signer with key rotation support.
+	hmacOld := NewAuditChainSigner("old-export-hmac-key", "kid-old")
+	signedOld, err := hmacOld.SignExportBytes(body)
+	if err != nil {
+		t.Fatalf("SignExportBytes(hmacOld): %v", err)
+	}
+	wantMAC := cryptoagile.MACHex(cryptoagile.ProfileStandard, []byte("old-export-hmac-key"), body)
+	if signedOld.Signature != wantMAC || signedOld.SignAlg != AuditHashAlgHMACSHA256 ||
+		signedOld.SignKID != "kid-old" || signedOld.SignatureVersion != ExportSignatureVersion {
+		t.Fatalf("unexpected hmac SignExportBytes: %+v", signedOld)
+	}
+	hmacRotated := NewAuditChainSigner("new-export-hmac-key", "kid-new").WithVerifyKeys(map[string][]byte{
+		"kid-old": []byte("old-export-hmac-key"),
+	})
+	if !hmacRotated.VerifyExportBytes(body, signedOld.Signature, signedOld.SignAlg, signedOld.SignKID) {
+		t.Fatal("rotated signer failed to verify historical HMAC export signature")
+	}
+	if hmacRotated.VerifyExportBytes(body, signedOld.Signature, signedOld.SignAlg, "kid-missing") {
+		t.Fatal("VerifyExportBytes accepted unknown KID")
+	}
+	if hmacRotated.VerifyExportBytes(body, signedOld.Signature, "unsupported-alg", signedOld.SignKID) {
+		t.Fatal("VerifyExportBytes accepted unsupported algorithm")
+	}
+
+	// 3. Algorithm-downgrade defense: HMAC-configured signer rejects unkeyed sha256/sm3
+	//    unless AllowUnkeyedLegacy is explicitly opted in.
+	shaDigest := cryptoagile.DigestHex(cryptoagile.ProfileStandard, body)
+	sm3Digest := cryptoagile.DigestHex(cryptoagile.ProfileSM, body)
+	if hmacRotated.VerifyExportBytes(body, shaDigest, AuditHashAlgSHA256, "") {
+		t.Fatal("HMAC-configured signer must reject unkeyed sha256 export downgrade by default")
+	}
+	if hmacRotated.VerifyExportBytes(body, sm3Digest, AuditHashAlgSM3, "") {
+		t.Fatal("HMAC-configured signer must reject unkeyed sm3 export downgrade by default")
+	}
+	hmacLegacy := NewAuditChainSigner("new-export-hmac-key", "kid-new").WithAllowUnkeyedLegacy(true)
+	if !hmacLegacy.VerifyExportBytes(body, shaDigest, AuditHashAlgSHA256, "") {
+		t.Fatal("opt-in AllowUnkeyedLegacy HMAC signer should verify legacy unkeyed sha256 export")
+	}
+	if !hmacLegacy.VerifyExportBytes(body, sm3Digest, AuditHashAlgSM3, "") {
+		t.Fatal("opt-in AllowUnkeyedLegacy HMAC signer should verify legacy unkeyed sm3 export")
+	}
+
+	// Nil signer allows unkeyed digests but rejects keyed algorithms.
+	var nilSigner *AuditChainSigner
+	if !nilSigner.VerifyExportBytes(body, shaDigest, AuditHashAlgSHA256, "") {
+		t.Fatal("nil signer should verify unkeyed sha256 digest")
+	}
+	if nilSigner.VerifyExportBytes(body, signedOld.Signature, AuditHashAlgHMACSHA256, signedOld.SignKID) {
+		t.Fatal("nil signer must reject hmac-sha256")
+	}
 }
 
 type auditOrderRecorder struct {

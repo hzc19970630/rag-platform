@@ -2,6 +2,7 @@ package tenantdb
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -392,6 +393,10 @@ func endOperationTx(tx *gorm.DB) {
 }
 
 func beginTenantTxWithRetry(ctx context.Context, db *gorm.DB, tenantID, errPrefix string) (*gorm.DB, error) {
+	return beginTenantTxWithOptions(ctx, db, tenantID, errPrefix, true, nil)
+}
+
+func beginTenantTxWithOptions(ctx context.Context, db *gorm.DB, tenantID, errPrefix string, applyContext bool, opts *sql.TxOptions) (*gorm.DB, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -399,7 +404,11 @@ func beginTenantTxWithRetry(ctx context.Context, db *gorm.DB, tenantID, errPrefi
 	var lastErr error
 	maxStaleConnRetries := maxStaleConnAttempts(db)
 	for attempt := 0; attempt < maxStaleConnRetries; attempt++ {
-		tx = db.WithContext(ctx).Begin()
+		if opts != nil {
+			tx = db.WithContext(ctx).Begin(opts)
+		} else {
+			tx = db.WithContext(ctx).Begin()
+		}
 		if tx.Error != nil {
 			lastErr = fmt.Errorf("%s: %w", errPrefix, tx.Error)
 			if isStalePoolConnError(tx.Error) && ctx.Err() == nil {
@@ -407,13 +416,15 @@ func beginTenantTxWithRetry(ctx context.Context, db *gorm.DB, tenantID, errPrefi
 			}
 			return nil, lastErr
 		}
-		if err := setTenantContext(tx, tenantID); err != nil {
-			_ = tx.Rollback().Error
-			lastErr = err
-			if isStalePoolConnError(err) && ctx.Err() == nil {
-				continue
+		if applyContext {
+			if err := execTenantContext(ctx, tx.Statement.ConnPool, tenantID); err != nil {
+				_ = tx.Rollback().Error
+				lastErr = err
+				if isStalePoolConnError(err) && ctx.Err() == nil {
+					continue
+				}
+				return nil, err
 			}
-			return nil, err
 		}
 		return tx, nil
 	}
@@ -500,14 +511,14 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 		if boundTenant != "" && boundTenant != tenantID {
 			return fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, boundTenant, tenantID)
 		}
-		alreadyScoped := boundTenant == tenantID
-		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if !alreadyScoped {
-				if err := setTenantContext(tx, tenantID); err != nil {
-					return err
-				}
+		if boundTenant != tenantID {
+			if err := execTenantContext(ctx, db.Statement.ConnPool, tenantID); err != nil {
+				return err
 			}
-			return fn(tx.WithContext(WithTxTenant(WithTenant(ctx, tenantID), tenantID)))
+		}
+		scopedCtx := WithTxTenant(WithTenant(ctx, tenantID), tenantID)
+		return db.WithContext(scopedCtx).Transaction(func(tx *gorm.DB) error {
+			return fn(tx.WithContext(scopedCtx))
 		})
 	}
 	tx, err := beginTenantTxWithRetry(ctx, db, tenantID, "begin tenant transaction")
@@ -521,6 +532,49 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 		}
 	}()
 	if err := fn(tx.WithContext(WithTxTenant(WithTenant(ctx, tenantID), tenantID))); err != nil {
+		_ = tx.Rollback().Error
+		panicked = false
+		return err
+	}
+	panicked = false
+	return tx.Commit().Error
+}
+
+// InReadOnlySnapshotTx runs fn inside a repeatable-read read-only transaction
+// on PostgreSQL so multi-table reads observe one atomic snapshot with a single
+// tenant RLS context binding. When a transaction is already active (either via
+// request context or on db) or on non-PostgreSQL databases (such as SQLite),
+// it falls back to InTx.
+func InReadOnlySnapshotTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if TxFrom(ctx) != nil || db == nil || !isPostgres(db) || inTransaction(db) {
+		return InTx(ctx, db, tenantID, fn)
+	}
+	if err := Require(tenantID); err != nil {
+		return err
+	}
+	applyContext := CurrentRLSMode() != RLSModeOff
+	opts := &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	}
+	tx, err := beginTenantTxWithOptions(ctx, db, tenantID, "begin tenant read-only snapshot transaction", applyContext, opts)
+	if err != nil {
+		return err
+	}
+	txCtx := WithTenant(ctx, tenantID)
+	if applyContext {
+		txCtx = WithTxTenant(txCtx, tenantID)
+	}
+	panicked := true
+	defer func() {
+		if panicked {
+			_ = tx.Rollback().Error
+		}
+	}()
+	if err := fn(tx.WithContext(txCtx)); err != nil {
 		_ = tx.Rollback().Error
 		panicked = false
 		return err

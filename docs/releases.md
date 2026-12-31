@@ -14,18 +14,19 @@
 
 | 产物 | 名称 | 说明 |
 | --- | --- | --- |
-| API 镜像 | `ghcr.io/hzc19970630/rag-platform/api:<version>` | 多二进制镜像：`api`、`worker`、`migrate`、`seed`、`embedctl` |
-| 解析器镜像 | `ghcr.io/hzc19970630/rag-platform/docreader:<version>` | 数字文档解析 sidecar |
-| 表格列式服务 | `ghcr.io/hzc19970630/rag-platform/tablehouse:<version>` | Parquet materialize 与表格查询 sidecar（B39） |
-| MCP 镜像 | `ghcr.io/hzc19970630/rag-platform/mcp:<version>` | stdio MCP Server，非 root，`docker run -i` 使用 |
+| API 镜像 | `ghcr.io/hzc19970630/rag-platform/api:<version>` | 多架构（`linux/amd64,linux/arm64`）多二进制镜像：`api`、`worker`、`migrate`、`seed`、`embedctl`、`preset`、`edgeproxy`、`adminctl`（共 8 个二进制） |
+| 解析器镜像 | `ghcr.io/hzc19970630/rag-platform/docreader:<version>` | 多架构（`linux/amd64,linux/arm64`）文档解析与离线 OCR sidecar |
+| 表格列式服务 | `ghcr.io/hzc19970630/rag-platform/tablehouse:<version>` | 多架构（`linux/amd64,linux/arm64`）Parquet materialize 与表格查询 sidecar（B39） |
+| MCP 镜像 | `ghcr.io/hzc19970630/rag-platform/mcp:<version>` | 多架构（`linux/amd64,linux/arm64`）stdio MCP Server，非 root，`docker run -i` 使用 |
+| Web 镜像 | `ghcr.io/hzc19970630/rag-platform/web:<version>` | 多架构（`linux/amd64,linux/arm64`）`nginx-unprivileged` 前端镜像（监听 `8080`，提供 `/healthz` 与 `/api/` 反向代理，构建时固定 `VITE_API_BASE_URL=/api/v1`） |
 | MCP 二进制 | `rag-mcp-<version>-<os>-<arch>[.exe]` | linux/darwin/windows × amd64/arm64，六份产物 |
-| 前端静态包 | `rag-platform-web-<version>.tar.gz` | `web/dist`，构建时固定 `VITE_API_BASE_URL=/api/v1` |
-| SBOM | `rag-platform-api-<version>.cdx.json`、`rag-platform-docreader-<version>.cdx.json`、`rag-platform-tablehouse-<version>.cdx.json`、`rag-platform-mcp-<version>.cdx.json` | CycloneDX |
-| 清单 | `release-manifest.txt` | 版本、完整 commit、构建时间、四个镜像的 tag@digest 与 MCP 二进制 |
-| 校验和 | `SHA256SUMS`、`SHA256SUMS.cosign.bundle` | 覆盖清单、前端包、四个 SBOM 与 MCP 二进制；bundle 为 cosign 无密钥签名 |
-| 镜像签名 | OCI registry 中的 cosign 签名 | 对 `api`/`docreader`/`tablehouse`/`mcp` 的 digest 签名 |
+| 前端静态包 | `rag-platform-web-<version>.tar.gz` | `web/dist` 静态压缩包，供外部 Nginx/CDN 托管，构建时固定 `VITE_API_BASE_URL=/api/v1` |
+| SBOM | `rag-platform-{api,docreader,tablehouse,mcp,web}-<version>-{amd64,arm64}.cdx.json` | 5 个多架构镜像 × `amd64`/`arm64`，共 10 份按架构 CycloneDX SBOM |
+| 清单 | `release-manifest.txt` | 版本、完整 commit、构建时间、目标平台、5 个镜像的 `tag@digest`、前端静态包、10 份 SBOM 与 MCP 二进制 |
+| 校验和 | `SHA256SUMS`、`SHA256SUMS.cosign.bundle` | 覆盖清单、前端静态包、10 份按架构 SBOM 与六份 MCP 二进制；bundle 为 cosign 无密钥签名 |
+| 镜像签名 | OCI registry 中的 cosign 签名 | 对 `api`/`docreader`/`tablehouse`/`mcp`/`web` 5 个多架构镜像 digest 递归签名（`--recursive`） |
 
-镜像同时推送 `sha-<12位提交>` 标签，便于按提交追溯。生产环境应固定 digest，不要依赖浮动标签。GHCR 包首次发布后如仓库公开，需在 GitHub Packages 设置里把四个包改为 public，否则匿名 `docker pull` 会失败。
+镜像同时推送 `sha-<12位提交>` 标签，便于按提交追溯。生产环境应固定 digest，不要依赖浮动标签。GHCR 包首次发布后如仓库公开，需在 GitHub Packages 设置里把五个包改为 public，否则匿名 `docker pull` 会失败。
 
 ## 3. 触发发布
 
@@ -42,7 +43,7 @@ git push origin "$VERSION"
 
 4. tag 推送触发 [release.yml](https://github.com/hzc19970630/rag-platform/blob/main/.github/workflows/release.yml)：
    - `verify`：tag 语义化格式、gofmt、checkdeps、OpenAPI 漂移、租户静态门禁、`go test`、`go vet`、`go mod verify`、前端测试与构建。
-   - `publish`：构建三个镜像与六份 MCP 二进制 → Trivy HIGH/CRITICAL 门禁（未修复项忽略）→ 生成 SBOM → 推送 GHCR → cosign keyless 签名 digest → 打包前端 → 校验和签名 → 创建 GitHub Release（预发布 tag 自动标记 prerelease）。
+   - `publish`：构建五个多架构镜像（`api`、`docreader`、`tablehouse`、`mcp`、`web`，覆盖 `linux/amd64,linux/arm64`）与六份 MCP 二进制 → 按架构执行 Trivy HIGH/CRITICAL 门禁（未修复项忽略）→ 生成 10 份按架构 CycloneDX SBOM → 合并并推送多架构 manifest digest 至 GHCR → cosign keyless 递归签名 digest → 打包前端静态包 → 校验和签名 → 创建 GitHub Release（预发布 tag 自动标记 prerelease）。
    - 镜像先扫描后推送；扫描失败时不会产生签名，也不会创建 Release。
 5. 查看进度并在失败时用同一 tag 重跑工作流：
 
@@ -88,7 +89,8 @@ cosign verify-blob \
 检查 SBOM 与镜像版本：
 
 ```bash
-jq '.components | length' rag-platform-api-"$VERSION".cdx.json
+jq '.components | length' rag-platform-api-"$VERSION"-amd64.cdx.json
+jq '.components | length' rag-platform-web-"$VERSION"-amd64.cdx.json
 docker run --rm "${IMAGE}@${DIGEST}" --version
 docker image inspect --format '{{json .Config.Labels}}' "${IMAGE}@${DIGEST}"
 ```
@@ -117,14 +119,15 @@ docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps migrate -che
 
 ### 5.2 升级步骤
 
-`release.compose.yml` 用发布镜像替换本地构建，支持 tag 或 digest 两种固定方式。覆盖文件使用 Compose 的 `!reset` 语法（Docker Compose 2.24+）；基础文件里的 `web` 服务仍是开发服务器，生产前端按上面的静态包方式部署。
+`release.compose.yml` 用发布镜像替换本地构建（覆盖 `api`/`migrate`/`seed`/`worker`、`docreader`、`tablehouse` 与 `web`），支持 tag 或 digest 两种固定方式。覆盖文件使用 Compose 的 `!reset` 与 `!override` 语法（Docker Compose 2.24+）；`web` 服务默认切换为监听 `8080` 的 `nginx-unprivileged` 发布镜像（映射至 `${APP_BIND_ADDR:-127.0.0.1}:${WEB_PORT:-5173}:8080`），如由外部 Nginx/CDN 托管静态资源，也可改用 `rag-platform-web-<version>.tar.gz`。
 
 ```bash
-export RAG_VERSION=v0.10.0
+export RAG_VERSION=v0.17.0
 # 或者硬固定 digest：
 # export RAG_API_IMAGE=ghcr.io/hzc19970630/rag-platform/api@sha256:...
 # export RAG_DOCREADER_IMAGE=ghcr.io/hzc19970630/rag-platform/docreader@sha256:...
 # export RAG_TABLEHOUSE_IMAGE=ghcr.io/hzc19970630/rag-platform/tablehouse@sha256:...
+# export RAG_WEB_IMAGE=ghcr.io/hzc19970630/rag-platform/web@sha256:...
 
 BASE_ARGS=(-f deploy/docker-compose/docker-compose.yml -f deploy/docker-compose/release.compose.yml)
 docker compose --env-file .env "${BASE_ARGS[@]}" pull
@@ -133,13 +136,13 @@ docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps migrate
 docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps \
   --entrypoint embedctl api backfill-embeddings
 docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build docreader tablehouse
-docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build worker api
+docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build worker api web
 ```
 
-- 顺序固定为 **migrate → backfill-embeddings → docreader/tablehouse → worker → api**。B39 起表格行写入 tablehouse，旧文档需要通过 `POST /documents/:id/tables/rebuild`（首次 Reparse 亦可）生成列式副本；在此之前 `/tables/query` 返回 `table_needs_reparse`。`backfill-embeddings` 把旧 `chunks.embedding` 复制到 `chunk_embeddings`；新版本的向量检索只读变体表，未回填就启动 API 会让旧文档暂时不可向量召回。命令幂等、可重复执行，每批 1000 条，升级中断后重跑即可续传。
+- 顺序固定为 **migrate → backfill-embeddings → docreader/tablehouse → worker → api → web**。B39 起表格行写入 tablehouse，旧文档需要通过 `POST /documents/:id/tables/rebuild`（首次 Reparse 亦可）生成列式副本；在此之前 `/tables/query` 返回 `table_needs_reparse`。`backfill-embeddings` 把旧 `chunks.embedding` 复制到 `chunk_embeddings`；新版本的向量检索只读变体表，未回填就启动 API 会让旧文档暂时不可向量召回。命令幂等、可重复执行，每批 1000 条，升级中断后重跑即可续传。
 - 迁移 `0031_embedding_variants` 与回填是向前兼容的：旧二进制仍读 `chunks.embedding`，且新版本入库双写该列，因此回退到旧镜像不需要数据库回退（除非已经执行过迁移的 `finalize` 清理）。
 - `seed` 是幂等任务，`api` 的 `depends_on` 会以发布镜像自动执行它；不要手工跳过 migrate 直接启动 api。
-- Web 不在镜像里。升级时解压前端包到版本目录，校验通过后原子切换软链接，例如：
+- Web 同时提供容器镜像（`ghcr.io/hzc19970630/rag-platform/web:<version>`，已接入 `release.compose.yml` 并监听 `8080`）与静态压缩包（`rag-platform-web-<version>.tar.gz`）。若采用外部 Nginx/CDN 静态托管，升级时解压前端包到版本目录，校验通过后原子切换软链接，例如：
 
 ```bash
 mkdir -p /srv/rag-web/releases/"$RAG_VERSION"
@@ -173,17 +176,19 @@ docker compose --env-file .env "${BASE_ARGS[@]}" exec api api --version
 export RAG_VERSION=<上一版本>
 # 或 export RAG_API_IMAGE=...@sha256:<上一 digest>
 #    export RAG_DOCREADER_IMAGE=...@sha256:<上一 digest>
+#    export RAG_TABLEHOUSE_IMAGE=...@sha256:<上一 digest>
+#    export RAG_WEB_IMAGE=...@sha256:<上一 digest>
 BASE_ARGS=(-f deploy/docker-compose/docker-compose.yml -f deploy/docker-compose/release.compose.yml)
-docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build worker api docreader
+docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build docreader tablehouse worker api web
 ```
 
-前端回滚把 `current` 软链接指回上一个版本目录即可，无需重新构建。
+若使用外部 Nginx/CDN 静态托管，前端回滚把 `current` 软链接指回上一个版本目录即可，无需重新构建。
 
 不兼容回滚：
 
 1. 停止 `api` 与 `worker`，阻止新写入；记录停止时间点。
 2. 按 [operations.md](operations.md) 第 3.3 节在隔离库恢复备份，核对 `schema_migrations` 与 `authorization_revisions`；对象存储恢复到同一时点。
-3. 把数据库指回恢复后的实例，用上一版本镜像启动 `worker`、`api`、`docreader`。
+3. 把数据库指回恢复后的实例，用上一版本镜像启动 `docreader`、`tablehouse`、`worker`、`api`、`web`。
 4. 验证 `readyz`、登录、检索、问答与审计；确认无重复/丢失的 outbox 事件后再恢复流量。
 5. 在 CHANGELOG/事故记录中登记回滚原因、耗时和数据损失窗口。
 
@@ -209,6 +214,8 @@ RAG_VERSION=v0.0.0-drill.1 docker compose --env-file .env.example \
   -f deploy/docker-compose/release.compose.yml config --quiet
 RAG_API_IMAGE=ghcr.io/hzc19970630/rag-platform/api@sha256:0123456789abcdef \
 RAG_DOCREADER_IMAGE=ghcr.io/hzc19970630/rag-platform/docreader@sha256:fedcba9876543210 \
+RAG_TABLEHOUSE_IMAGE=ghcr.io/hzc19970630/rag-platform/tablehouse@sha256:1122334455667788 \
+RAG_WEB_IMAGE=ghcr.io/hzc19970630/rag-platform/web@sha256:8877665544332211 \
   docker compose --env-file .env.example \
   -f deploy/docker-compose/docker-compose.yml \
   -f deploy/docker-compose/release.compose.yml config --quiet

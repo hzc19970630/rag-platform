@@ -169,11 +169,13 @@ func (s *Service) buildAndStoreExportBundle(
 	}
 
 	// 3. Scope declaration JSON.
+	digestAlg := cryptoagile.DigestAlgorithm(bundle.profile)
 	scopeDecl := map[string]any{
 		"exportId":    job.ID,
 		"tenantId":    job.TenantID,
 		"requestedBy": job.RequestedBy,
 		"generatedAt": now.UTC().Format(time.RFC3339),
+		"digestAlg":   digestAlg,
 		"filters": map[string]any{
 			"legalHoldId":     job.LegalHoldID,
 			"caseNumber":      job.CaseNumber,
@@ -210,7 +212,6 @@ func (s *Service) buildAndStoreExportBundle(
 	// 4. Deterministic manifest.json + digest manifest (manifest.sha256 under
 	// standard profile, manifest.sm3 + optional SM2 manifest.sig.json under sm)
 	// reusing the single-pass digests recorded during streaming.
-	digestAlg := cryptoagile.DigestAlgorithm(bundle.profile)
 	sort.Slice(bundle.entries, func(i, j int) bool { return bundle.entries[i].Path < bundle.entries[j].Path })
 	manifestObj := manifestDocument{
 		ExportID:        job.ID,
@@ -244,32 +245,32 @@ func (s *Service) buildAndStoreExportBundle(
 	if bundle.profile.IsSM() {
 		manifestDigestName = "manifest.sm3"
 	}
-	manifestDigestBytes := []byte(digestLines.String())
-	manifestDigest, err := bundle.writeBytes(manifestDigestName, manifestDigestBytes)
+	manifestBytes := []byte(digestLines.String())
+	manifestDigest, err := bundle.writeBytes(manifestDigestName, manifestBytes)
 	if err != nil {
 		_ = bundle.close()
 		return exportBundleOutput{}, fmt.Errorf("write %s: %w", manifestDigestName, err)
 	}
-	if bundle.profile.IsSM() {
-		signer := persistence.DefaultAuditChainSigner()
-		if signer.SM2SigningEnabled() {
-			sigHex, sigAlg, sigKID, err := signer.SignExportPayloadStrict(manifestDigestBytes)
-			if err != nil {
-				_ = bundle.close()
-				return exportBundleOutput{}, fmt.Errorf("sign ediscovery manifest: %w", err)
-			}
-			sigDoc, _ := json.MarshalIndent(map[string]string{
-				"target":    manifestDigestName,
-				"digestAlg": digestAlg,
-				"digest":    manifestDigest,
-				"algorithm": sigAlg,
-				"keyId":     sigKID,
-				"signature": sigHex,
-			}, "", "  ")
-			if _, err := bundle.writeBytes("manifest.sig.json", sigDoc); err != nil {
-				_ = bundle.close()
-				return exportBundleOutput{}, fmt.Errorf("write manifest.sig.json: %w", err)
-			}
+	signer := persistence.DefaultAuditChainSigner()
+	if signer != nil && (signer.SM2SigningEnabled() || signer.HMACConfigured()) {
+		integrity, err := signer.SignExportBytes(manifestBytes)
+		if err != nil {
+			_ = bundle.close()
+			return exportBundleOutput{}, fmt.Errorf("sign ediscovery manifest: %w", err)
+		}
+		sigDoc, _ := json.MarshalIndent(map[string]string{
+			"schemaVersion": integrity.SignatureVersion,
+			"signingInput":  persistence.ExportSigningInputPayload,
+			"target":        manifestDigestName,
+			"digestAlg":     integrity.DigestAlg,
+			"digest":        integrity.Digest,
+			"algorithm":     integrity.SignAlg,
+			"keyId":         integrity.SignKID,
+			"signature":     integrity.Signature,
+		}, "", "  ")
+		if _, err := bundle.writeBytes("manifest.sig.json", sigDoc); err != nil {
+			_ = bundle.close()
+			return exportBundleOutput{}, fmt.Errorf("write manifest.sig.json: %w", err)
 		}
 	}
 

@@ -1817,6 +1817,13 @@ components:
         expiresAt:
           format: date-time
           type: string
+        mfaChallengeExpiresAt:
+          format: date-time
+          type: string
+        mfaChallengeToken:
+          type: string
+        mfaRequired:
+          type: boolean
         principal:
           $ref: '#/components/schemas/PrincipalView'
         token:
@@ -3111,6 +3118,8 @@ components:
           type: string
         rotatedConnectors:
           type: integer
+        rotatedMfaSecrets:
+          type: integer
         rotatedProviders:
           type: integer
         skippedAlreadyFresh:
@@ -3694,6 +3703,100 @@ components:
         totalCalls:
           format: int64
           type: integer
+      type: object
+    MFAConfirmRequest:
+      properties:
+        code:
+          type: string
+      required:
+        - code
+      type: object
+    MFAConfirmResponse:
+      properties:
+        enabled:
+          type: boolean
+        enrolledAt:
+          format: date-time
+          type: string
+        recoveryCodes:
+          items:
+            type: string
+          type: array
+        recoveryCodesRemaining:
+          type: integer
+      required:
+        - enabled
+        - recoveryCodes
+        - recoveryCodesRemaining
+      type: object
+    MFADisableRequest:
+      properties:
+        code:
+          type: string
+        currentPassword:
+          type: string
+      required:
+        - code
+      type: object
+    MFARecoveryCodesRegenerateRequest:
+      properties:
+        code:
+          type: string
+      required:
+        - code
+      type: object
+    MFARecoveryCodesResponse:
+      properties:
+        recoveryCodes:
+          items:
+            type: string
+          type: array
+        recoveryCodesRemaining:
+          type: integer
+      required:
+        - recoveryCodes
+        - recoveryCodesRemaining
+      type: object
+    MFASetupResponse:
+      properties:
+        accountName:
+          type: string
+        issuer:
+          type: string
+        otpauthUri:
+          type: string
+        secret:
+          type: string
+      required:
+        - accountName
+        - issuer
+        - otpauthUri
+        - secret
+      type: object
+    MFAStatusResponse:
+      properties:
+        enabled:
+          type: boolean
+        enrolledAt:
+          format: date-time
+          type: string
+        recoveryCodesRemaining:
+          type: integer
+        required:
+          type: boolean
+      required:
+        - enabled
+        - recoveryCodesRemaining
+        - required
+      type: object
+    MFAVerifyRequest:
+      properties:
+        challengeToken:
+          type: string
+        code:
+          type: string
+      required:
+        - code
       type: object
     ManagedFolderGrant:
       properties:
@@ -4627,6 +4730,10 @@ components:
           type: string
         credentialType:
           type: string
+        mfaEnabled:
+          type: boolean
+        mfaSetupRequired:
+          type: boolean
         mustChangePassword:
           type: boolean
         subjectId:
@@ -7887,6 +7994,157 @@ paths:
           $ref: '#/components/responses/InternalError'
       security: []
       summary: POST /api/v1/auth/logout
+      tags:
+        - auth
+  /api/v1/auth/mfa/confirm:
+    post:
+      operationId: post_auth_mfa_confirm
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFAConfirmRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAConfirmResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/auth/mfa/confirm
+      tags:
+        - auth
+  /api/v1/auth/mfa/disable:
+    post:
+      operationId: post_auth_mfa_disable
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFADisableRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAStatusResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/auth/mfa/disable
+      tags:
+        - auth
+  /api/v1/auth/mfa/recovery-codes/regenerate:
+    post:
+      operationId: post_auth_mfa_recovery_codes_regenerate
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFARecoveryCodesRegenerateRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFARecoveryCodesResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/auth/mfa/recovery-codes/regenerate
+      tags:
+        - auth
+  /api/v1/auth/mfa/setup:
+    post:
+      operationId: post_auth_mfa_setup
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFASetupResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/auth/mfa/setup
+      tags:
+        - auth
+  /api/v1/auth/mfa/status:
+    get:
+      operationId: get_auth_mfa_status
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAStatusResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/auth/mfa/status
+      tags:
+        - auth
+  /api/v1/auth/mfa/verify:
+    post:
+      operationId: post_auth_mfa_verify
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFAVerifyRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DevLoginResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      security: []
+      summary: POST /api/v1/auth/mfa/verify
       tags:
         - auth
   /api/v1/auth/oidc/login:

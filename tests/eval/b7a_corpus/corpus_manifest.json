@@ -1,0 +1,60 @@
+{
+  "name": "b7a-multiformat-real-binary-corpus-v1",
+  "description": "Deterministic multi-format real binary corpus (digital PDF, zero-text-layer scanned PDF, OOXML DOCX with merged cells, 2-sheet OOXML XLSX) for local-docreader and live B7a-3 TEDS/OCR benchmarking.",
+  "documents": [
+    {
+      "id": "digital_financial_report",
+      "file": "digital_financial_report.pdf",
+      "filename": "digital_financial_report.pdf",
+      "mime_type": "application/pdf",
+      "domain": "finance",
+      "category": "digital_pdf_spaced_tables",
+      "page_count": 2,
+      "expectedText": "AetherCloud Quarterly Financial Summary FY2025 Q3\nConsolidated unaudited statement prepared for audit review FIN-2025-Q3.\nSegment | FY2024Q3 | FY2025Q3 | YoY\nIaaS | 365.0 | 438.0 | +20.0%\nDataAI | 410.0 | 566.0 | +38.0%\nSecOps | 168.0 | 212.0 | +26.2%\nTotal | 943.0 | 1216.0 | +29.0%\nNote: Figures are reported in millions of CNY under restated GAAP basis.\nPage 2 - Debt Covenants and Liquidity Ratios\nAll syndicated credit facility covenants remained compliant through Q3 2025.\nCovenant | Threshold | Observed | Status\nDebtRatio | <=70.0% | 61.4% | PASS\nInterestCov | >=3.0x | 5.42x | PASS\nCashFloor | >=500.0 | 3140.0 | PASS\nApproved by Corporate Treasury Committee on 2025-10-15.",
+      "expectedTables": [
+        "<table><thead><tr><th>Segment</th><th>FY2024Q3</th><th>FY2025Q3</th><th>YoY</th></tr></thead><tbody><tr><td>IaaS</td><td>365.0</td><td>438.0</td><td>+20.0%</td></tr><tr><td>DataAI</td><td>410.0</td><td>566.0</td><td>+38.0%</td></tr><tr><td>SecOps</td><td>168.0</td><td>212.0</td><td>+26.2%</td></tr><tr><td>Total</td><td>943.0</td><td>1216.0</td><td>+29.0%</td></tr></tbody></table>",
+        "<table><thead><tr><th>Covenant</th><th>Threshold</th><th>Observed</th><th>Status</th></tr></thead><tbody><tr><td>DebtRatio</td><td>&lt;=70.0%</td><td>61.4%</td><td>PASS</td></tr><tr><td>InterestCov</td><td>&gt;=3.0x</td><td>5.42x</td><td>PASS</td></tr><tr><td>CashFloor</td><td>&gt;=500.0</td><td>3140.0</td><td>PASS</td></tr></tbody></table>"
+      ]
+    },
+    {
+      "id": "scanned_invoice_ocr",
+      "file": "scanned_invoice_ocr.pdf",
+      "filename": "scanned_invoice_ocr.pdf",
+      "mime_type": "application/pdf",
+      "domain": "finance",
+      "category": "scanned_image_only_pdf_ocr",
+      "page_count": 1,
+      "expectedText": "AetherCloud Technologies Inc. - Scanned Invoice\nInvoice ID: INV-2025-8841  Date: 2025-09-30\nCustomer: Meridian Systems Ltd.\nItem Description | Qty | Unit Price | Subtotal\nVector Search Cluster | 4 | $2,450.00 | $9,800.00\nKMS HSM Partition | 2 | $1,200.00 | $2,400.00\nCompliance Audit Pack | 1 | $1,850.00 | $1,850.00\nGrand Total Due: $14,050.00 (Net 30 Days)",
+      "expectedTables": [
+        "<table><thead><tr><th>Item Description</th><th>Qty</th><th>Unit Price</th><th>Subtotal</th></tr></thead><tbody><tr><td>Vector Search Cluster</td><td>4</td><td>$2,450.00</td><td>$9,800.00</td></tr><tr><td>KMS HSM Partition</td><td>2</td><td>$1,200.00</td><td>$2,400.00</td></tr><tr><td>Compliance Audit Pack</td><td>1</td><td>$1,850.00</td><td>$1,850.00</td></tr></tbody></table>"
+      ]
+    },
+    {
+      "id": "governance_policy_table",
+      "file": "governance_policy_table.docx",
+      "filename": "governance_policy_table.docx",
+      "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "domain": "governance",
+      "category": "ooxml_docx_merged_table",
+      "page_count": 1,
+      "expectedText": "Enterprise AI Governance Policy\nPolicy ID GOV-2025-04 defines mandatory encryption, audit retention, and review cadences for regulated production clusters.\nControl Ownership Matrix\nControl Scope | Control Scope_2 | Owner | Cadence\nCryptography | KEK Rotation | SecOps | 90 days\nCryptography | HSM Key Escrow | SecOps | 180 days\nAudit | WORM Log Seal | Compliance | 7 years\nExceptions require dual-control approval from the Chief Information Security Officer within 5 business days.",
+      "expectedTables": [
+        "<table><thead><tr><th colspan=\"2\">Control Scope</th><th>Owner</th><th>Cadence</th></tr></thead><tbody><tr><td rowspan=\"2\">Cryptography</td><td>KEK Rotation</td><td>SecOps</td><td>90 days</td></tr><tr><td>HSM Key Escrow</td><td>SecOps</td><td>180 days</td></tr><tr><td>Audit</td><td>WORM Log Seal</td><td>Compliance</td><td>7 years</td></tr></tbody></table>"
+      ]
+    },
+    {
+      "id": "regional_ledger",
+      "file": "regional_ledger.xlsx",
+      "filename": "regional_ledger.xlsx",
+      "mime_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "domain": "finance",
+      "category": "ooxml_xlsx_multisheet",
+      "page_count": 2,
+      "expectedText": "Region | Lead | ARR_USD_M | Margin_Pct\nCN-East | Lin Wei | 28.4 | 72.1\nCN-North | Zhao Ming | 19.6 | 69.5\nAPAC-SG | Priya Nair | 14.2 | 74.0\nEU-Central | Lukas Weber | 11.8 | 70.8\n\nRegion | Uptime_Pct | P1_Count | Median_Resp_Min\nCN-East | 99.996 | 0 | 6\nCN-North | 99.994 | 0 | 7\nAPAC-SG | 99.998 | 0 | 5\nEU-Central | 99.968 | 1 | 11",
+      "expectedTables": [
+        "<table><thead><tr><th>Region</th><th>Lead</th><th>ARR_USD_M</th><th>Margin_Pct</th></tr></thead><tbody><tr><td>CN-East</td><td>Lin Wei</td><td>28.4</td><td>72.1</td></tr><tr><td>CN-North</td><td>Zhao Ming</td><td>19.6</td><td>69.5</td></tr><tr><td>APAC-SG</td><td>Priya Nair</td><td>14.2</td><td>74.0</td></tr><tr><td>EU-Central</td><td>Lukas Weber</td><td>11.8</td><td>70.8</td></tr></tbody></table>",
+        "<table><thead><tr><th>Region</th><th>Uptime_Pct</th><th>P1_Count</th><th>Median_Resp_Min</th></tr></thead><tbody><tr><td>CN-East</td><td>99.996</td><td>0</td><td>6</td></tr><tr><td>CN-North</td><td>99.994</td><td>0</td><td>7</td></tr><tr><td>APAC-SG</td><td>99.998</td><td>0</td><td>5</td></tr><tr><td>EU-Central</td><td>99.968</td><td>1</td><td>11</td></tr></tbody></table>"
+      ]
+    }
+  ]
+}

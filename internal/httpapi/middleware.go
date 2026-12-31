@@ -90,9 +90,16 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 					}
 				}
 			}
-			if principal.MustChangePassword && !allowedWhilePasswordChangeRequired(c) {
-				writeAuthError(c, apperror.ErrPasswordChangeRequired)
-				return
+			if principal.MustChangePassword {
+				if !allowedWhilePasswordChangeRequired(c) {
+					writeAuthError(c, apperror.ErrPasswordChangeRequired)
+					return
+				}
+			} else if principal.MFASetupRequired {
+				if !allowedWhileMFASetupRequired(c) {
+					writeAuthError(c, apperror.ErrMFASetupRequired)
+					return
+				}
 			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
 			runWithTenantTx(c, principal.TenantID)
@@ -157,10 +164,22 @@ func allowedWhilePasswordChangeRequired(c *gin.Context) bool {
 	if c.Request.Method == http.MethodGet && fullPath == "/api/v1/me" {
 		return true
 	}
-	if c.Request.Method == http.MethodPost && fullPath == "/api/v1/auth/local/change-password" {
+	if c.Request.Method == http.MethodPost && (fullPath == "/api/v1/auth/local/change-password" || fullPath == "/api/v1/auth/logout") {
 		return true
 	}
 	return false
+}
+
+func allowedWhileMFASetupRequired(c *gin.Context) bool {
+	fullPath := c.FullPath()
+	switch {
+	case c.Request.Method == http.MethodGet && (fullPath == "/api/v1/me" || fullPath == "/api/v1/auth/mfa/status"):
+		return true
+	case c.Request.Method == http.MethodPost && (fullPath == "/api/v1/auth/logout" || fullPath == "/api/v1/auth/mfa/setup" || fullPath == "/api/v1/auth/mfa/confirm"):
+		return true
+	default:
+		return false
+	}
 }
 
 func mcpMetricToolLabel(tool string) string {

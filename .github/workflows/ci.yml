@@ -93,13 +93,13 @@ jobs:
       - name: Python services, connector plugins, and script tests
         run: |
           set -euo pipefail
-          trap 'rm -rf /tmp/venv-docreader /tmp/venv-tablehouse /tmp/docreader-gen' EXIT
+          trap 'rm -rf /tmp/venv-docreader /tmp/venv-tablehouse /tmp/docreader-gen /tmp/b7a_ci_report.json /tmp/b7a_ci_report.md' EXIT
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
           python -m unittest discover -s examples/connector-plugins -p "test_*.py" -v
           python -m unittest discover -s scripts -p "test_*.py" -v
           python -m unittest discover -s scripts/evalkit/tests -p "test_*.py" -v
-          python scripts/b7a_corpus_benchmark.py --self-test
+          python3 scripts/b7a_corpus_benchmark.py --self-test
           python -m venv /tmp/venv-docreader
           /tmp/venv-docreader/bin/pip install -q -r services/docreader/requirements.txt
           mkdir -p /tmp/docreader-gen
@@ -110,6 +110,26 @@ jobs:
             contracts/proto/docreader/v1/docreader.proto
           PYTHONPATH="/tmp/docreader-gen:$PWD/services/docreader" \
             /tmp/venv-docreader/bin/python -m unittest discover -s services/docreader -p "test_*.py" -v
+          PYTHONPATH="/tmp/docreader-gen:$PWD/services/docreader" \
+            /tmp/venv-docreader/bin/python scripts/b7a_corpus_benchmark.py \
+            --mode local-docreader \
+            --corpus-dir tests/eval/b7a_corpus \
+            --out /tmp/b7a_ci_report.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/b7a_ci_report.json", encoding="utf-8") as fh:
+              report = json.load(fh)
+          assert report.get("mode") == "local-docreader", f"unexpected mode: {report.get('mode')}"
+          assert report.get("is_synthetic_dry_run") is False, "expected non-synthetic local-docreader benchmark report"
+          profiles = report.get("profiles") or {}
+          assert profiles, "expected at least one local-docreader benchmark profile"
+          for name, prof in profiles.items():
+              summary = prof["summary"]
+              assert summary["documents_failed"] == 0, f"{name} had failures: {summary}"
+              assert summary["documents_succeeded"] > 0, f"{name} had zero succeeded documents"
+              assert summary.get("mean_table_teds") is not None and summary["mean_table_teds"] > 0, f"{name} missing measured TEDS: {summary}"
+          print("B7a local-docreader CI benchmark verified:", {k: v["summary"] for k, v in profiles.items()})
+          PY
           python -m venv /tmp/venv-tablehouse
           /tmp/venv-tablehouse/bin/pip install -q -r services/tablehouse/requirements.txt
           (cd services/tablehouse && /tmp/venv-tablehouse/bin/python -m unittest test_tablehouse.py -v)
@@ -123,6 +143,10 @@ jobs:
         run: |
           docker compose --env-file .env.example -f deploy/docker-compose/docker-compose.yml config --quiet
           docker compose --env-file .env.example -f deploy/docker-compose/ha.compose.yml config --quiet
+          docker compose --env-file .env.example \
+            -f deploy/docker-compose/docker-compose.yml \
+            -f deploy/docker-compose/quickstart.compose.yml \
+            -f deploy/docker-compose/e2e-real-auth.compose.yml config --quiet
       - name: Version sync check
         run: python3 scripts/sync_version.py --check
       - name: Realistic eval set integrity gate
@@ -248,6 +272,64 @@ jobs:
         run: npm ci
       - name: MCP and SDK acceptance
         run: ./scripts/b16_acceptance.sh
+      - name: Bootstrap real-auth E2E tenants and start non-dev-auth stack
+        env:
+          E2E_REAL_AUTH_BASE_URL: http://127.0.0.1:5174
+          E2E_ADMIN_A_EMAIL: admin-a@e2e.test
+          E2E_ADMIN_A_INITIAL_PASSWORD: E2eAdminA_Init#2026!
+          E2E_ADMIN_B_EMAIL: admin-b@e2e.test
+          E2E_ADMIN_B_PASSWORD: E2eAdminB_Init#2026!
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$E2E_ADMIN_A_INITIAL_PASSWORD" | docker compose --env-file .env \
+            -f deploy/docker-compose/docker-compose.yml \
+            -f deploy/docker-compose/quickstart.compose.yml \
+            run -T --rm --no-deps --entrypoint /usr/local/bin/adminctl migrate bootstrap \
+            --tenant-id e2e-tenant-a \
+            --tenant-name "E2E Tenant A" \
+            --email "$E2E_ADMIN_A_EMAIL" \
+            --display-name "E2E Admin A" \
+            --password-stdin --json
+          printf '%s\n' "$E2E_ADMIN_B_PASSWORD" | docker compose --env-file .env \
+            -f deploy/docker-compose/docker-compose.yml \
+            -f deploy/docker-compose/quickstart.compose.yml \
+            run -T --rm --no-deps --entrypoint /usr/local/bin/adminctl migrate bootstrap \
+            --tenant-id e2e-tenant-b \
+            --tenant-name "E2E Tenant B" \
+            --email "$E2E_ADMIN_B_EMAIL" \
+            --display-name "E2E Admin B" \
+            --password-stdin --json
+          docker compose --env-file .env \
+            -f deploy/docker-compose/docker-compose.yml \
+            -f deploy/docker-compose/quickstart.compose.yml \
+            -f deploy/docker-compose/e2e-real-auth.compose.yml \
+            up -d --force-recreate --no-deps --wait api
+          docker compose --env-file .env \
+            -f deploy/docker-compose/docker-compose.yml \
+            -f deploy/docker-compose/quickstart.compose.yml \
+            -f deploy/docker-compose/e2e-real-auth.compose.yml \
+            up -d --build --force-recreate --no-deps --wait web-prod
+          for _ in $(seq 1 60); do
+            if curl -fsS "$E2E_REAL_AUTH_BASE_URL/healthz" >/dev/null 2>&1 \
+              && curl -fsS "$E2E_REAL_AUTH_BASE_URL/api/v1/auth/config" | grep -q '"devAuthEnabled":false'; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS "$E2E_REAL_AUTH_BASE_URL/healthz" >/dev/null
+          curl -fsS "$E2E_REAL_AUTH_BASE_URL/api/v1/auth/config" | grep -q '"devAuthEnabled":false'
+          curl -fsS "$E2E_REAL_AUTH_BASE_URL/api/v1/auth/config" | grep -q '"localAdminEnabled":true'
+      - name: Run Real-Auth E2E (DEV_AUTH_ENABLED=false)
+        working-directory: web
+        env:
+          E2E_REAL_AUTH_BASE_URL: http://127.0.0.1:5174
+          E2E_ADMIN_A_EMAIL: admin-a@e2e.test
+          E2E_ADMIN_A_INITIAL_PASSWORD: E2eAdminA_Init#2026!
+          E2E_ADMIN_A_NEW_PASSWORD: E2eAdminA_Rot#2026!
+          E2E_ADMIN_B_EMAIL: admin-b@e2e.test
+          E2E_ADMIN_B_PASSWORD: E2eAdminB_Init#2026!
+          E2E_ADMIN_B_NEW_PASSWORD: E2eAdminB_Rot#2026!
+        run: npm run e2e:real-auth
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -263,13 +345,15 @@ jobs:
           docker compose --env-file .env \
             -f deploy/docker-compose/docker-compose.yml \
             -f deploy/docker-compose/quickstart.compose.yml \
-            logs --tail=200 api worker web || true
+            -f deploy/docker-compose/e2e-real-auth.compose.yml \
+            logs --tail=200 api worker web web-prod || true
       - name: Stop stack
         if: always()
         run: |
           docker compose --env-file .env \
             -f deploy/docker-compose/docker-compose.yml \
             -f deploy/docker-compose/quickstart.compose.yml \
+            -f deploy/docker-compose/e2e-real-auth.compose.yml \
             down -v || true
 
   eval:
@@ -329,7 +413,7 @@ jobs:
           docker compose --env-file .env $COMPOSE_FILES run --rm --no-deps --build seed
       - name: Build vector index
         if: steps.credentials.outputs.enabled == 'true'
-        run: docker compose --env-file .env $COMPOSE_FILES run --rm --no-deps --entrypoint /usr/local/bin/embedctl api create-index --confirm
+        run: docker compose --env-file .env $COMPOSE_FILES run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate create-index --confirm
       - name: Start api and worker
         if: steps.credentials.outputs.enabled == 'true'
         run: docker compose --env-file .env $COMPOSE_FILES up -d --build --wait api worker

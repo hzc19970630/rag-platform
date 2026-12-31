@@ -79,6 +79,7 @@ type RotationReport struct {
 	KeyID               string    `json:"keyId"`
 	RotatedConnectors   int       `json:"rotatedConnectors"`
 	RotatedProviders    int       `json:"rotatedProviders"`
+	RotatedMFASecrets   int       `json:"rotatedMfaSecrets,omitempty"`
 	SkippedAlreadyFresh int       `json:"skippedAlreadyFresh"`
 	CompletedAt         time.Time `json:"completedAt"`
 }
@@ -301,6 +302,7 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 	// Phase 1: snapshot candidate encrypted rows inside a short read transaction.
 	var connectors []models.Connector
 	var providers []models.ModelProvider
+	var mfaUsers []models.User
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
 			Select("id, credential_ref").
@@ -311,6 +313,15 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 			Select("id, api_key_cipher").
 			Find(&providers).Error; err != nil {
 			return fmt.Errorf("load model providers for rotation: %w", err)
+		}
+		if tx.Dialector.Name() == "postgres" || (tx.Migrator().HasTable(&models.Membership{}) && tx.Migrator().HasTable(&models.User{})) {
+			if err := tx.Model(&models.User{}).
+				Select("users.id, users.mfa_totp_secret_cipher, users.mfa_totp_pending_cipher").
+				Joins("JOIN memberships m ON m.user_id = users.id AND m.tenant_id = ?", principal.TenantID).
+				Where("users.mfa_totp_secret_cipher <> '' OR users.mfa_totp_pending_cipher <> ''").
+				Find(&mfaUsers).Error; err != nil {
+				return fmt.Errorf("load user mfa secrets for rotation: %w", err)
+			}
 		}
 		return nil
 	}); err != nil {
@@ -374,6 +385,51 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 		})
 	}
 
+	rotatedMFASecrets := make([]rotatedSecret, 0)
+	rotatedMFAPending := make([]rotatedSecret, 0)
+	for _, user := range mfaUsers {
+		if strings.TrimSpace(user.MFATOTPSecretCipher) != "" {
+			if !s.cipher.NeedsRotation(user.MFATOTPSecretCipher) {
+				report.SkippedAlreadyFresh++
+			} else {
+				plain, err := s.cipher.DecryptContext(ctx, user.MFATOTPSecretCipher)
+				if err != nil {
+					return RotationReport{}, fmt.Errorf("decrypt user mfa secret %s: %w", user.ID, err)
+				}
+				reencrypted, err := s.cipher.EncryptContext(ctx, plain)
+				clear(plain)
+				if err != nil {
+					return RotationReport{}, fmt.Errorf("re-encrypt user mfa secret %s: %w", user.ID, err)
+				}
+				rotatedMFASecrets = append(rotatedMFASecrets, rotatedSecret{
+					id:        user.ID,
+					oldCipher: user.MFATOTPSecretCipher,
+					newCipher: reencrypted,
+				})
+			}
+		}
+		if strings.TrimSpace(user.MFATOTPPendingCipher) != "" {
+			if !s.cipher.NeedsRotation(user.MFATOTPPendingCipher) {
+				report.SkippedAlreadyFresh++
+			} else {
+				plain, err := s.cipher.DecryptContext(ctx, user.MFATOTPPendingCipher)
+				if err != nil {
+					return RotationReport{}, fmt.Errorf("decrypt user pending mfa secret %s: %w", user.ID, err)
+				}
+				reencrypted, err := s.cipher.EncryptContext(ctx, plain)
+				clear(plain)
+				if err != nil {
+					return RotationReport{}, fmt.Errorf("re-encrypt user pending mfa secret %s: %w", user.ID, err)
+				}
+				rotatedMFAPending = append(rotatedMFAPending, rotatedSecret{
+					id:        user.ID,
+					oldCipher: user.MFATOTPPendingCipher,
+					newCipher: reencrypted,
+				})
+			}
+		}
+	}
+
 	// Phase 3: apply rotated ciphertexts in a short write transaction using
 	// optimistic compare-and-swap on the previous ciphertext.
 	report.CompletedAt = time.Now().UTC()
@@ -404,6 +460,30 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 			}
 		}
 
+		for _, item := range rotatedMFASecrets {
+			res := tx.Model(&models.User{}).
+				Where("id = ? AND mfa_totp_secret_cipher = ?", item.id, item.oldCipher).
+				Updates(map[string]any{"mfa_totp_secret_cipher": item.newCipher, "updated_at": report.CompletedAt})
+			if res.Error != nil {
+				return fmt.Errorf("save rotated user mfa secret %s: %w", item.id, res.Error)
+			}
+			if res.RowsAffected > 0 {
+				report.RotatedMFASecrets++
+			}
+		}
+
+		for _, item := range rotatedMFAPending {
+			res := tx.Model(&models.User{}).
+				Where("id = ? AND mfa_totp_pending_cipher = ?", item.id, item.oldCipher).
+				Updates(map[string]any{"mfa_totp_pending_cipher": item.newCipher, "updated_at": report.CompletedAt})
+			if res.Error != nil {
+				return fmt.Errorf("save rotated user pending mfa secret %s: %w", item.id, res.Error)
+			}
+			if res.RowsAffected > 0 {
+				report.RotatedMFASecrets++
+			}
+		}
+
 		return tx.Create(&models.AuditLog{
 			TenantID:     principal.TenantID,
 			ActorID:      principal.SubjectID,
@@ -411,7 +491,7 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 			ResourceType: "kms",
 			ResourceID:   provider + ":" + keyID,
 			Allowed:      true,
-			Reason:       fmt.Sprintf("connectors=%d;providers=%d;skipped=%d", report.RotatedConnectors, report.RotatedProviders, report.SkippedAlreadyFresh),
+			Reason:       fmt.Sprintf("connectors=%d;providers=%d;mfa_secrets=%d;skipped=%d", report.RotatedConnectors, report.RotatedProviders, report.RotatedMFASecrets, report.SkippedAlreadyFresh),
 			RequestID:    principal.RequestID,
 			IPAddress:    principal.IPAddress,
 			UserAgent:    principal.UserAgent,

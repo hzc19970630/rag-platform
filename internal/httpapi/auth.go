@@ -3,7 +3,9 @@ package httpapi
 import (
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
@@ -13,6 +15,12 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
+)
+
+const (
+	oidcNextCookie         = "rag_oidc_next"
+	mfaChallengeCookie     = "rag_mfa_challenge"
+	mfaChallengeCookiePath = "/api/v1/auth/mfa"
 )
 
 func RegisterAuthRoutes(router *gin.Engine, cfg config.Config, deps AuthDeps, mw MiddlewareDeps, logger *slog.Logger) {
@@ -97,6 +105,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		setOIDCCookie(c, cfg, oidcStateCookie, state)
 		setOIDCCookie(c, cfg, oidcNonceCookie, nonce)
 		setOIDCCookie(c, cfg, oidcVerifierCookie, verifier)
+		if nextPath := sanitizeNextPath(c.Query("next")); nextPath != "" {
+			setOIDCCookie(c, cfg, oidcNextCookie, nextPath)
+		}
 		c.Redirect(http.StatusFound, authorizationURL)
 	})
 	auth.GET("/callback", func(c *gin.Context) {
@@ -109,9 +120,13 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		stateCookie, _ := c.Cookie(oidcStateCookie)
 		nonce, _ := c.Cookie(oidcNonceCookie)
 		verifier, _ := c.Cookie(oidcVerifierCookie)
+		nextCookie, nextCookieErr := c.Cookie(oidcNextCookie)
 		clearCookie(c, cfg, oidcStateCookie)
 		clearCookie(c, cfg, oidcNonceCookie)
 		clearCookie(c, cfg, oidcVerifierCookie)
+		if nextCookieErr == nil && nextCookie != "" {
+			clearOIDCNextCookie(c, cfg)
+		}
 		if strings.TrimSpace(stateCookie) == "" || strings.TrimSpace(nonce) == "" || strings.TrimSpace(verifier) == "" || c.Query("state") != stateCookie {
 			redirectAuthError(c, cfg, "state_mismatch")
 			return
@@ -126,8 +141,26 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			redirectAuthError(c, cfg, "oidc_callback_failed")
 			return
 		}
+		nextPath := sanitizeNextPath(c.Query("next"))
+		if nextPath == "" {
+			nextPath = sanitizeNextPath(nextCookie)
+		}
+		if result.MFARequired {
+			c.Header("Cache-Control", "no-store")
+			setMFAChallengeCookie(c, cfg, result.MFAChallengeToken, result.MFAChallengeExpiresAt)
+			redirectURL := strings.TrimRight(cfg.WebPublicURL, "/") + "/login?mfa=required"
+			if nextPath != "" {
+				redirectURL += "&next=" + url.QueryEscape(nextPath)
+			}
+			c.Redirect(http.StatusFound, redirectURL)
+			return
+		}
 		setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
-		c.Redirect(http.StatusFound, strings.TrimRight(cfg.WebPublicURL, "/")+"/")
+		redirectTarget := strings.TrimRight(cfg.WebPublicURL, "/") + "/"
+		if nextPath != "" {
+			redirectTarget = strings.TrimRight(cfg.WebPublicURL, "/") + nextPath
+		}
+		c.Redirect(http.StatusFound, redirectTarget)
 	})
 	auth.POST("/ldap/login", func(c *gin.Context) {
 		if !deps.Identity.LDAPEnabled() {
@@ -163,7 +196,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			writeError(c, err)
 			return
 		}
-		setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+		if !result.MFARequired {
+			setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+		}
 		c.JSON(http.StatusOK, views.DevLogin(result))
 	})
 	auth.POST("/local/login", func(c *gin.Context) {
@@ -200,7 +235,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			writeError(c, err)
 			return
 		}
-		setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+		if !result.MFARequired {
+			setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+		}
 		c.JSON(http.StatusOK, views.DevLogin(result))
 	})
 	auth.POST("/local/change-password",
@@ -292,6 +329,169 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		}
 		clearCookie(c, cfg, cfg.Auth.CookieName)
 		c.Status(http.StatusNoContent)
+	})
+	auth.POST("/mfa/verify", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		if deps.Identity == nil {
+			writeError(c, apperror.ErrUnauthenticated)
+			return
+		}
+		var input struct {
+			ChallengeToken string `json:"challengeToken"`
+			Code           string `json:"code" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		challengeToken := strings.TrimSpace(input.ChallengeToken)
+		usedCookie := false
+		if challengeToken == "" {
+			if cookieVal, err := c.Cookie(mfaChallengeCookie); err == nil {
+				challengeToken = strings.TrimSpace(cookieVal)
+				usedCookie = challengeToken != ""
+			}
+		}
+		if challengeToken == "" {
+			writeError(c, apperror.Invalidf("challengeToken is required"))
+			return
+		}
+		ip := clientIP(c)
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("mfa_verify:ip:"+ip, localLoginLimit); !allowed {
+			logger.Warn("mfa_verify_rate_limited", "scope", "ip", "ip", ip)
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		if subject := deps.Identity.ChallengeSubject(challengeToken); subject != "" {
+			if allowed, retryAfter := localAuthLimiter.AllowWithLimit("mfa_verify:subject:"+subject, localLoginLimit); !allowed {
+				logger.Warn("mfa_verify_rate_limited", "scope", "subject", "ip", ip)
+				writeRateLimited(c, retryAfter)
+				return
+			}
+		}
+		result, err := deps.Identity.VerifyMFAChallenge(c.Request.Context(), challengeToken, input.Code, c.Request.UserAgent(), ip)
+		if err != nil {
+			if usedCookie && deps.Identity.IsMFAChallengeTerminal(c.Request.Context(), challengeToken) {
+				clearMFAChallengeCookie(c, cfg)
+			}
+			logger.Warn("mfa_verify_failed", "ip", ip, "error", err)
+			writeError(c, err)
+			return
+		}
+		clearMFAChallengeCookie(c, cfg)
+		setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+		c.JSON(http.StatusOK, views.DevLogin(result))
+	})
+
+	protectedMFA := protected.Group("/auth/mfa")
+	protectedMFA.GET("/status", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
+		status, err := deps.Identity.GetMFAStatus(c.Request.Context(), accessContext(c).Principal)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MFAStatus(status))
+	})
+	protectedMFA.POST("/setup", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		if !requireSessionCredential(c) {
+			return
+		}
+		access := accessContext(c)
+		if access.DevIdentity {
+			writeError(c, apperror.ErrForbidden)
+			return
+		}
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("mfa_setup:user:"+access.Principal.SubjectID, localLoginLimit); !allowed {
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		setup, err := deps.Identity.BeginMFASetup(c.Request.Context(), access.Principal)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MFASetup(setup))
+	})
+	protectedMFA.POST("/confirm", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		if !requireSessionCredential(c) {
+			return
+		}
+		access := accessContext(c)
+		if access.DevIdentity {
+			writeError(c, apperror.ErrForbidden)
+			return
+		}
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("mfa_confirm:user:"+access.Principal.SubjectID, localLoginLimit); !allowed {
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		var input httpapi.MFAConfirmRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		confirmed, err := deps.Identity.ConfirmMFASetup(c.Request.Context(), access.Principal, input.Code)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MFAConfirm(confirmed))
+	})
+	protectedMFA.POST("/disable", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
+		access := accessContext(c)
+		if access.DevIdentity {
+			writeError(c, apperror.ErrForbidden)
+			return
+		}
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("mfa_disable:user:"+access.Principal.SubjectID, localLoginLimit); !allowed {
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		var input httpapi.MFADisableRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		status, err := deps.Identity.DisableMFA(c.Request.Context(), access.Principal, input.Code, input.CurrentPassword)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MFAStatus(status))
+	})
+	protectedMFA.POST("/recovery-codes/regenerate", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		if !requireSessionCredential(c) {
+			return
+		}
+		access := accessContext(c)
+		if access.DevIdentity {
+			writeError(c, apperror.ErrForbidden)
+			return
+		}
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("mfa_regen:user:"+access.Principal.SubjectID, localLoginLimit); !allowed {
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		var input httpapi.MFARecoveryCodesRegenerateRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		codes, err := deps.Identity.RegenerateMFARecoveryCodes(c.Request.Context(), access.Principal, input.Code)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MFARecoveryCodes(codes))
 	})
 
 	apiKeys := protected.Group("/api-keys")
@@ -416,4 +616,80 @@ func parseAuditQuery(c *gin.Context) authz.AuditQuery {
 		query.Allowed = &allowed
 	}
 	return query
+}
+
+func mfaChallengeCookieTTL(cfg config.Config, expiresAt *time.Time) int {
+	ttl := cfg.Auth.MFA.ChallengeTTLSeconds
+	if ttl <= 0 {
+		ttl = 300
+	}
+	if ttl < 60 {
+		ttl = 60
+	}
+	if ttl > 600 {
+		ttl = 600
+	}
+	if expiresAt != nil {
+		if remaining := int(time.Until(*expiresAt).Seconds()); remaining > 0 && remaining <= ttl {
+			return remaining
+		}
+	}
+	return ttl
+}
+
+func setMFAChallengeCookie(c *gin.Context, cfg config.Config, token string, expiresAt *time.Time) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     mfaChallengeCookie,
+		Value:    token,
+		Path:     mfaChallengeCookiePath,
+		MaxAge:   mfaChallengeCookieTTL(cfg, expiresAt),
+		HttpOnly: true,
+		Secure:   cfg.Auth.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearMFAChallengeCookie(c *gin.Context, cfg config.Config) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     mfaChallengeCookie,
+		Value:    "",
+		Path:     mfaChallengeCookiePath,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   cfg.Auth.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearOIDCNextCookie(c *gin.Context, cfg config.Config) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     oidcNextCookie,
+		Value:    "",
+		Path:     "/api/v1/auth",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   cfg.Auth.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func sanitizeNextPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/\\") {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f || trimmed[i] == '\\' {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" {
+		return ""
+	}
+	lowerPath := strings.ToLower(parsed.Path)
+	if lowerPath == "/login" || strings.HasPrefix(lowerPath, "/login/") {
+		return ""
+	}
+	return trimmed
 }

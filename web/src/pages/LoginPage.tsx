@@ -10,11 +10,13 @@ import {
   SunOutlined,
 } from "@ant-design/icons";
 import { Alert, Button, Card, Divider, Dropdown, Flex, Input, Space, Spin, Tooltip, Typography } from "antd";
-import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Navigate, useLocation } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { api, apiBase, ApiError, jsonInit } from "../api/client";
-import { useAuthConfig, useMe } from "../api/hooks";
+import { queryKeys, useAuthConfig, useMe } from "../api/hooks";
+import { verifyMFAChallenge, type LoginChallengeResponse } from "../api/mfa";
 import { usePreferences, type Language, type ThemeMode } from "../store/preferences";
 
 export function resolvePostLoginRedirect(from: unknown, fallback = "/knowledge-bases"): string {
@@ -41,7 +43,10 @@ export function resolvePostLoginRedirect(from: unknown, fallback = "/knowledge-b
 export function LoginPage() {
   const { t } = useTranslation();
   const location = useLocation();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const redirectTo = resolvePostLoginRedirect((location.state as { from?: unknown } | null)?.from);
+  const mfaQueryRequired = new URLSearchParams(location.search).get("mfa") === "required";
   const authConfig = useAuthConfig();
   const me = useMe();
   const themeMode = usePreferences((state) => state.themeMode);
@@ -56,6 +61,42 @@ export function LoginPage() {
   const [localPassword, setLocalPassword] = useState("");
   const [localBusy, setLocalBusy] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [mfaChallengeActive, setMfaChallengeActive] = useState(() => mfaQueryRequired);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState("");
+
+  useEffect(() => {
+    if (mfaQueryRequired) {
+      setMfaChallengeActive(true);
+    }
+  }, [mfaQueryRequired]);
+
+  function startMFAChallenge(challengeToken: string) {
+    setMfaChallengeActive(true);
+    setMfaChallengeToken(challengeToken);
+    setMfaCode("");
+    setMfaError("");
+    setLdapPassword("");
+    setLocalPassword("");
+  }
+
+  function cancelMFAChallenge() {
+    setMfaChallengeActive(false);
+    setMfaChallengeToken("");
+    setMfaCode("");
+    setMfaError("");
+    if (mfaQueryRequired) {
+      const nextParams = new URLSearchParams(location.search);
+      nextParams.delete("mfa");
+      const nextSearch = nextParams.toString();
+      navigate(
+        { pathname: location.pathname, search: nextSearch ? `?${nextSearch}` : "" },
+        { replace: true, state: location.state },
+      );
+    }
+  }
 
   async function ldapLogin(event: React.FormEvent) {
     event.preventDefault();
@@ -63,7 +104,14 @@ export function LoginPage() {
     setLdapBusy(true);
     setLdapError("");
     try {
-      await api("/auth/ldap/login", jsonInit({ username: ldapUsername.trim(), password: ldapPassword }));
+      const response = await api<LoginChallengeResponse>(
+        "/auth/ldap/login",
+        jsonInit({ username: ldapUsername.trim(), password: ldapPassword }),
+      );
+      if (response?.mfaRequired) {
+        startMFAChallenge(response.mfaChallengeToken ?? "");
+        return;
+      }
       window.location.assign(redirectTo);
     } catch (cause) {
       setLdapError(cause instanceof Error ? cause.message : t("auth.ldapFailed"));
@@ -78,12 +126,40 @@ export function LoginPage() {
     setLocalBusy(true);
     setLocalError("");
     try {
-      await api("/auth/local/login", jsonInit({ email: localEmail.trim(), password: localPassword }));
+      const response = await api<LoginChallengeResponse>(
+        "/auth/local/login",
+        jsonInit({ email: localEmail.trim(), password: localPassword }),
+      );
+      if (response?.mfaRequired) {
+        startMFAChallenge(response.mfaChallengeToken ?? "");
+        return;
+      }
       window.location.assign(redirectTo);
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : t("auth.localFailed"));
     } finally {
       setLocalBusy(false);
+    }
+  }
+
+  async function submitMFAVerify(event: React.FormEvent) {
+    event.preventDefault();
+    const trimmed = mfaCode.trim();
+    if (!mfaChallengeActive || !trimmed || mfaBusy) return;
+    setMfaBusy(true);
+    setMfaError("");
+    try {
+      await verifyMFAChallenge({ challengeToken: mfaChallengeToken, code: trimmed });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.me });
+      window.location.assign(redirectTo);
+    } catch (cause) {
+      if (cause instanceof ApiError && (cause.status === 401 || cause.code === "unauthenticated")) {
+        setMfaError(t("auth.mfa.verifyFailed"));
+      } else {
+        setMfaError(cause instanceof Error ? cause.message : t("auth.mfa.verifyFailed"));
+      }
+    } finally {
+      setMfaBusy(false);
     }
   }
 
@@ -152,112 +228,155 @@ export function LoginPage() {
       </div>
 
       <Card className="login-panel" variant="borderless">
-        <Typography.Title level={2}>{t("auth.title")}</Typography.Title>
-        <Typography.Paragraph type="secondary">{t("auth.description")}</Typography.Paragraph>
-        {showMeError && (
-          <Alert type="error" showIcon title={me.error instanceof Error ? me.error.message : t("common.networkError")} className="settings-alert" />
-        )}
-        {authConfig.isLoading && <Flex justify="center" className="login-loading"><Spin /></Flex>}
-        {authConfig.data?.oidcEnabled && (
-          <Button type="primary" size="large" block href={`${apiBase}/auth/oidc/login`} icon={<ArrowRightOutlined />}>
-            {t("auth.oidc")}
-          </Button>
-        )}
-        {authConfig.data && !authConfig.data.oidcEnabled && !authConfig.data.ldapEnabled && !authConfig.data.localAdminEnabled && (
-          <Alert type="warning" showIcon title={t("auth.oidcDisabled")} />
-        )}
-        {authConfig.data?.ldapEnabled && (
+        {mfaChallengeActive ? (
           <>
-            <Divider />
-            <Typography.Paragraph type="secondary">{t("auth.ldapHint")}</Typography.Paragraph>
-            <form onSubmit={(event) => void ldapLogin(event)}>
+            <Typography.Title level={2}>{t("auth.mfa.verifyTitle")}</Typography.Title>
+            <Typography.Paragraph type="secondary">{t("auth.mfa.verifyDesc")}</Typography.Paragraph>
+            <form onSubmit={(event) => void submitMFAVerify(event)} data-testid="mfa-verify-form">
               <Space orientation="vertical" size={12} style={{ width: "100%" }}>
                 <div className="login-form-group">
-                  <label htmlFor="ldap-username" className="login-field-label">{t("auth.username")}</label>
+                  <label htmlFor="mfa-code" className="login-field-label">{t("auth.mfa.codeLabel")}</label>
                   <Input
-                    id="ldap-username"
-                    value={ldapUsername}
-                    autoComplete="username"
-                    placeholder={t("auth.username")}
-                    onChange={(event) => setLdapUsername(event.target.value)}
+                    id="mfa-code"
+                    value={mfaCode}
+                    autoComplete="one-time-code"
+                    placeholder={t("auth.mfa.codePlaceholder")}
+                    onChange={(event) => setMfaCode(event.target.value)}
+                    data-testid="mfa-code-input"
                   />
                 </div>
-                <div className="login-form-group">
-                  <label htmlFor="ldap-password" className="login-field-label">{t("auth.password")}</label>
-                  <Input.Password
-                    id="ldap-password"
-                    value={ldapPassword}
-                    autoComplete="current-password"
-                    placeholder={t("auth.password")}
-                    onChange={(event) => setLdapPassword(event.target.value)}
-                  />
-                </div>
-                {ldapError && <Alert type="error" showIcon title={ldapError} />}
+                {mfaError && <Alert type="error" showIcon title={mfaError} />}
                 <Button
                   type="primary"
                   htmlType="submit"
                   block
-                  loading={ldapBusy}
-                  disabled={!ldapUsername.trim() || !ldapPassword}
+                  loading={mfaBusy}
+                  disabled={!mfaCode.trim()}
+                  data-testid="mfa-verify-submit"
                 >
-                  {t("auth.ldapLogin")}
+                  {t("auth.mfa.verifySubmit")}
                 </Button>
-              </Space>
-            </form>
-          </>
-        )}
-        {authConfig.data?.localAdminEnabled && (
-          <>
-            {(authConfig.data.oidcEnabled || authConfig.data.ldapEnabled) && <Divider />}
-            <Typography.Paragraph type="secondary">{t("auth.localHint")}</Typography.Paragraph>
-            <form onSubmit={(event) => void localLogin(event)} data-testid="local-admin-login-form">
-              <Space orientation="vertical" size={12} style={{ width: "100%" }}>
-                <div className="login-form-group">
-                  <label htmlFor="local-admin-email" className="login-field-label">{t("auth.localEmail")}</label>
-                  <Input
-                    id="local-admin-email"
-                    type="email"
-                    value={localEmail}
-                    autoComplete="username"
-                    placeholder={t("auth.localEmail")}
-                    onChange={(event) => setLocalEmail(event.target.value)}
-                  />
-                </div>
-                <div className="login-form-group">
-                  <label htmlFor="local-admin-password" className="login-field-label">{t("auth.password")}</label>
-                  <Input.Password
-                    id="local-admin-password"
-                    value={localPassword}
-                    autoComplete="current-password"
-                    placeholder={t("auth.password")}
-                    onChange={(event) => setLocalPassword(event.target.value)}
-                  />
-                </div>
-                {localError && <Alert type="error" showIcon title={localError} />}
                 <Button
-                  type="primary"
-                  htmlType="submit"
                   block
-                  loading={localBusy}
-                  disabled={!localEmail.trim() || !localPassword}
-                  data-testid="local-admin-login-submit"
+                  onClick={cancelMFAChallenge}
+                  disabled={mfaBusy}
+                  data-testid="mfa-back-btn"
                 >
-                  {t("auth.localLogin")}
+                  {t("auth.mfa.backToSignIn")}
                 </Button>
               </Space>
             </form>
           </>
-        )}
-        {authConfig.data?.devAuthEnabled && (
+        ) : (
           <>
-            <Divider />
-            <Typography.Paragraph type="secondary">{t("auth.devHint")}</Typography.Paragraph>
-            <Button data-testid="login-dev-continue" block href={redirectTo} onClick={(event) => { event.preventDefault(); window.location.assign(redirectTo); }}>
-              {t("login.continueDev")}
-            </Button>
+            <Typography.Title level={2}>{t("auth.title")}</Typography.Title>
+            <Typography.Paragraph type="secondary">{t("auth.description")}</Typography.Paragraph>
+            {showMeError && (
+              <Alert type="error" showIcon title={me.error instanceof Error ? me.error.message : t("common.networkError")} className="settings-alert" />
+            )}
+            {authConfig.isLoading && <Flex justify="center" className="login-loading"><Spin /></Flex>}
+            {authConfig.data?.oidcEnabled && (
+              <Button type="primary" size="large" block href={`${apiBase}/auth/oidc/login`} icon={<ArrowRightOutlined />}>
+                {t("auth.oidc")}
+              </Button>
+            )}
+            {authConfig.data && !authConfig.data.oidcEnabled && !authConfig.data.ldapEnabled && !authConfig.data.localAdminEnabled && (
+              <Alert type="warning" showIcon title={t("auth.oidcDisabled")} />
+            )}
+            {authConfig.data?.ldapEnabled && (
+              <>
+                <Divider />
+                <Typography.Paragraph type="secondary">{t("auth.ldapHint")}</Typography.Paragraph>
+                <form onSubmit={(event) => void ldapLogin(event)}>
+                  <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+                    <div className="login-form-group">
+                      <label htmlFor="ldap-username" className="login-field-label">{t("auth.username")}</label>
+                      <Input
+                        id="ldap-username"
+                        value={ldapUsername}
+                        autoComplete="username"
+                        placeholder={t("auth.username")}
+                        onChange={(event) => setLdapUsername(event.target.value)}
+                      />
+                    </div>
+                    <div className="login-form-group">
+                      <label htmlFor="ldap-password" className="login-field-label">{t("auth.password")}</label>
+                      <Input.Password
+                        id="ldap-password"
+                        value={ldapPassword}
+                        autoComplete="current-password"
+                        placeholder={t("auth.password")}
+                        onChange={(event) => setLdapPassword(event.target.value)}
+                      />
+                    </div>
+                    {ldapError && <Alert type="error" showIcon title={ldapError} />}
+                    <Button
+                      type="primary"
+                      htmlType="submit"
+                      block
+                      loading={ldapBusy}
+                      disabled={!ldapUsername.trim() || !ldapPassword}
+                    >
+                      {t("auth.ldapLogin")}
+                    </Button>
+                  </Space>
+                </form>
+              </>
+            )}
+            {authConfig.data?.localAdminEnabled && (
+              <>
+                {(authConfig.data.oidcEnabled || authConfig.data.ldapEnabled) && <Divider />}
+                <Typography.Paragraph type="secondary">{t("auth.localHint")}</Typography.Paragraph>
+                <form onSubmit={(event) => void localLogin(event)} data-testid="local-admin-login-form">
+                  <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+                    <div className="login-form-group">
+                      <label htmlFor="local-admin-email" className="login-field-label">{t("auth.localEmail")}</label>
+                      <Input
+                        id="local-admin-email"
+                        type="email"
+                        value={localEmail}
+                        autoComplete="username"
+                        placeholder={t("auth.localEmail")}
+                        onChange={(event) => setLocalEmail(event.target.value)}
+                      />
+                    </div>
+                    <div className="login-form-group">
+                      <label htmlFor="local-admin-password" className="login-field-label">{t("auth.password")}</label>
+                      <Input.Password
+                        id="local-admin-password"
+                        value={localPassword}
+                        autoComplete="current-password"
+                        placeholder={t("auth.password")}
+                        onChange={(event) => setLocalPassword(event.target.value)}
+                      />
+                    </div>
+                    {localError && <Alert type="error" showIcon title={localError} />}
+                    <Button
+                      type="primary"
+                      htmlType="submit"
+                      block
+                      loading={localBusy}
+                      disabled={!localEmail.trim() || !localPassword}
+                      data-testid="local-admin-login-submit"
+                    >
+                      {t("auth.localLogin")}
+                    </Button>
+                  </Space>
+                </form>
+              </>
+            )}
+            {authConfig.data?.devAuthEnabled && (
+              <>
+                <Divider />
+                <Typography.Paragraph type="secondary">{t("auth.devHint")}</Typography.Paragraph>
+                <Button data-testid="login-dev-continue" block href={redirectTo} onClick={(event) => { event.preventDefault(); window.location.assign(redirectTo); }}>
+                  {t("login.continueDev")}
+                </Button>
+              </>
+            )}
+            {authConfig.error && <Alert type="error" showIcon title={authConfig.error instanceof Error ? authConfig.error.message : t("common.networkError")} className="settings-alert" />}
           </>
         )}
-        {authConfig.error && <Alert type="error" showIcon title={authConfig.error instanceof Error ? authConfig.error.message : t("common.networkError")} className="settings-alert" />}
       </Card>
     </main>
   );

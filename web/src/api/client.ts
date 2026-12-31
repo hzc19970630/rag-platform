@@ -109,7 +109,13 @@ const AUTH_NO_REFRESH_PATHS = new Set([
   "/auth/refresh",
   "/auth/ldap/login",
   "/auth/local/login",
+  "/auth/local/change-password",
+  "/auth/dev-login",
   "/auth/logout",
+  "/auth/mfa/verify",
+  "/auth/mfa/confirm",
+  "/auth/mfa/disable",
+  "/auth/mfa/recovery-codes/regenerate",
 ]);
 
 // refreshSession is single-flight: a burst of 401s shares one refresh call and
@@ -172,7 +178,8 @@ function withTimeout({ timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...init }: ApiIni
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const response = await rawFetch(path, init);
-  if (response.status !== 401 || AUTH_NO_REFRESH_PATHS.has(path)) {
+  const pathname = path.split("?", 1)[0];
+  if (response.status !== 401 || AUTH_NO_REFRESH_PATHS.has(pathname)) {
     return response;
   }
   if (!(await refreshSession())) {

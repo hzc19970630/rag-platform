@@ -11,13 +11,13 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -43,8 +43,6 @@ const (
 	ActionRebuildRequired    = "rebuild_required"
 	ActionRestartRequired    = "restart_required"
 	BlockerEmbeddingContract = "embedding_contract_requires_rebuild"
-
-	evalStatusPassed = "passed"
 )
 
 // Input is one proposed change. Retrieval and chunking replace the current
@@ -107,9 +105,16 @@ type Authorizer interface {
 	AuthorizeResource(ctx context.Context, principal authz.Principal, target authz.ResourceTarget, action string) (bool, error)
 }
 
+// QualityGate enforces the retrieval quality evaluation gate shared between
+// configuration preview and save-time validation.
+type QualityGate interface {
+	RequireRecentEval(ctx context.Context, tenantID, knowledgeBaseID string) error
+}
+
 type Options struct {
 	DB                 *gorm.DB
 	Authz              Authorizer
+	Quality            QualityGate
 	Deployment         tenantconfig.Deployment
 	EmbeddingModel     string
 	EmbeddingDimension int
@@ -118,6 +123,7 @@ type Options struct {
 type Service struct {
 	db         *gorm.DB
 	authz      Authorizer
+	quality    QualityGate
 	deployment tenantconfig.Deployment
 	embedding  string
 	dimension  int
@@ -125,8 +131,16 @@ type Service struct {
 
 func NewService(options Options) *Service {
 	return &Service{
-		db: options.DB, authz: options.Authz, deployment: options.Deployment,
+		db: options.DB, authz: options.Authz, quality: options.Quality, deployment: options.Deployment,
 		embedding: options.EmbeddingModel, dimension: options.EmbeddingDimension,
+	}
+}
+
+// SetQualityGate overrides the quality gate evaluated by Preview. When nil,
+// Preview falls back to quality.NewService(db).
+func (s *Service) SetQualityGate(gate QualityGate) {
+	if s != nil {
+		s.quality = gate
 	}
 }
 
@@ -452,32 +466,34 @@ func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID 
 		required = true
 		break
 	}
-	if !required || s.db == nil {
+	if !required {
 		return nil, nil
 	}
-	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.RetrievalEvalRun{}).
-		Where("tenant_id = ? AND status = ? AND created_at >= ?", tenantID, evalStatusPassed, time.Now().Add(-7*24*time.Hour))
-	if knowledgeBaseID != "" {
-		query = query.Where("knowledge_base_id = '' OR knowledge_base_id = ?", knowledgeBaseID)
-	}
-	var count int64
-	if err := query.Count(&count).Error; err != nil {
-		// A pre-0033 database has no eval table yet; leave the change to the
-		// migration rather than blocking every save. All other database errors
-		// fail closed so outages cannot silently bypass the quality gate.
-		if isMissingTableError(err) {
+	gate := s.quality
+	if gate == nil {
+		if s.db == nil {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("check retrieval quality gate: %w", err)
+		gate = quality.NewService(s.db)
 	}
-	if count > 0 {
+	err := gate.RequireRecentEval(ctx, tenantID, knowledgeBaseID)
+	if err == nil {
 		return nil, nil
 	}
-	return &Blocker{
-		Code:        "quality_eval_required",
-		Message:     "该检索变更属于高风险项，保存前必须有一次 7 天内通过的评估集回放。",
-		Remediation: "先在评估集上跑 m3/rerank 对比并导入通过报告（运维 → 检索质量），再保存该变更。",
-	}, nil
+	if errors.Is(err, apperror.ErrConflict) {
+		return &Blocker{
+			Code:        "quality_eval_required",
+			Message:     "该检索变更属于高风险项，保存前最近一次 7 天内的评估集回放必须为通过状态。",
+			Remediation: "先在评估集上跑 m3/rerank 对比并导入通过报告（运维 → 检索质量），再保存该变更。",
+		}, nil
+	}
+	// A pre-0033 database has no eval table yet; leave the change to the
+	// migration rather than blocking every save. All other database errors
+	// fail closed so outages cannot silently bypass the quality gate.
+	if isMissingTableError(err) {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("check retrieval quality gate: %w", err)
 }
 
 func isMissingTableError(err error) bool {

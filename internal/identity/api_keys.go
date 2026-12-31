@@ -209,12 +209,14 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 	}
 	authSource := models.AuthSourceExternal
 	mustChangePassword := false
+	mfaEnabled := false
 	if s.hasUsers(ctx) {
 		var user models.User
-		if err := s.db.WithContext(ctx).Select("id, auth_source, must_change_password").First(&user, "id = ?", row.CreatedBy).Error; err == nil {
+		if err := s.db.WithContext(ctx).Select("id, auth_source, must_change_password, mfa_enabled").First(&user, "id = ?", row.CreatedBy).Error; err == nil {
 			if user.AuthSource != "" {
 				authSource = user.AuthSource
 			}
+			mfaEnabled = user.MFAEnabled
 			if authSource == models.AuthSourceLocal {
 				if !s.LocalAdminEnabled() {
 					return authz.Principal{}, apperror.ErrUnauthenticated
@@ -225,7 +227,7 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 			return authz.Principal{}, fmt.Errorf("load api key owner: %w", err)
 		}
 	}
-	now := time.Now()
+	now := s.currentTime()
 	if row.LastUsedAt == nil || now.Sub(*row.LastUsedAt) >= lastActivityWriteInterval {
 		_ = s.db.WithContext(ctx).Model(&row).Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
 	}
@@ -240,6 +242,8 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 		CredentialID:             row.ID,
 		AuthSource:               authSource,
 		MustChangePassword:       mustChangePassword,
+		MFAEnabled:               mfaEnabled,
+		MFASetupRequired:         s.mfaSetupRequired(authSource, mfaEnabled),
 		APIKeyKnowledgeBaseIDs:   decodeStringArray(row.KnowledgeBaseIDs),
 		APIKeyAllowedMCPTools:    decodeStringArray(row.AllowedMCPTools),
 		APIKeyRateLimitPerMinute: rateLimit,

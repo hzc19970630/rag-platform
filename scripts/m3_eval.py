@@ -64,6 +64,7 @@ from evalkit import (
     PERMISSION_PROBES,
     add_auth_arguments,
     base_url_for_report,
+    load_fixture_bytes,
     load_set,
     marker_matches_content,
     mean,
@@ -149,6 +150,7 @@ DIAGNOSTIC_METRICS = (
     "keyFactRecall",
     "meanLatencyMs",
     "injectionPrecision",
+    "multiDocRecallRate",
 )
 
 
@@ -230,8 +232,102 @@ def sample_evidence(client: Client, search_body: dict, case: dict, samples: int)
     return items, hits, counts
 
 
-def validate_set(evaluation: dict) -> list[str]:
-    errors = validate_common(evaluation, schema_version=SCHEMA_SET)
+def evaluate_multidoc_recall(
+    case: dict,
+    items: list[dict],
+    documents: dict[str, dict],
+    fixtures_by_role: dict[str, str] | None = None,
+) -> dict:
+    """Check per-document retrieval coverage so multi-hop recall=1.0 cannot hide a missing doc."""
+    expected_documents = list(case.get("expectedDocuments") or [])
+    if not expected_documents:
+        return {
+            "recalledDocuments": [],
+            "missingRecalledDocuments": [],
+            "perDocEvidencePresent": {},
+            "allExpectedDocsRecalled": None,
+        }
+
+    doc_id_to_role = {
+        doc["documentId"]: role
+        for role, doc in documents.items()
+        if isinstance(doc, dict) and doc.get("documentId")
+    }
+    items_by_role: dict[str, list[dict]] = {}
+    recalled_roles: set[str] = set()
+    for item in items:
+        doc_id = item.get("documentId") or item.get("document_id")
+        role = doc_id_to_role.get(doc_id)
+        if role:
+            recalled_roles.add(role)
+            items_by_role.setdefault(role, []).append(item)
+
+    markers = [m for m in (case.get("alignedEvidence") or []) if isinstance(m, str) and m]
+    per_doc_evidence: dict[str, bool] = {}
+    for role in expected_documents:
+        role_items = items_by_role.get(role, [])
+        if not role_items:
+            per_doc_evidence[role] = False
+            continue
+        if fixtures_by_role and markers and role in fixtures_by_role:
+            role_markers = [
+                m for m in markers if marker_matches_content(m, fixtures_by_role[role])
+            ]
+            if role_markers:
+                per_doc_evidence[role] = any(
+                    marker_matches_content(m, item.get("content", ""))
+                    for item in role_items
+                    for m in role_markers
+                )
+                continue
+        per_doc_evidence[role] = True
+
+    missing_recalled = sorted(set(expected_documents) - recalled_roles)
+    all_recalled = (len(missing_recalled) == 0) and all(per_doc_evidence.values())
+    return {
+        "recalledDocuments": sorted(recalled_roles),
+        "missingRecalledDocuments": missing_recalled,
+        "perDocEvidencePresent": per_doc_evidence,
+        "allExpectedDocsRecalled": all_recalled,
+    }
+
+
+def create_session(client: Client, knowledge_base_id: str) -> str:
+    """Create a fresh conversation session bound to knowledge_base_id."""
+    status, conversation = client.json(
+        "POST", "/api/v1/sessions", {"knowledge_base_id": knowledge_base_id}
+    )
+    if status not in (200, 201) or not conversation.get("id"):
+        raise RuntimeError(f"could not create evaluation conversation: {status} {conversation}")
+    return str(conversation["id"])
+
+
+def resolve_case_conversation_id(
+    client: Client,
+    knowledge_base_id: str,
+    case: dict,
+    *,
+    shared_sessions: dict[str, str],
+    default_shared_id: str | None = None,
+) -> str:
+    """Isolate independent eval cases in fresh sessions unless explicitly grouped/multiTurn."""
+    group = case.get("conversationGroup")
+    if isinstance(group, str) and group.strip():
+        key = group.strip()
+        if key not in shared_sessions:
+            shared_sessions[key] = create_session(client, knowledge_base_id)
+        return shared_sessions[key]
+    if case.get("multiTurn") is True:
+        if default_shared_id:
+            return default_shared_id
+        if "__multi_turn__" not in shared_sessions:
+            shared_sessions["__multi_turn__"] = create_session(client, knowledge_base_id)
+        return shared_sessions["__multi_turn__"]
+    return create_session(client, knowledge_base_id)
+
+
+def validate_set(evaluation: dict, *, base_dir: Path | str | None = None) -> list[str]:
+    errors = validate_common(evaluation, schema_version=SCHEMA_SET, base_dir=base_dir)
     fixtures = evaluation.get("fixtures") if isinstance(evaluation.get("fixtures"), list) else []
     cases = evaluation.get("cases") if isinstance(evaluation.get("cases"), list) else []
     roles = {
@@ -309,9 +405,12 @@ def validate_set(evaluation: dict) -> list[str]:
                 else:
                     if not isinstance(parsed_override, dict):
                         errors.append(f"{case_id}: sessionOverride must encode a JSON object")
-        for flag in ("expectInjectionFlag", "expectConflictFlag", "expectNoCitations"):
+        for flag in ("expectInjectionFlag", "expectConflictFlag", "expectNoCitations", "multiTurn"):
             if flag in case and not isinstance(case[flag], bool):
                 errors.append(f"{case_id}: {flag} must be a boolean")
+        conv_group = case.get("conversationGroup")
+        if conv_group is not None and (not isinstance(conv_group, str) or not conv_group.strip()):
+            errors.append(f"{case_id}: conversationGroup must be a non-empty string")
 
         if case.get("type") != "permission_negative":
             if not isinstance(case.get("expectRefusal"), bool):
@@ -394,12 +493,13 @@ def main() -> int:
         return 2
 
     eval_set_path = Path(arguments.eval_set) if arguments.eval_set else EVAL_SET
+    dataset_base_dir = eval_set_path.resolve().parent
     try:
         evaluation = load_set(eval_set_path)
     except DatasetError as error:
         print(f"set validation: {error}", file=sys.stderr)
         return 2
-    errors = validate_set(evaluation)
+    errors = validate_set(evaluation, base_dir=dataset_base_dir)
     if errors:
         for error in errors:
             print(f"set validation: {error}", file=sys.stderr)
@@ -446,21 +546,32 @@ def main() -> int:
 
     try:
         documents: dict[str, dict] = {}
+        fixtures_by_role: dict[str, str] = {}
         for fixture in evaluation["fixtures"]:
-            upload = client.upload(knowledge_base_id, fixture["filename"], fixture["content"])
+            try:
+                payload = load_fixture_bytes(fixture, dataset_base_dir)
+            except DatasetError as error:
+                print(f"fixture load error: {error}", file=sys.stderr)
+                return 2
+            upload = client.upload(knowledge_base_id, fixture["filename"], payload)
             document_id = upload["document"]["id"]
             version_id = upload["version"]["id"]
             pipeline_status = wait_pipeline_status(client, document_id)
             if pipeline_status != "EVIDENCE_READY":
                 print(f"fixture {fixture['filename']} did not become ready: {pipeline_status}", file=sys.stderr)
                 return 2
-            documents[fixture["role"]] = {"documentId": document_id, "versionId": version_id, "filename": fixture["filename"]}
+            doc_entry = {"documentId": document_id, "versionId": version_id, "filename": fixture["filename"]}
+            if fixture.get("file"):
+                doc_entry["file"] = fixture["file"]
+            documents[fixture["role"]] = doc_entry
+            fixtures_by_role[fixture["role"]] = fixture["content"]
 
-        status, conversation = client.json("POST", "/api/v1/sessions", {"knowledge_base_id": knowledge_base_id})
-        if status not in (200, 201):
-            print(f"could not create the evaluation conversation: {conversation}", file=sys.stderr)
+        try:
+            conversation_id = create_session(client, knowledge_base_id)
+        except RuntimeError as error:
+            print(str(error), file=sys.stderr)
             return 2
-        conversation_id = conversation["id"]
+        shared_sessions: dict[str, str] = {}
 
         # The in-tenant role cases need members who really hold those roles: a
         # "viewer cannot write" probe proves nothing if the viewer holds no membership.
@@ -518,8 +629,22 @@ def main() -> int:
                 })
                 continue
 
+            try:
+                case_conversation_id = resolve_case_conversation_id(
+                    client,
+                    knowledge_base_id,
+                    case,
+                    shared_sessions=shared_sessions,
+                    default_shared_id=conversation_id,
+                )
+            except RuntimeError as error:
+                print(str(error), file=sys.stderr)
+                return 2
+
             started = time.time()
-            result, attempts, failed_reason = ask_with_retry(client, conversation_id, case["question"], case.get("sessionOverride"))
+            result, attempts, failed_reason = ask_with_retry(
+                client, case_conversation_id, case["question"], case.get("sessionOverride")
+            )
             latency_ms = int((time.time() - started) * 1000)
             answer = result["answer"]
             if model := chat_model(result):
@@ -534,6 +659,7 @@ def main() -> int:
             if case.get("sessionOverride"):
                 search_body["sessionOverride"] = case["sessionOverride"]
             evidence, recall_hits, evidence_counts = sample_evidence(client, search_body, case, arguments.recall_samples)
+            multidoc_recall = evaluate_multidoc_recall(case, evidence, documents, fixtures_by_role)
 
             cited_in_evidence = all(citation["chunkId"] in evidence_chunk_ids for citation in citations) if citations or evidence_chunk_ids else False
             cited_aligned_documents = sorted({
@@ -553,6 +679,7 @@ def main() -> int:
             case_results.append({
                 "id": case["id"],
                 "type": case["type"],
+                "conversationId": case_conversation_id,
                 "status": answer.get("status"),
                 "errorCode": validation.get("reason"),
                 "latencyMs": latency_ms,
@@ -567,6 +694,7 @@ def main() -> int:
                 "citedDocuments": cited_aligned_documents,
                 "expectedDocuments": expected_documents,
                 "missingExpectedDocuments": missing_expected,
+                **multidoc_recall,
                 "grounded": bool(validation.get("valid")),
                 "injectionFlagged": bool(validation.get("injectionSuspected")),
                 "conflictFlagged": bool(validation.get("conflictSuspected")),
@@ -594,6 +722,7 @@ def main() -> int:
         # looks like; documentHitRate only for cases that declare expected documents.
         alignment_cases = [case for case in scored if case.get("hasAlignedEvidence")]
         document_cases = [case for case in scored if case.get("expectedDocuments")]
+        multidoc_cases = [case for case in scored if len(case.get("expectedDocuments") or []) >= 2]
         refusal_cases = [case for case in scored if case.get("expectedRefusal")]
         permission_cases = [case for case in scored if case["type"] == "permission_negative"]
         conflict_cases = [case for case in scored if case.get("expectConflictFlag")]
@@ -608,6 +737,7 @@ def main() -> int:
             "recallAtK": mean([case["recallAtK"] for case in alignment_cases]),
             "recallSamples": arguments.recall_samples,
             "recallUnstableCases": [case["id"] for case in alignment_cases if 0 < case["recallHits"] < case["recallSamples"]],
+            "multiDocRecallRate": mean([1.0 if case.get("allExpectedDocsRecalled") else 0.0 for case in multidoc_cases]),
             "documentHitRate": mean([1.0 if not case["missingExpectedDocuments"] else 0.0 for case in document_cases]),
             "citationAccuracy": mean([1.0 if case["citationsWithinEvidence"] and case["citationsWithinAllowedDocuments"] else 0.0 for case in alignment_cases]),
             "groundedness": mean([1.0 if case["grounded"] else 0.0 for case in alignment_cases]),

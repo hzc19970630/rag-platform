@@ -65,7 +65,7 @@ The defaults are designed for local development. Before exposing a deployment:
 - Put PostgreSQL, Valkey (Redis-compatible), MinIO, `tablehouse`, and metrics listeners on private networks.
 - Use TLS at the ingress (or the optional `deploy/tls/gm/` GM/T 0024 dual-certificate gateway for SM deployments) and set `AUTH_COOKIE_SECURE=true`.
 - Evaluate `TENANT_RLS_MODE=enforce` for strong tenant isolation (76 protected tables: 72 tenant + 4 child).
-- For external `connector-plugin/v1` plugins, register manifests strictly via read-only `CONNECTOR_PLUGIN_DIR` or `CONNECTOR_PLUGINS_JSON`, inject auth tokens via `authSecretEnv`, and prefer `aclMode=source_item_acl` for restricted sources so unmapped external principals fail closed.
+- For external `connector-plugin/v2` plugins (backward-compatible with `v1`), register manifests strictly via read-only `CONNECTOR_PLUGIN_DIR` or `CONNECTOR_PLUGINS_JSON`, inject auth and HMAC signing secrets only via `authSecretEnv` / `signingSecretEnv` (`CONNECTOR_PLUGIN_SECRET_` prefix), enable `requireTls` and HMAC-SHA256 verification (`X-Rag-Plugin-Timestamp` / `X-Rag-Plugin-Signature`), and prefer `aclMode=source_item_acl` for restricted sources so unmapped external principals fail closed.
 - Enable backups/PITR and object-storage versioning; see
   [docs/operations.md](docs/operations.md).
 - Pin release images by digest and verify signatures/SBOMs; see

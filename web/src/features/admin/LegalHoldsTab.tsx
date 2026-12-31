@@ -365,7 +365,7 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
   ];
 
   return (
-    <div className="admin-stack">
+    <div className="admin-stack" data-testid="admin-tab-legal-holds">
       <Card
         title={(
           <Space>

@@ -23,7 +23,10 @@ from evalkit import (  # noqa: E402
     DatasetError,
     DEV_TENANT_ID,
     DEV_USER_ID,
+    load_fixture_bytes,
     load_set,
+    resolve_fixture_path,
+    validate_binary_magic,
     validate_common,
 )
 
@@ -246,6 +249,150 @@ class M3ValidationTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("injectionFalsePositiveRate", failures[0])
         self.assertIn("fact-1", failures[0])
+
+    def test_binary_fixture_loading_magic_bytes_and_path_traversal_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "evalset"
+            fixtures_dir = base / "fixtures"
+            fixtures_dir.mkdir(parents=True)
+            outside = Path(tmp) / "secret.pdf"
+            outside.write_bytes(b"%PDF-1.4\nsecret")
+
+            valid_pdf = fixtures_dir / "doc.pdf"
+            valid_pdf.write_bytes(b"%PDF-1.4\nvalid-body\n%%EOF\n")
+            valid_docx = fixtures_dir / "doc.docx"
+            valid_docx.write_bytes(b"PK\x03\x04valid-zip-body")
+            bad_pdf = fixtures_dir / "corrupt.pdf"
+            bad_pdf.write_bytes(b"not a real pdf")
+            bad_xlsx = fixtures_dir / "corrupt.xlsx"
+            bad_xlsx.write_bytes(b"plain text masquerading as xlsx")
+
+            # Valid binary loading & inline loading
+            self.assertEqual(
+                load_fixture_bytes({"filename": "doc.pdf", "file": "fixtures/doc.pdf", "content": "ref"}, base),
+                b"%PDF-1.4\nvalid-body\n%%EOF\n",
+            )
+            self.assertEqual(
+                load_fixture_bytes({"filename": "doc.docx", "file": "fixtures/doc.docx", "content": "ref"}, base),
+                b"PK\x03\x04valid-zip-body",
+            )
+            self.assertEqual(
+                load_fixture_bytes({"filename": "note.md", "content": "hello"}, base),
+                b"hello",
+            )
+
+            # Path traversal & absolute path rejection
+            for bad_ref in ("../secret.pdf", "fixtures/../../secret.pdf", "/etc/passwd", "C:\\evil.pdf", "fixtures/\x00a.pdf"):
+                with self.subTest(bad_ref=bad_ref):
+                    with self.assertRaises(DatasetError):
+                        resolve_fixture_path(bad_ref, base)
+                    ds = minimal_set()
+                    ds["fixtures"][0]["file"] = bad_ref
+                    errors = validate_common(ds, base_dir=base)
+                    self.assertTrue(errors, msg=f"expected error for {bad_ref!r}")
+
+            # Symlink escaping base_dir must be rejected
+            link_path = fixtures_dir / "escape.pdf"
+            link_path.symlink_to(outside)
+            with self.assertRaises(DatasetError):
+                resolve_fixture_path("fixtures/escape.pdf", base)
+
+            # Bad magic bytes & missing file rejection
+            self.assertIsNotNone(validate_binary_magic("corrupt.pdf", b"not a pdf"))
+            self.assertIsNotNone(validate_binary_magic("corrupt.xlsx", b"not a zip"))
+            with self.assertRaises(DatasetError):
+                load_fixture_bytes({"filename": "corrupt.pdf", "file": "fixtures/corrupt.pdf", "content": "ref"}, base)
+            with self.assertRaises(DatasetError):
+                load_fixture_bytes({"filename": "corrupt.xlsx", "file": "fixtures/corrupt.xlsx", "content": "ref"}, base)
+            with self.assertRaises(DatasetError):
+                load_fixture_bytes({"filename": "missing.pdf", "file": "fixtures/missing.pdf", "content": "ref"}, base)
+
+            ds_bad = minimal_set()
+            ds_bad["fixtures"][0].update({"filename": "corrupt.pdf", "file": "fixtures/corrupt.pdf"})
+            errs = validate_common(ds_bad, base_dir=base)
+            self.assertTrue(any("invalid magic bytes" in e for e in errs), errs)
+
+    def test_per_case_session_isolation_and_explicit_grouping(self) -> None:
+        created: list[str] = []
+
+        class _FakeClient:
+            def json(self, method: str, path: str, body: dict | None = None):
+                assert method == "POST" and path == "/api/v1/sessions"
+                sid = f"conv-{len(created) + 1}"
+                created.append(sid)
+                return 201, {"id": sid}
+
+        fake = _FakeClient()
+        shared: dict[str, str] = {}
+
+        # Independent cases MUST each receive a fresh conversation ID.
+        s1 = m3_eval.resolve_case_conversation_id(fake, "kb-1", {"id": "c1", "type": "fact"}, shared_sessions=shared, default_shared_id="conv-primary")
+        s2 = m3_eval.resolve_case_conversation_id(fake, "kb-1", {"id": "c2", "type": "fact"}, shared_sessions=shared, default_shared_id="conv-primary")
+        self.assertNotEqual(s1, s2)
+        self.assertEqual([s1, s2], ["conv-1", "conv-2"])
+
+        # Cases sharing conversationGroup reuse the same session; another group gets a new one.
+        g1a = m3_eval.resolve_case_conversation_id(fake, "kb-1", {"id": "c3", "conversationGroup": "flow-a"}, shared_sessions=shared, default_shared_id="conv-primary")
+        g1b = m3_eval.resolve_case_conversation_id(fake, "kb-1", {"id": "c4", "conversationGroup": "flow-a"}, shared_sessions=shared, default_shared_id="conv-primary")
+        g2a = m3_eval.resolve_case_conversation_id(fake, "kb-1", {"id": "c5", "conversationGroup": "flow-b"}, shared_sessions=shared, default_shared_id="conv-primary")
+        self.assertEqual(g1a, g1b)
+        self.assertNotEqual(g1a, g2a)
+
+        # multiTurn=True explicitly reuses the shared session.
+        mt = m3_eval.resolve_case_conversation_id(fake, "kb-1", {"id": "c6", "multiTurn": True}, shared_sessions=shared, default_shared_id="conv-primary")
+        self.assertEqual(mt, "conv-primary")
+
+        # Validation rejects invalid conversationGroup / multiTurn types.
+        ev = m3_fixture()
+        ev["cases"][1]["conversationGroup"] = "   "
+        ev["cases"][1]["multiTurn"] = "yes"
+        errs = m3_eval.validate_set(ev)
+        self.assertTrue(any("conversationGroup must be a non-empty string" in e for e in errs), errs)
+        self.assertTrue(any("multiTurn must be a boolean" in e for e in errs), errs)
+
+    def test_multidoc_recall_detects_missing_second_expected_document(self) -> None:
+        docs = {
+            "postmortem": {"documentId": "doc-1", "filename": "pm.md"},
+            "kms": {"documentId": "doc-2", "filename": "kms.md"},
+        }
+        fixtures = {
+            "postmortem": "INC-2025-0914 caused 42-minute partial outage.",
+            "kms": "Stop retrying after 3 consecutive HTTP [503] errors and use 300s cache.",
+        }
+        case = {
+            "id": "mh-1",
+            "expectedDocuments": ["postmortem", "kms"],
+            "alignedEvidence": ["INC-2025-0914", "3 consecutive HTTP [503]"],
+        }
+
+        # Only doc-1 recalled: single-marker aligned() is True, yet allExpectedDocsRecalled is False!
+        only_doc1 = [{"documentId": "doc-1", "content": "INC-2025-0914 caused 42-minute partial outage."}]
+        self.assertTrue(any(m3_eval.aligned(case, item) for item in only_doc1))
+        partial = m3_eval.evaluate_multidoc_recall(case, only_doc1, docs, fixtures)
+        self.assertFalse(partial["allExpectedDocsRecalled"])
+        self.assertEqual(partial["missingRecalledDocuments"], ["kms"])
+        self.assertEqual(partial["perDocEvidencePresent"], {"postmortem": True, "kms": False})
+
+        # Both docs recalled, but doc-2 chunk lacks doc-2's aligned evidence -> still False!
+        weak_doc2 = [
+            {"documentId": "doc-1", "content": "INC-2025-0914 caused 42-minute partial outage."},
+            {"documentId": "doc-2", "content": "Unrelated KMS appendix header."},
+        ]
+        weak = m3_eval.evaluate_multidoc_recall(case, weak_doc2, docs, fixtures)
+        self.assertFalse(weak["allExpectedDocsRecalled"])
+        self.assertEqual(weak["missingRecalledDocuments"], [])
+        self.assertEqual(weak["perDocEvidencePresent"], {"postmortem": True, "kms": False})
+
+        # Both docs recalled with aligned evidence -> True!
+        full = [
+            {"documentId": "doc-1", "content": "INC-2025-0914 caused 42-minute partial outage."},
+            {"documentId": "doc-2", "content": "Stop retrying after 3 consecutive HTTP [503] errors."},
+        ]
+        both = m3_eval.evaluate_multidoc_recall(case, full, docs, fixtures)
+        self.assertTrue(both["allExpectedDocsRecalled"])
+        self.assertEqual(both["missingRecalledDocuments"], [])
+        self.assertEqual(both["perDocEvidencePresent"], {"postmortem": True, "kms": True})
+        self.assertIn("multiDocRecallRate", m3_eval.DIAGNOSTIC_METRICS)
 
 
 class M7ValidationTests(unittest.TestCase):

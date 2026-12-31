@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -267,7 +268,7 @@ func TestQualityBlockerRequiresPassedEvalOnlyWhenEnablingRerank(t *testing.T) {
 	}
 	if err := db.Create(&models.RetrievalEvalRun{
 		ID: "eval-passed", TenantID: "tenant-1", Kind: "rerank_compare", Status: "passed",
-		Metrics: `{"recallAtK":0.9}`, Report: `{}`, CreatedAt: now,
+		Metrics: `{"recallAtK":0.9}`, Report: `{}`, CreatedAt: now.Add(time.Second),
 	}).Error; err != nil {
 		t.Fatalf("seed passed eval: %v", err)
 	}
@@ -473,5 +474,192 @@ func TestTenantPreviewRespectsOmittedDomainsAndQualityEvalDoesNotRequireRebuild(
 		Chunking:        raw(t, map[string]any{"overlap": 700}),
 	}); err == nil {
 		t.Fatal("expected partial KB overlap >= tenant effective size (600) to be rejected")
+	}
+}
+
+func TestQualityBlockerMatchesRequireRecentEvalLatestRunSemantics(t *testing.T) {
+	ctx := context.Background()
+	principal := authz.Principal{TenantID: "tenant-1"}
+	base := time.Now().UTC().Add(-2 * time.Hour)
+
+	t.Run("older passed followed by newer failed within 7d is blocked", func(t *testing.T) {
+		db := openPreviewDB(t)
+		if err := db.AutoMigrate(&models.RetrievalEvalRun{}); err != nil {
+			t.Fatalf("migrate retrieval_eval_runs: %v", err)
+		}
+		for _, row := range []models.RetrievalEvalRun{
+			{ID: "eval-1-pass", TenantID: "tenant-1", Kind: "rerank_compare", Status: quality.EvalStatusPassed, Metrics: `{}`, Report: `{}`, CreatedAt: base},
+			{ID: "eval-2-fail", TenantID: "tenant-1", Kind: "rerank_compare", Status: quality.EvalStatusFailed, Metrics: `{}`, Report: `{}`, CreatedAt: base.Add(time.Minute)},
+		} {
+			if err := db.Create(&row).Error; err != nil {
+				t.Fatalf("seed %s: %v", row.ID, err)
+			}
+		}
+		svc := service(t, db, true)
+		preview, err := svc.Preview(ctx, principal, Input{
+			Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		if len(preview.Blockers) != 1 || preview.Blockers[0].Code != "quality_eval_required" {
+			t.Fatalf("expected newer failed run to close quality gate, got blockers=%+v", preview.Blockers)
+		}
+		if gateErr := quality.NewService(db).RequireRecentEval(ctx, "tenant-1", ""); !errors.Is(gateErr, apperror.ErrConflict) {
+			t.Fatalf("quality.RequireRecentEval = %v, want ErrConflict", gateErr)
+		}
+	})
+
+	t.Run("older passed followed by newer regressed within 7d is blocked", func(t *testing.T) {
+		db := openPreviewDB(t)
+		if err := db.AutoMigrate(&models.RetrievalEvalRun{}); err != nil {
+			t.Fatalf("migrate retrieval_eval_runs: %v", err)
+		}
+		for _, row := range []models.RetrievalEvalRun{
+			{ID: "eval-1-pass", TenantID: "tenant-1", Kind: "rerank_compare", Status: quality.EvalStatusPassed, Metrics: `{}`, Report: `{}`, CreatedAt: base},
+			{ID: "eval-2-reg", TenantID: "tenant-1", Kind: "rerank_compare", Status: quality.EvalStatusRegressed, Metrics: `{}`, Report: `{}`, CreatedAt: base.Add(time.Minute)},
+		} {
+			if err := db.Create(&row).Error; err != nil {
+				t.Fatalf("seed %s: %v", row.ID, err)
+			}
+		}
+		svc := service(t, db, true)
+		preview, err := svc.Preview(ctx, principal, Input{
+			Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+		})
+		if err != nil {
+			t.Fatalf("preview: %v", err)
+		}
+		if len(preview.Blockers) != 1 || preview.Blockers[0].Code != "quality_eval_required" {
+			t.Fatalf("expected newer regressed run to close quality gate, got blockers=%+v", preview.Blockers)
+		}
+		if gateErr := quality.NewService(db).RequireRecentEval(ctx, "tenant-1", ""); !errors.Is(gateErr, apperror.ErrConflict) {
+			t.Fatalf("quality.RequireRecentEval = %v, want ErrConflict", gateErr)
+		}
+	})
+
+	t.Run("KB-scoped vs tenant-wide matches quality.RequireRecentEval 1:1", func(t *testing.T) {
+		db := openPreviewDB(t)
+		if err := db.AutoMigrate(&models.RetrievalEvalRun{}); err != nil {
+			t.Fatalf("migrate retrieval_eval_runs: %v", err)
+		}
+		// Tenant-wide passed at t0; kb-1 regressed at t0+1m.
+		for _, row := range []models.RetrievalEvalRun{
+			{ID: "eval-tenant-pass", TenantID: "tenant-1", KnowledgeBaseID: "", Kind: "m3", Status: quality.EvalStatusPassed, Metrics: `{}`, Report: `{}`, CreatedAt: base},
+			{ID: "eval-kb1-reg", TenantID: "tenant-1", KnowledgeBaseID: "kb-1", Kind: "m3", Status: quality.EvalStatusRegressed, Metrics: `{}`, Report: `{}`, CreatedAt: base.Add(time.Minute)},
+		} {
+			if err := db.Create(&row).Error; err != nil {
+				t.Fatalf("seed %s: %v", row.ID, err)
+			}
+		}
+		qSvc := quality.NewService(db)
+		svc := service(t, db, true)
+		svc.SetQualityGate(qSvc)
+
+		// kb-1 sees its newer regressed run -> blocked (matches RequireRecentEval("tenant-1", "kb-1")).
+		pKB1, err := svc.Preview(ctx, principal, Input{
+			Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-1", Retrieval: raw(t, map[string]any{"rerank_enabled": true}),
+		})
+		if err != nil {
+			t.Fatalf("preview kb-1: %v", err)
+		}
+		if len(pKB1.Blockers) != 1 || pKB1.Blockers[0].Code != "quality_eval_required" {
+			t.Fatalf("kb-1 preview blockers = %+v, want quality_eval_required", pKB1.Blockers)
+		}
+		if err := qSvc.RequireRecentEval(ctx, "tenant-1", "kb-1"); !errors.Is(err, apperror.ErrConflict) {
+			t.Fatalf("RequireRecentEval(kb-1) = %v, want ErrConflict", err)
+		}
+
+		// kb-2 sees only tenant-wide passed run -> unblocked (matches RequireRecentEval("tenant-1", "kb-2")).
+		pKB2, err := svc.Preview(ctx, principal, Input{
+			Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-2", Retrieval: raw(t, map[string]any{"rerank_enabled": true}),
+		})
+		if err != nil {
+			t.Fatalf("preview kb-2: %v", err)
+		}
+		if len(pKB2.Blockers) != 0 {
+			t.Fatalf("kb-2 preview blockers = %+v, want none", pKB2.Blockers)
+		}
+		if err := qSvc.RequireRecentEval(ctx, "tenant-1", "kb-2"); err != nil {
+			t.Fatalf("RequireRecentEval(kb-2) = %v, want nil", err)
+		}
+
+		// Tenant-wide preview matches RequireRecentEval("tenant-1", ""): sees latest tenant row (eval-kb1-reg) -> blocked.
+		pTenant, err := svc.Preview(ctx, principal, Input{
+			Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+		})
+		if err != nil {
+			t.Fatalf("preview tenant: %v", err)
+		}
+		wantTenantBlocked := errors.Is(qSvc.RequireRecentEval(ctx, "tenant-1", ""), apperror.ErrConflict)
+		gotTenantBlocked := len(pTenant.Blockers) == 1 && pTenant.Blockers[0].Code == "quality_eval_required"
+		if gotTenantBlocked != wantTenantBlocked {
+			t.Fatalf("tenant preview blocked=%v, RequireRecentEval blocked=%v", gotTenantBlocked, wantTenantBlocked)
+		}
+	})
+}
+
+func TestQualityBlockerEffectiveInheritedRerankParity(t *testing.T) {
+	ctx := context.Background()
+	principal := authz.Principal{TenantID: "tenant-1"}
+
+	db := openPreviewDB(t)
+	if err := db.AutoMigrate(&models.RetrievalEvalRun{}); err != nil {
+		t.Fatalf("migrate retrieval_eval_runs: %v", err)
+	}
+	// Deployment has rerank_enabled=true explicitly configured; tenant starts with {}.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").Update("retrieval_config", `{}`).Error; err != nil {
+		t.Fatalf("reset tenant retrieval_config: %v", err)
+	}
+	deploymentTrue := testDeployment()
+	deploymentTrue.Retrieval = configschema.NewTier(
+		map[string]any{"top_k": 8, "rerank_enabled": true},
+		map[string]bool{"top_k": true, "rerank_enabled": true},
+	)
+	svc := NewService(Options{
+		DB: db, Authz: fakeAuthz{allow: true}, Deployment: deploymentTrue,
+		EmbeddingModel: "embed-a", EmbeddingDimension: 3,
+	})
+
+	// 1. Tenant already inherits rerank_enabled=true -> explicitly setting true produces NO blocker.
+	pInherit, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"rerank_enabled": true, "top_k": 6}),
+	})
+	if err != nil {
+		t.Fatalf("preview tenant inherited true: %v", err)
+	}
+	if len(pInherit.Blockers) != 0 {
+		t.Fatalf("expected 0 blockers when tenant already inherits rerank_enabled=true, got %+v", pInherit.Blockers)
+	}
+
+	// 2. Tenant overrides rerank_enabled=false, then clears to {} -> re-enables rerank -> quality_eval_required blocker.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").Update("retrieval_config", `{"rerank_enabled":false}`).Error; err != nil {
+		t.Fatalf("seed tenant rerank_enabled=false: %v", err)
+	}
+	pClearTenant, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: map[string]json.RawMessage{},
+	})
+	if err != nil {
+		t.Fatalf("preview clear tenant false override: %v", err)
+	}
+	if len(pClearTenant.Blockers) != 1 || pClearTenant.Blockers[0].Code != "quality_eval_required" {
+		t.Fatalf("expected quality_eval_required when clearing tenant false override under deployment true, got %+v", pClearTenant.Blockers)
+	}
+
+	// 3. KB overrides rerank_enabled=false while tenant has rerank_enabled=true -> clearing KB to {} triggers blocker.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").Update("retrieval_config", `{"rerank_enabled":true}`).Error; err != nil {
+		t.Fatalf("seed tenant rerank_enabled=true: %v", err)
+	}
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-1").Update("retrieval_config", `{"rerank_enabled":false}`).Error; err != nil {
+		t.Fatalf("seed kb-1 rerank_enabled=false: %v", err)
+	}
+	pClearKB, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-1", Retrieval: map[string]json.RawMessage{},
+	})
+	if err != nil {
+		t.Fatalf("preview clear kb false override: %v", err)
+	}
+	if len(pClearKB.Blockers) != 1 || pClearKB.Blockers[0].Code != "quality_eval_required" {
+		t.Fatalf("expected quality_eval_required when clearing kb false override under tenant true, got %+v", pClearKB.Blockers)
 	}
 }

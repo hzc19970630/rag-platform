@@ -9,6 +9,7 @@ var (
 	ErrUnauthenticated        = errors.New("unauthenticated")
 	ErrForbidden              = errors.New("forbidden")
 	ErrPasswordChangeRequired = errors.New("password_change_required")
+	ErrMFASetupRequired       = errors.New("mfa_setup_required")
 	ErrNotFound               = errors.New("not_found")
 	ErrConflict               = errors.New("conflict")
 	// ErrLegalHoldActive reports a deletion or purge blocked by an active

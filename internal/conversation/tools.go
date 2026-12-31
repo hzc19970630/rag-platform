@@ -15,7 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
 
-const toolInstruction = "\n\nYou may call the read-only tools. For any question about tables, sheets, rows, columns, totals or averages, call list_tables and table_query before answering; never infer row values from retrieved snippets. Cite every factual sentence with the evidence index in square brackets, e.g. [1]."
+const toolInstruction = "\n\nYou may call the read-only tools. For any question about tables, sheets, rows, columns, totals or averages, call list_tables and table_query before answering; never infer row values from retrieved snippets. For cross-document questions combining prose evidence ([1]..[k]) and table assets, synthesize facts across BOTH the retrieved <evidence> blocks and the tool-returned row evidence ([k+1]..) instead of refusing. Cite every factual sentence with the evidence index in square brackets, e.g. [1] or [1][2]."
 
 // citationRetryInstruction is one bounded second chance for a tool-backed
 // answer the citation validator would reject: models drop [n] markers even
@@ -180,6 +180,7 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 				}
 				content = masked
 			}
+			content = model.NeutralizeDelimiterTags(content)
 			if len(outcome.Evidence) > 0 {
 				toolEvidence = true
 			}
@@ -320,7 +321,11 @@ func toolCandidate(principal authz.Principal, knowledgeBaseID, callID string, it
 	chunkID := item.ChunkID
 	if chunkID == "" {
 		if item.TableAssetID != "" {
-			chunkID = fmt.Sprintf("table:%s:%d-%d", item.TableAssetID, item.RowStart, item.RowEnd)
+			if item.RowStart == 0 && item.RowEnd == 0 && item.SourcePath != "" {
+				chunkID = fmt.Sprintf("table:%s:%s", item.TableAssetID, item.SourcePath)
+			} else {
+				chunkID = fmt.Sprintf("table:%s:%d-%d", item.TableAssetID, item.RowStart, item.RowEnd)
+			}
 		} else {
 			chunkID = "tool:" + callID
 		}
@@ -343,5 +348,5 @@ func appendEvidenceBlock(content string, index int, item agenttools.Evidence) st
 	if strings.TrimSpace(text) == "" {
 		text = item.Sheet
 	}
-	return strings.TrimRight(content, "\n") + fmt.Sprintf("\n[%d] %s", index, text)
+	return strings.TrimRight(content, "\n") + fmt.Sprintf("\n[%d] %s", index, model.NeutralizeDelimiterTags(text))
 }

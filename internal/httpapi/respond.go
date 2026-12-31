@@ -91,6 +91,13 @@ func classifyDomainError(err error) domainErrorSpec {
 			scimDetail: "forbidden",
 			matched:    true,
 		}
+	case errors.Is(err, apperror.ErrMFASetupRequired):
+		return domainErrorSpec{
+			status:     http.StatusForbidden,
+			code:       apperror.CodeMFASetupRequired,
+			scimDetail: "forbidden",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrForbidden):
 		return domainErrorSpec{
 			status:     http.StatusForbidden,

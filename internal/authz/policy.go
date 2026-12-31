@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,14 @@ e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
 m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && regexMatch(r.act, "^(" + p.act + ")$")`
 
 const authorizationChangedChannel = "authorization.policy_changed"
+
+// SnapshotPolicyStore is an optional extension of PolicyStore that loads a
+// tenant's authorization revision and all 9 policy tables within a single
+// repeatable-read snapshot transaction so the cached Casbin projection never
+// mixes rows from different revisions.
+type SnapshotPolicyStore interface {
+	LoadTenantPolicySnapshot(ctx context.Context, tenantID string) (int64, TenantPolicyData, error)
+}
 
 type folderPathMeta struct {
 	KnowledgeBaseID string
@@ -130,20 +139,57 @@ func (s *Service) StartInvalidationWithOptions(ctx context.Context, opts RedisIn
 	go func() {
 		pubsub := client.Subscribe(context.Background(), authorizationChangedChannel)
 		defer pubsub.Close()
-		for message := range pubsub.Channel() {
-			var payload struct {
-				TenantID string `json:"tenantId"`
-				Revision int64  `json:"revision"`
-			}
-			_ = json.Unmarshal([]byte(message.Payload), &payload)
-			if payload.TenantID != "" {
-				s.InvalidateTenant(payload.TenantID)
-				continue
-			}
-			_ = s.RefreshPolicies(context.Background())
+		subscribed := false
+		for event := range pubsub.ChannelWithSubscriptions() {
+			s.handleInvalidationEvent(event, &subscribed)
 		}
 	}()
 	return nil
+}
+
+func (s *Service) handleInvalidationEvent(event any, subscribed *bool) {
+	switch msg := event.(type) {
+	case *redis.Message:
+		if msg != nil {
+			s.handleInvalidationPayload(msg.Payload)
+		}
+	case *redis.Subscription:
+		if msg == nil {
+			return
+		}
+		if subscribed != nil && *subscribed {
+			// Re-subscription after a Redis reconnect: clear only the short-TTL
+			// revision cache so any missed invalidations are picked up on the
+			// next check without dropping all tenants' Casbin projections.
+			s.clearRevisionCache()
+		} else if subscribed != nil && msg.Kind == "subscribe" {
+			*subscribed = true
+		}
+	}
+}
+
+func (s *Service) handleInvalidationPayload(raw string) {
+	var payload struct {
+		TenantID string `json:"tenantId"`
+		Revision int64  `json:"revision"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		slog.Warn("authz_invalidation_ignored_malformed_message", "error", err)
+		return
+	}
+	tenantID := strings.TrimSpace(payload.TenantID)
+	if tenantID == "" {
+		slog.Warn("authz_invalidation_ignored_malformed_message", "reason", "empty_tenant_id")
+		return
+	}
+	s.InvalidateTenant(tenantID)
+}
+
+func (s *Service) clearRevisionCache() {
+	s.mu.Lock()
+	s.invalidationGen.Add(1)
+	s.revisionByTenant = map[string]revisionCacheEntry{}
+	s.mu.Unlock()
 }
 
 func (s *Service) Close() error {
@@ -162,9 +208,10 @@ func (s *Service) Close() error {
 // block on loading the whole policy space.
 func (s *Service) RefreshPolicies(ctx context.Context) error {
 	s.mu.Lock()
+	s.invalidationGen.Add(1)
 	s.tenants = map[string]*tenantPolicy{}
 	s.scopes = map[string]map[string]scopeCacheEntry{}
-	s.revisionByTenant = map[string]int64{}
+	s.revisionByTenant = map[string]revisionCacheEntry{}
 	s.mu.Unlock()
 	return nil
 }
@@ -178,6 +225,7 @@ func (s *Service) InvalidateTenant(tenantID string) {
 		return
 	}
 	s.mu.Lock()
+	s.invalidationGen.Add(1)
 	delete(s.tenants, tenantID)
 	delete(s.scopes, tenantID)
 	delete(s.revisionByTenant, tenantID)
@@ -192,6 +240,28 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 	next, err := newEnforcer()
 	if err != nil {
 		return nil, nil, err
+	}
+	next.EnableAutoBuildRoleLinks(false)
+
+	pSeen := make(map[[5]string]struct{})
+	pRules := make([][]string, 0)
+	addP := func(sub, dom, obj, act, eft string) {
+		key := [5]string{sub, dom, obj, act, eft}
+		if _, dup := pSeen[key]; dup {
+			return
+		}
+		pSeen[key] = struct{}{}
+		pRules = append(pRules, []string{sub, dom, obj, act, eft})
+	}
+	gSeen := make(map[[3]string]struct{})
+	gRules := make([][]string, 0)
+	addG := func(sub, role, dom string) {
+		key := [3]string{sub, role, dom}
+		if _, dup := gSeen[key]; dup {
+			return
+		}
+		gSeen[key] = struct{}{}
+		gRules = append(gRules, []string{sub, role, dom})
 	}
 
 	knowledgeBases := data.KnowledgeBases
@@ -213,23 +283,15 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 	activeMembers := make(map[string]struct{}, len(data.Memberships))
 	for _, membership := range data.Memberships {
 		activeMembers[membership.UserID] = struct{}{}
-		if _, err := next.AddGroupingPolicy(userPrincipal(membership.UserID), tenantRole(membership.Role), tenantID); err != nil {
-			return nil, nil, fmt.Errorf("add tenant policy: %w", err)
-		}
+		addG(userPrincipal(membership.UserID), tenantRole(membership.Role), tenantID)
 		if membership.Role == "owner" || membership.Role == "admin" {
-			if _, err := next.AddPolicy(tenantRole(membership.Role), tenantID, "/knowledge-bases", "read|write|delete|manage_members", "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add tenant collection policy: %w", err)
-			}
+			addP(tenantRole(membership.Role), tenantID, "/knowledge-bases", "read|write|delete|manage_members", "allow")
 		}
 	}
 	if len(knowledgeBases) > 0 {
 		for _, role := range []string{"owner", "admin"} {
-			if _, err := next.AddPolicy(tenantRole(role), tenantID, "/knowledge-bases/:id", "read|write|delete|manage_members", "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add tenant resource policy: %w", err)
-			}
-			if _, err := next.AddPolicy(tenantRole(role), tenantID, "/knowledge-bases/:id/*", "read|write|delete|manage_members", "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add tenant subtree policy: %w", err)
-			}
+			addP(tenantRole(role), tenantID, "/knowledge-bases/:id", "read|write|delete|manage_members", "allow")
+			addP(tenantRole(role), tenantID, "/knowledge-bases/:id/*", "read|write|delete|manage_members", "allow")
 		}
 	}
 	for _, member := range data.KnowledgeBaseMembers {
@@ -240,9 +302,7 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 			continue
 		}
 		role := kbRole(member.Role, member.KnowledgeBaseID)
-		if _, err := next.AddGroupingPolicy(userPrincipal(member.UserID), role, tenantID); err != nil {
-			return nil, nil, fmt.Errorf("add knowledge base grouping policy: %w", err)
-		}
+		addG(userPrincipal(member.UserID), role, tenantID)
 		object := resourcePath(member.KnowledgeBaseID)
 		actions := "read"
 		if member.Role == "owner" || member.Role == "admin" {
@@ -250,20 +310,12 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		} else if member.Role == "editor" {
 			actions = "read|write"
 		}
-		if _, err := next.AddPolicy(role, tenantID, object, actions, "allow"); err != nil {
-			return nil, nil, fmt.Errorf("add knowledge base policy: %w", err)
-		}
+		addP(role, tenantID, object, actions, "allow")
 		if member.Role == "owner" || member.Role == "admin" {
-			if _, err := next.AddPolicy(role, tenantID, object+"/*", actions, "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add knowledge base full subtree policy: %w", err)
-			}
+			addP(role, tenantID, object+"/*", actions, "allow")
 		} else {
-			if _, err := next.AddPolicy(role, tenantID, rootResourcePath(member.KnowledgeBaseID), actions, "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add knowledge base root policy: %w", err)
-			}
-			if _, err := next.AddPolicy(role, tenantID, object+"/folders/*", actions, "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add knowledge base folders policy: %w", err)
-			}
+			addP(role, tenantID, rootResourcePath(member.KnowledgeBaseID), actions, "allow")
+			addP(role, tenantID, object+"/folders/*", actions, "allow")
 		}
 	}
 	// B6-d department hierarchy and IdP group memberships project into Casbin
@@ -276,9 +328,7 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 	for _, dept := range data.Departments {
 		if dept.ParentID != nil && *dept.ParentID != "" {
 			if _, ok := deptByID[*dept.ParentID]; ok {
-				if _, err := next.AddGroupingPolicy(departmentPrincipal(dept.ID), departmentPrincipal(*dept.ParentID), tenantID); err != nil {
-					return nil, nil, fmt.Errorf("add department hierarchy grouping policy: %w", err)
-				}
+				addG(departmentPrincipal(dept.ID), departmentPrincipal(*dept.ParentID), tenantID)
 			}
 		}
 	}
@@ -289,17 +339,13 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		if _, active := activeMembers[dm.UserID]; !active {
 			continue
 		}
-		if _, err := next.AddGroupingPolicy(userPrincipal(dm.UserID), departmentPrincipal(dm.DepartmentID), tenantID); err != nil {
-			return nil, nil, fmt.Errorf("add department member grouping policy: %w", err)
-		}
+		addG(userPrincipal(dm.UserID), departmentPrincipal(dm.DepartmentID), tenantID)
 	}
 	for _, gm := range data.SCIMGroupMembers {
 		if _, active := activeMembers[gm.UserID]; !active {
 			continue
 		}
-		if _, err := next.AddGroupingPolicy(userPrincipal(gm.UserID), groupPrincipal(gm.GroupID), tenantID); err != nil {
-			return nil, nil, fmt.Errorf("add scim group member grouping policy: %w", err)
-		}
+		addG(userPrincipal(gm.UserID), groupPrincipal(gm.GroupID), tenantID)
 	}
 
 	for _, entry := range data.FolderACLEntries {
@@ -333,25 +379,18 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 			continue
 		}
 		role := folderACLRole(entry.Role, meta.KnowledgeBaseID, entry.FolderID)
-		if _, err := next.AddGroupingPolicy(subject, role, tenantID); err != nil {
-			return nil, nil, fmt.Errorf("add folder acl grouping policy: %w", err)
-		}
-		if _, err := next.AddPolicy(role, tenantID, resourcePath(meta.KnowledgeBaseID), "read", "allow"); err != nil {
-			return nil, nil, fmt.Errorf("add folder kb discovery policy: %w", err)
-		}
+		addG(subject, role, tenantID)
+		addP(role, tenantID, resourcePath(meta.KnowledgeBaseID), "read", "allow")
 		actions := "read"
 		if entry.Role == "editor" {
 			actions = "read|write"
 		}
-		if _, err := next.AddPolicy(role, tenantID, folderSubtreePattern(meta.KnowledgeBaseID, meta.Path), actions, "allow"); err != nil {
-			return nil, nil, fmt.Errorf("add folder acl subtree policy: %w", err)
-		}
+		addP(role, tenantID, folderSubtreePattern(meta.KnowledgeBaseID, meta.Path), actions, "allow")
 	}
 	// D4 per-document source ACLs grant read-only KB discovery so subjects
 	// without KB membership or folder grants can list and search their granted
 	// source-ACL documents; actual document visibility is enforced fail-closed
 	// via FilterReadable and DocumentAccessSQL.
-	sourceRoleAdded := make(map[string]struct{})
 	for _, grant := range data.SourceACLGrants {
 		if grant.KnowledgeBaseID == "" || grant.PrincipalID == "" {
 			continue
@@ -377,15 +416,22 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 			continue
 		}
 		role := sourceACLRole(grant.KnowledgeBaseID)
-		if _, err := next.AddGroupingPolicy(subject, role, tenantID); err != nil {
-			return nil, nil, fmt.Errorf("add source acl discovery grouping: %w", err)
+		addG(subject, role, tenantID)
+		addP(role, tenantID, resourcePath(grant.KnowledgeBaseID), "read", "allow")
+	}
+
+	if len(pRules) > 0 {
+		if _, err := next.AddPolicies(pRules); err != nil {
+			return nil, nil, fmt.Errorf("add tenant policies: %w", err)
 		}
-		if _, ok := sourceRoleAdded[role]; !ok {
-			sourceRoleAdded[role] = struct{}{}
-			if _, err := next.AddPolicy(role, tenantID, resourcePath(grant.KnowledgeBaseID), "read", "allow"); err != nil {
-				return nil, nil, fmt.Errorf("add source acl kb discovery policy: %w", err)
-			}
+	}
+	if len(gRules) > 0 {
+		if _, err := next.AddGroupingPolicies(gRules); err != nil {
+			return nil, nil, fmt.Errorf("add tenant grouping policies: %w", err)
 		}
+	}
+	if err := next.BuildRoleLinks(); err != nil {
+		return nil, nil, fmt.Errorf("build tenant role links: %w", err)
 	}
 	return next, folderPaths, nil
 }
@@ -402,36 +448,76 @@ func groupPrincipal(groupID string) string {
 	return "group:" + groupID
 }
 
-// currentRevision reads the tenant's latest authorization revision directly
-// without building the Casbin policy projection (used by BuildScope so
-// retrieval scopes avoid unnecessary 9-table Casbin rebuilds).
-func (s *Service) currentRevision(ctx context.Context, tenantID string) (int64, error) {
-	revision, err := s.policyStore.CurrentRevision(ctx, tenantID)
-	if err != nil {
-		return 0, err
-	}
+func (s *Service) cachedRevision(tenantID string, now time.Time) (int64, bool) {
 	s.mu.RLock()
-	cur, ok := s.revisionByTenant[tenantID]
+	entry, ok := s.revisionByTenant[tenantID]
 	s.mu.RUnlock()
-	if ok && cur == revision {
-		return revision, nil
+	if ok && now.Before(entry.expires) {
+		return entry.revision, true
 	}
-	s.mu.Lock()
+	return 0, false
+}
+
+// putRevisionLocked caches tenantID's revision under the short TTL while
+// keeping the map bounded for tenants whose Casbin projection is not resident.
+// An unexpired higher revision is never regressed by an older out-of-order read.
+// Must be called with s.mu held.
+func (s *Service) putRevisionLocked(tenantID string, revision int64, observedAt time.Time) {
 	if s.revisionByTenant == nil {
-		s.revisionByTenant = map[string]int64{}
+		s.revisionByTenant = map[string]revisionCacheEntry{}
+	}
+	expires := observedAt.Add(s.effectiveRevisionCacheTTL())
+	if existing, exists := s.revisionByTenant[tenantID]; exists && observedAt.Before(existing.expires) {
+		if existing.revision > revision {
+			return
+		}
+		if existing.revision == revision && !expires.After(existing.expires) {
+			return
+		}
 	}
 	limit := s.tenantCacheLimit()
 	if _, exists := s.revisionByTenant[tenantID]; !exists && len(s.revisionByTenant) >= limit*4 {
-		for tid := range s.revisionByTenant {
-			if _, cached := s.tenants[tid]; !cached {
+		for tid, entry := range s.revisionByTenant {
+			if !observedAt.Before(entry.expires) {
 				delete(s.revisionByTenant, tid)
-				if len(s.revisionByTenant) < limit*2 {
-					break
+			}
+		}
+		if len(s.revisionByTenant) >= limit*4 {
+			for tid := range s.revisionByTenant {
+				if _, cached := s.tenants[tid]; !cached {
+					delete(s.revisionByTenant, tid)
+					if len(s.revisionByTenant) < limit*2 {
+						break
+					}
 				}
 			}
 		}
 	}
-	s.revisionByTenant[tenantID] = revision
+	s.revisionByTenant[tenantID] = revisionCacheEntry{
+		revision: revision,
+		expires:  expires,
+	}
+}
+
+// currentRevision reads the tenant's latest authorization revision directly
+// without building the Casbin policy projection (used by BuildScope so
+// retrieval scopes avoid unnecessary 9-table Casbin rebuilds). Fresh entries
+// are served from the short-TTL in-process cache without querying PostgreSQL.
+func (s *Service) currentRevision(ctx context.Context, tenantID string) (int64, error) {
+	now := s.currentTime()
+	if revision, ok := s.cachedRevision(tenantID, now); ok {
+		return revision, nil
+	}
+	gen := s.invalidationGen.Load()
+	observedAt := s.currentTime()
+	revision, err := s.policyStore.CurrentRevision(ctx, tenantID)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	if s.invalidationGen.Load() == gen {
+		s.putRevisionLocked(tenantID, revision, observedAt)
+	}
 	s.mu.Unlock()
 	return revision, nil
 }
@@ -484,7 +570,7 @@ func (s *Service) authorizeState(ctx context.Context, tenantID string) (int64, *
 }
 
 func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*tenantPolicy, int64, error) {
-	revision, err := s.policyStore.CurrentRevision(ctx, tenantID)
+	revision, err := s.currentRevision(ctx, tenantID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -500,6 +586,10 @@ func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*t
 	tmu.Lock()
 	defer tmu.Unlock()
 	// Another request may have built this tenant while we waited.
+	revision, err = s.currentRevision(ctx, tenantID)
+	if err != nil {
+		return nil, 0, err
+	}
 	s.mu.RLock()
 	policy = s.tenants[tenantID]
 	s.mu.RUnlock()
@@ -507,30 +597,42 @@ func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*t
 		policy.lastAccess.Store(s.tenantAccessSeq.Add(1))
 		return policy, revision, nil
 	}
-	data, err := s.policyStore.LoadTenantPolicy(ctx, tenantID)
-	if err != nil {
-		return nil, 0, err
+	gen := s.invalidationGen.Load()
+	observedAt := s.currentTime()
+	var (
+		data        TenantPolicyData
+		snapshotRev = revision
+	)
+	if snapshotStore, ok := s.policyStore.(SnapshotPolicyStore); ok {
+		snapshotRev, data, err = snapshotStore.LoadTenantPolicySnapshot(ctx, tenantID)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		data, err = s.policyStore.LoadTenantPolicy(ctx, tenantID)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	next, folderPaths, err := buildTenantPolicy(tenantID, data)
 	if err != nil {
 		return nil, 0, err
 	}
-	built := &tenantPolicy{enforcer: next, revision: revision, folderPaths: folderPaths}
+	built := &tenantPolicy{enforcer: next, revision: snapshotRev, folderPaths: folderPaths}
 	built.lastAccess.Store(s.tenantAccessSeq.Add(1))
 	s.mu.Lock()
-	if s.tenants == nil {
-		s.tenants = map[string]*tenantPolicy{}
+	if s.invalidationGen.Load() == gen {
+		if s.tenants == nil {
+			s.tenants = map[string]*tenantPolicy{}
+		}
+		if _, exists := s.tenants[tenantID]; !exists {
+			s.evictTenantsIfFullLocked()
+		}
+		s.tenants[tenantID] = built
+		s.putRevisionLocked(tenantID, snapshotRev, observedAt)
 	}
-	if _, exists := s.tenants[tenantID]; !exists {
-		s.evictTenantsIfFullLocked()
-	}
-	s.tenants[tenantID] = built
-	if s.revisionByTenant == nil {
-		s.revisionByTenant = map[string]int64{}
-	}
-	s.revisionByTenant[tenantID] = revision
 	s.mu.Unlock()
-	return built, revision, nil
+	return built, snapshotRev, nil
 }
 
 // BumpRevision is the single mutation point for authorization changes. It

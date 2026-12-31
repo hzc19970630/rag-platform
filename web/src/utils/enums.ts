@@ -125,6 +125,9 @@ export const AUDIT_ACTION_VALUES = [
   "department_created", "department_updated", "department_deleted",
   "department_member_added", "department_member_removed",
   "local_admin_login", "local_admin_password_changed", "local_admin_bootstrapped", "local_admin_password_reset",
+  "local_admin_mfa_reset",
+  "mfa_challenge_issued", "mfa_setup_started", "mfa_enrolled", "mfa_disabled",
+  "mfa_recovery_codes_regenerated", "mfa_verify",
   "connector_acl_synced",
 ] as const;
 

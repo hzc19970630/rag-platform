@@ -499,8 +499,8 @@ docker run --rm "${IMAGE}@${DIGEST}" --version
 ```
 
 - [ ] `--version` 的 version / commit / built_at 与 `release-manifest.txt` 一致。
-- [ ] 三个镜像 tag@digest 与 manifest 一致；web 包、三个 SBOM、六份 MCP 二进制都在校验和覆盖范围内。
-- [ ] GitHub Packages 中 api/docreader/mcp 已设为 public（仓库公开时匿名 pull 才可用）。
+- [ ] 五个双架构镜像（`api`/`docreader`/`tablehouse`/`mcp`/`web`）tag@digest 与 manifest 一致；web 包、10 份 SBOM（5 镜像 × `amd64`/`arm64`）、六份 MCP 二进制都在校验和覆盖范围内。
+- [ ] GitHub Packages 中 api/docreader/tablehouse/mcp/web 已设为 public（仓库公开时匿名 pull 才可用）。
 - [ ] 本机没有 `gh` 时，用浏览器下载产物或 REST API 完成同样的校验，不要跳过签名校验。
 
 ## 11. 失败处置

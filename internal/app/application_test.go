@@ -2,9 +2,11 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +38,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -271,6 +274,68 @@ func TestIdentityOptionsMapsOIDCRoleSettings(t *testing.T) {
 	ldapOpts := identityOptions(config.AuthConfig{LDAP: config.LDAPConfig{AllowInsecure: true}})
 	if !ldapOpts.LDAP.AllowInsecure {
 		t.Fatal("identityOptions must forward LDAP.AllowInsecure")
+	}
+
+	mfaOpts := identityOptions(config.AuthConfig{
+		MFA: config.MFAConfig{
+			Issuer:              "Enterprise RAG",
+			ChallengeTTLSeconds: 180,
+		},
+		LocalAdmin: config.LocalAdminConfig{
+			Enabled:            true,
+			MFARequired:        true,
+			RateLimitPerMinute: 10,
+			PasswordMinLength:  16,
+		},
+	})
+	if mfaOpts.MFA.Issuer != "Enterprise RAG" || mfaOpts.MFA.ChallengeTTLSeconds != 180 {
+		t.Fatalf("identityOptions MFA = %+v", mfaOpts.MFA)
+	}
+	if !mfaOpts.LocalAdmin.Enabled || !mfaOpts.LocalAdmin.MFARequired || mfaOpts.LocalAdmin.RateLimitPerMinute != 10 || mfaOpts.LocalAdmin.PasswordMinLength != 16 {
+		t.Fatalf("identityOptions LocalAdmin = %+v", mfaOpts.LocalAdmin)
+	}
+}
+
+func TestWarnDisabledShadowRLSTriggers(t *testing.T) {
+	prevMode := tenantdb.CurrentRLSMode()
+	t.Cleanup(func() {
+		_ = tenantdb.ConfigureRLSMode(string(prevMode))
+	})
+
+	if err := tenantdb.ConfigureRLSMode("shadow"); err != nil {
+		t.Fatalf("configure shadow mode: %v", err)
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+
+	warnDisabledShadowRLSTriggersWithCounter(context.Background(), nil, log, func(context.Context, *gorm.DB) (int64, error) {
+		return 76, nil
+	})
+	out := buf.String()
+	for _, want := range []string{"rls_shadow_triggers_disabled", "disabled_triggers=76", "TENANT_RLS_MODE=enforce", "./scripts/m13_rls_mode.sh shadow"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected warning output to contain %q, got %q", want, out)
+		}
+	}
+
+	buf.Reset()
+	warnDisabledShadowRLSTriggersWithCounter(context.Background(), nil, log, func(context.Context, *gorm.DB) (int64, error) {
+		return 0, nil
+	})
+	if buf.Len() != 0 {
+		t.Fatalf("expected no warning when 0 triggers disabled, got %q", buf.String())
+	}
+
+	if err := tenantdb.ConfigureRLSMode("enforce"); err != nil {
+		t.Fatalf("configure enforce mode: %v", err)
+	}
+	called := false
+	warnDisabledShadowRLSTriggersWithCounter(context.Background(), nil, log, func(context.Context, *gorm.DB) (int64, error) {
+		called = true
+		return 76, nil
+	})
+	if called || buf.Len() != 0 {
+		t.Fatalf("expected no counter call or warning in enforce mode (called=%v, out=%q)", called, buf.String())
 	}
 }
 
@@ -698,6 +763,22 @@ func TestCompositionRootWirings(t *testing.T) {
 	appInstance, err := buildApplication(cfg, observability.New(), db, maintDB, infra, &closerStack{})
 	if err != nil {
 		t.Fatalf("buildApplication: %v", err)
+	}
+
+	// Verify ConfigPreview quality gate is wired to the shared qualityService.
+	previewQuality := reflect.ValueOf(appInstance.ConfigPreview).Elem().FieldByName("quality")
+	if previewQuality.IsNil() || previewQuality.Elem().Pointer() != reflect.ValueOf(appInstance.Quality).Pointer() {
+		t.Fatal("ConfigPreview.quality must be wired to shared Quality service")
+	}
+
+	// Verify newConfigHealthService forwards LocalAdminMFARequired.
+	mfaCfg := cfg
+	mfaCfg.Auth.LocalAdmin.Enabled = true
+	mfaCfg.Auth.LocalAdmin.MFARequired = true
+	healthSvc := newConfigHealthService(mfaCfg, db, infra)
+	healthOpts := reflect.ValueOf(healthSvc).Elem().FieldByName("options")
+	if !healthOpts.FieldByName("LocalAdminLoginEnabled").Bool() || !healthOpts.FieldByName("LocalAdminMFARequired").Bool() {
+		t.Fatal("newConfigHealthService must forward LocalAdminLoginEnabled and LocalAdminMFARequired")
 	}
 
 	// Verify P1-15b: queryRewriter, wikiGenerator, and relationExtractor all have governance wired to infra.modelCatalog.

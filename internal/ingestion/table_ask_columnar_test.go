@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hzc19970630/rag-platform/internal/tableqa"
 	"gorm.io/gorm"
 )
 
@@ -447,5 +448,307 @@ func TestLookupColumnarWideTableCTEAndBudgetTrim(t *testing.T) {
 		if strings.Count(callSQL, "concat_ws(") != 1 {
 			t.Fatalf("call[%d] must invoke concat_ws once: %s", i, callSQL)
 		}
+	}
+}
+
+type bilingualSmallTableReader struct {
+	calls []string
+}
+
+func (f *bilingualSmallTableReader) QueryTable(context.Context, TableMaterializeTarget, string, ColumnarTableQuery) (ColumnarTableResult, error) {
+	return ColumnarTableResult{}, nil
+}
+
+func (f *bilingualSmallTableReader) RunTableSQL(_ context.Context, _ TableMaterializeTarget, _ string, query ColumnarSQLQuery) (ColumnarSQLResult, error) {
+	f.calls = append(f.calls, query.SQL)
+	cols := []TableSQLColumn{
+		{Name: "region", Type: "VARCHAR"},
+		{Name: "quarter", Type: "VARCHAR"},
+		{Name: "revenue_usd", Type: "DOUBLE"},
+		{Name: "__row_number", Type: "BIGINT"},
+	}
+	allRows := [][]any{
+		{"APAC-SG", "2025-Q3", float64(120000), int64(2)},
+		{"EU-Central", "2025-Q3", float64(98000), int64(3)},
+		{"CN-East", "2025-Q3", float64(145000), int64(4)},
+	}
+	upper := strings.ToUpper(query.SQL)
+	// Simulate keyword CTE matching zero rows for pure Chinese query over English CSV.
+	if strings.Contains(upper, "__RAG_SEARCH_TEXT") {
+		if strings.Contains(upper, "COUNT(*)") {
+			return ColumnarSQLResult{
+				Columns:      []TableSQLColumn{{Name: "value", Type: "BIGINT"}},
+				Rows:         [][]any{{float64(0)}},
+				RowCount:     1,
+				ReturnedRows: 1,
+			}, nil
+		}
+		return ColumnarSQLResult{Columns: cols, Rows: nil, RowCount: 0, ReturnedRows: 0}, nil
+	}
+	// Plain fallback query returns all rows from the small English CSV.
+	return ColumnarSQLResult{Columns: cols, Rows: allRows, RowCount: len(allRows), ReturnedRows: len(allRows)}, nil
+}
+
+func TestBuildColumnarLookupPlanPrioritizesIdentifiersAndHeaderTokens(t *testing.T) {
+	header := []string{"region", "quarter", "cost_rate", "sla_pct"}
+	question := "请对比分析 2025-Q3 季度 CN-East、APAC-SG 和 EU-Central 的服务成本率与 region 达标情况"
+	plan := buildColumnarLookupPlan(header, question, "", nil, 8, 20)
+
+	// LookupArgs = countArgs (keywordParams) + scoreParams.
+	paramStrs := make(map[string]bool)
+	for _, arg := range plan.CountArgs {
+		if s, ok := arg.(string); ok {
+			paramStrs[s] = true
+		}
+	}
+	for _, want := range []string{"%2025-q3%", "%cn-east%", "%apac-sg%", "%eu-central%"} {
+		if !paramStrs[want] {
+			t.Fatalf("buildColumnarLookupPlan dropped prioritized token %q under maxTokens=8; params=%v", want, plan.CountArgs)
+		}
+	}
+	// Schema header word "region" must be demoted below data-value tokens when the 8-token budget is full.
+	if paramStrs["%region%"] {
+		t.Fatalf("header token %%region%% should be demoted behind data-value tokens under tight budget; params=%v", plan.CountArgs)
+	}
+	// When spare budget remains, header tokens still fill trailing slots.
+	sparsePlan := buildColumnarLookupPlan(header, "2025-Q3 region", "", nil, 8, 20)
+	sparseParams := make(map[string]bool)
+	for _, arg := range sparsePlan.CountArgs {
+		if s, ok := arg.(string); ok {
+			sparseParams[s] = true
+		}
+	}
+	if !sparseParams["%2025-q3%"] || !sparseParams["%region%"] {
+		t.Fatalf("sparse query should retain identifier and trailing header token; params=%v", sparsePlan.CountArgs)
+	}
+}
+
+func TestPrioritizeLookupTokensRetainsEntitiesAndDemotesHeaders(t *testing.T) {
+	hasToken := func(tokens []string, target string) bool {
+		for _, tok := range tokens {
+			if tok == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("Chinese entity retained alongside underscored headers and identifier", func(t *testing.T) {
+		header := []string{"customer_name", "region", "quarter", "cost_rate", "sla_pct", "order_id"}
+		question := "请查询 2025-Q3 张三 customer_name cost_rate sla_pct order_id region"
+		got := prioritizeLookupTokens(header, tableqa.Tokens(question), 8)
+		for _, want := range []string{"2025-q3", "张三"} {
+			if !hasToken(got, want) {
+				t.Fatalf("expected %q retained in top-8 tokens, got %v", want, got)
+			}
+		}
+		// Underscored column headers must NOT occupy identifier slots ahead of 张三.
+		if idx := func(target string) int {
+			for i, tok := range got {
+				if tok == target {
+					return i
+				}
+			}
+			return -1
+		}; idx("张三") < 0 || (idx("customer_name") >= 0 && idx("customer_name") < idx("张三")) || (idx("cost_rate") >= 0 && idx("cost_rate") < idx("张三")) {
+			t.Fatalf("underscored headers outranked Chinese entity 张三: %v", got)
+		}
+	})
+
+	t.Run("English entity Globex retained despite many underscored headers", func(t *testing.T) {
+		header := []string{"customer_name", "region", "quarter", "cost_rate", "sla_pct", "order_id", "status", "unit_price"}
+		question := "show customer_name Globex cost_rate sla_pct region quarter status unit_price order_id for 2025-Q3"
+		got := prioritizeLookupTokens(header, tableqa.Tokens(question), 8)
+		for _, want := range []string{"2025-q3", "globex"} {
+			if !hasToken(got, want) {
+				t.Fatalf("expected %q retained in top-8 tokens, got %v", want, got)
+			}
+		}
+	})
+
+	t.Run("Bilingual Globex query retains Globex and hyphenated identifiers", func(t *testing.T) {
+		header := []string{"customer_name", "region", "quarter", "cost_rate", "sla_pct"}
+		question := "请查询 2025-Q3 季度 Globex 在 CN-East 的 customer_name cost_rate 和 sla_pct 明细"
+		got := prioritizeLookupTokens(header, tableqa.Tokens(question), 8)
+		for _, want := range []string{"2025-q3", "cn-east", "globex"} {
+			if !hasToken(got, want) {
+				t.Fatalf("expected %q retained in top-8 tokens, got %v", want, got)
+			}
+		}
+	})
+
+	t.Run("2-char non-segment tokens are not misclassified as headers", func(t *testing.T) {
+		header := []string{"region", "status", "customer_name"}
+		// "on" is a substring of "region" and "us" is a substring of "status",
+		// but neither is an exact header or underscore/word segment.
+		tokens := []string{"region", "status", "customer_name", "on", "us"}
+		got := prioritizeLookupTokens(header, tokens, 2)
+		if len(got) != 2 || !hasToken(got, "on") || !hasToken(got, "us") {
+			t.Fatalf("expected non-header tokens [on us] to outrank headers, got %v", got)
+		}
+	})
+}
+
+func TestLookupColumnarSmallTableBilingualFallback(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	// Small 3-row English CSV (RowCount <= default limit 20).
+	seedColumnarAsset(t, db, "asset-small-en", "Metrics", []string{"region", "quarter", "revenue_usd"}, 3)
+	// Large 300-row English CSV (RowCount > default limit 20) must NOT trigger small-table dump.
+	seedColumnarAsset(t, db, "asset-large-en", "MetricsLarge", []string{"region", "quarter", "revenue_usd"}, 300)
+
+	reader := &bilingualSmallTableReader{}
+	service.SetTablehouse(reader)
+	ctx := context.Background()
+
+	smallRes, err := service.AskTable(ctx, ownerPrincipal(), "kb-a", TableAskInput{
+		Question: "各区域本季度营收明细在哪里",
+		AssetID:  "asset-small-en",
+	})
+	if err != nil {
+		t.Fatalf("small bilingual AskTable: %v", err)
+	}
+	if len(smallRes.Rows) != 3 || smallRes.MatchedRows != 3 {
+		t.Fatalf("expected small-table fallback to return all 3 rows, got rows=%d matched=%d notes=%v", len(smallRes.Rows), smallRes.MatchedRows, smallRes.Notes)
+	}
+	if smallRes.Rows[0].Cells["region"] != "APAC-SG" || smallRes.Rows[1].Cells["region"] != "EU-Central" {
+		t.Fatalf("unexpected fallback rows: %+v", smallRes.Rows)
+	}
+	joinedNotes := strings.Join(smallRes.Notes, " | ")
+	if !strings.Contains(joinedNotes, "small table") {
+		t.Fatalf("expected clear small-table fallback note, got %v", smallRes.Notes)
+	}
+
+	largeRes, err := service.AskTable(ctx, ownerPrincipal(), "kb-a", TableAskInput{
+		Question: "各区域本季度营收明细在哪里",
+		AssetID:  "asset-large-en",
+	})
+	if err != nil {
+		t.Fatalf("large bilingual AskTable: %v", err)
+	}
+	if len(largeRes.Rows) != 0 || largeRes.MatchedRows != 0 {
+		t.Fatalf("large table must not trigger small-table full dump, got rows=%d matched=%d", len(largeRes.Rows), largeRes.MatchedRows)
+	}
+}
+
+type emptyPlainTableReader struct {
+	calls []string
+}
+
+func (f *emptyPlainTableReader) QueryTable(context.Context, TableMaterializeTarget, string, ColumnarTableQuery) (ColumnarTableResult, error) {
+	return ColumnarTableResult{}, nil
+}
+
+func (f *emptyPlainTableReader) RunTableSQL(_ context.Context, _ TableMaterializeTarget, _ string, query ColumnarSQLQuery) (ColumnarSQLResult, error) {
+	f.calls = append(f.calls, query.SQL)
+	upper := strings.ToUpper(query.SQL)
+	if strings.Contains(upper, "COUNT(*)") {
+		return ColumnarSQLResult{
+			Columns:      []TableSQLColumn{{Name: "value", Type: "BIGINT"}},
+			Rows:         [][]any{{float64(0)}},
+			RowCount:     1,
+			ReturnedRows: 1,
+		}, nil
+	}
+	return ColumnarSQLResult{
+		Columns: []TableSQLColumn{
+			{Name: "region", Type: "VARCHAR"},
+			{Name: "quarter", Type: "VARCHAR"},
+			{Name: "revenue_usd", Type: "DOUBLE"},
+			{Name: "__row_number", Type: "BIGINT"},
+		},
+		Rows:         nil,
+		RowCount:     0,
+		ReturnedRows: 0,
+	}, nil
+}
+
+func TestLookupColumnarLargeSampledParquetAndPlainSourceReuse(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+
+	// 1. Sampled 50,000-row Parquet table (RowCount=10 sample, TotalRows=50000) MUST NOT trigger small-table fallback.
+	seedColumnarAsset(t, db, "asset-sampled-50k", "Sampled50K", []string{"region", "quarter", "revenue_usd"}, 10)
+	if err := db.Table("table_assets").Where("id = ?", "asset-sampled-50k").Updates(map[string]any{
+		"total_rows":        50000,
+		"materialized_rows": 50000,
+		"truncated":         false,
+	}).Error; err != nil {
+		t.Fatalf("update sampled asset: %v", err)
+	}
+
+	// 2. Truncated small asset (RowCount=5, TotalRows=5, Truncated=true) MUST NOT trigger small-table fallback.
+	seedColumnarAsset(t, db, "asset-truncated", "TruncatedSmall", []string{"region", "quarter", "revenue_usd"}, 5)
+	if err := db.Table("table_assets").Where("id = ?", "asset-truncated").Updates(map[string]any{
+		"total_rows":        5,
+		"materialized_rows": 5,
+		"truncated":         true,
+	}).Error; err != nil {
+		t.Fatalf("update truncated asset: %v", err)
+	}
+
+	// 3. Large materialized rows only (RowCount=5, TotalRows=0, MaterializedRows=10000) MUST NOT trigger fallback.
+	seedColumnarAsset(t, db, "asset-mat-large", "MatLarge", []string{"region", "quarter", "revenue_usd"}, 5)
+	if err := db.Table("table_assets").Where("id = ?", "asset-mat-large").Updates(map[string]any{
+		"total_rows":        0,
+		"materialized_rows": 10000,
+		"truncated":         false,
+	}).Error; err != nil {
+		t.Fatalf("update materialized-large asset: %v", err)
+	}
+
+	reader := &bilingualSmallTableReader{}
+	service.SetTablehouse(reader)
+
+	for _, assetID := range []string{"asset-sampled-50k", "asset-truncated", "asset-mat-large"} {
+		reader.calls = nil
+		res, err := service.AskTable(ctx, ownerPrincipal(), "kb-a", TableAskInput{
+			Question: "各区域本季度营收明细在哪里",
+			AssetID:  assetID,
+		})
+		if err != nil {
+			t.Fatalf("AskTable(%s): %v", assetID, err)
+		}
+		if len(res.Rows) != 0 || res.MatchedRows != 0 {
+			t.Fatalf("%s must not trigger small-table fallback, got rows=%d matched=%d notes=%v", assetID, len(res.Rows), res.MatchedRows, res.Notes)
+		}
+		// Only keyword lookup + count (2 calls), no 3rd fallback sample query.
+		if len(reader.calls) != 2 {
+			t.Fatalf("%s expected 2 calls without fallback round-trip, got %d: %v", assetID, len(reader.calls), reader.calls)
+		}
+	}
+
+	// 4. Genuine small table with SourceTable == "t" (no keyword tokens, e.g. single-char question)
+	//    reuses rows directly WITHOUT a redundant 3rd columnarSampleRows round-trip (both non-empty and empty).
+	seedColumnarAsset(t, db, "asset-small-plain", "SmallPlain", []string{"region", "quarter", "revenue_usd"}, 3)
+	reader.calls = nil
+	resNonEmpty, err := service.AskTable(ctx, ownerPrincipal(), "kb-a", TableAskInput{
+		Question: "?",
+		AssetID:  "asset-small-plain",
+	})
+	if err != nil {
+		t.Fatalf("AskTable plain non-empty: %v", err)
+	}
+	if len(resNonEmpty.Rows) != 3 || resNonEmpty.MatchedRows != 3 {
+		t.Fatalf("expected 3 reused rows, got %d (matched=%d)", len(resNonEmpty.Rows), resNonEmpty.MatchedRows)
+	}
+	if len(reader.calls) != 2 {
+		t.Fatalf("plain SourceTable==t non-empty must issue exactly 2 calls (lookup + count), got %d: %v", len(reader.calls), reader.calls)
+	}
+
+	emptyReader := &emptyPlainTableReader{}
+	service.SetTablehouse(emptyReader)
+	resEmpty, err := service.AskTable(ctx, ownerPrincipal(), "kb-a", TableAskInput{
+		Question: "?",
+		AssetID:  "asset-small-plain",
+		Filters:  []TableFilter{{Column: "region", Op: "eq", Value: "NO_SUCH_REGION"}},
+	})
+	if err != nil {
+		t.Fatalf("AskTable plain empty: %v", err)
+	}
+	if len(resEmpty.Rows) != 0 || resEmpty.MatchedRows != 0 {
+		t.Fatalf("expected 0 rows on unmatched filter, got %d", len(resEmpty.Rows))
+	}
+	if len(emptyReader.calls) != 2 {
+		t.Fatalf("plain SourceTable==t empty must NOT issue a redundant 3rd columnarSampleRows round-trip, got %d calls: %v", len(emptyReader.calls), emptyReader.calls)
 	}
 }

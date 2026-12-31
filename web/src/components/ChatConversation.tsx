@@ -124,6 +124,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       mounted.current = false;
       const requestId = activeRequestIdRef.current;
       activeRequestIdRef.current = null;
+      activeBaselineMessageIdRef.current = "";
+      activeHistoryLoadedRef.current = false;
       activeStream.current?.abort();
       activeStream.current = null;
       if (requestId) {
@@ -156,6 +158,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     setStreamError(null);
     setStreamPhase(undefined);
     setCitationDrawer(undefined);
+    setProvenanceMessageId(undefined);
   }, [conversation.id]);
 
   const streamErrorCoveredByHistory = useMemo(() => {
@@ -209,6 +212,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
 
   function stop() {
     const requestId = activeRequestIdRef.current;
+    const baselineMessageId = activeBaselineMessageIdRef.current;
+    const historyLoaded = activeHistoryLoadedRef.current;
     activeRequestIdRef.current = null;
     activeBaselineMessageIdRef.current = "";
     activeHistoryLoadedRef.current = false;
@@ -219,8 +224,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       setStoppedAnswer({
         content: partial.content,
         citations: partial.citations,
-        baselineMessageId: activeBaselineMessageIdRef.current,
-        historyLoaded: activeHistoryLoadedRef.current,
+        baselineMessageId,
+        historyLoaded,
       });
     } else {
       setStoppedAnswer(null);
@@ -350,6 +355,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       if (activeStream.current === controller) {
         activeStream.current = null;
         activeRequestIdRef.current = null;
+        activeBaselineMessageIdRef.current = "";
+        activeHistoryLoadedRef.current = false;
         if (mounted.current) {
           setAsking(false);
           setStreamPhase(undefined);

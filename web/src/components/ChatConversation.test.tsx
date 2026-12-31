@@ -989,4 +989,253 @@ describe("chat citation navigation", () => {
     expect(await screen.findByText("历史回答内容")).toBeInTheDocument();
     expect(screen.getByTestId("message-stopped")).toHaveTextContent("首屏加载中截断的草稿");
   });
+
+  it("deduplicates stopped partial answer after empty loaded history refetches a persisted COMPLETED assistant message", async () => {
+    const encoder = new TextEncoder();
+    const sseFrame = (seq: number, type: string, data: Record<string, unknown>) =>
+      encoder.encode(`id: req-empty-stop:${seq}\nevent: ${type}\ndata: ${JSON.stringify({ event_id: `req-empty-stop:${seq}`, request_id: "req-empty-stop", sequence: seq, type, data })}\n\n`);
+
+    let completedPersisted = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-empty-stop/messages") && init?.method === "POST") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sseFrame(1, "delta", { delta: "首轮截断前草稿" }));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        completedPersisted = true;
+        return new Response(JSON.stringify({ status: "COMPLETED" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/sessions/conv-empty-stop/messages")) {
+        const items = completedPersisted
+          ? [
+            {
+              message: {
+                id: "msg-u-1",
+                conversationId: "conv-empty-stop",
+                role: "user",
+                content: "首轮问题",
+                status: "COMPLETED",
+                createdAt: "2026-12-23T00:00:00Z",
+              },
+              citations: [],
+            },
+            {
+              message: {
+                id: "msg-a-1",
+                conversationId: "conv-empty-stop",
+                role: "assistant",
+                content: "服务端已完成的最终回答",
+                status: "COMPLETED",
+                createdAt: "2026-12-23T00:00:01Z",
+              },
+              citations: [],
+            },
+          ]
+          : [];
+        return new Response(JSON.stringify({ items }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-empty-stop",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Empty History Stop Dedup Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Wait for initial empty history fetch to complete (historyLoaded=true, baselineMessageId="").
+    await screen.findByText("还没有消息，提出第一个问题。");
+    const textarea = screen.getByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "首轮问题" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByText("首轮截断前草稿")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-stop-btn"));
+
+    // Once refetched persisted COMPLETED assistant message renders, stopped bubble must be deduplicated/removed.
+    const persistedBubble = await screen.findByTestId("message-assistant");
+    expect(persistedBubble).toHaveTextContent("服务端已完成的最终回答");
+    await waitFor(() => {
+      expect(screen.queryByTestId("message-stopped")).toBeNull();
+    });
+    expect(screen.getAllByTestId("message-assistant")).toHaveLength(1);
+  });
+
+  it("keeps stopped partial answer on non-empty history until a new COMPLETED assistant message appears after baseline", async () => {
+    const encoder = new TextEncoder();
+    const sseFrame = (seq: number, type: string, data: Record<string, unknown>) =>
+      encoder.encode(`id: req-nonempty-stop:${seq}\nevent: ${type}\ndata: ${JSON.stringify({ event_id: `req-nonempty-stop:${seq}`, request_id: "req-nonempty-stop", sequence: seq, type, data })}\n\n`);
+
+    const baselineItems = [
+      {
+        message: {
+          id: "msg-old-user",
+          conversationId: "conv-nonempty-stop",
+          role: "user",
+          content: "第一轮问题",
+          status: "COMPLETED",
+          createdAt: "2026-12-23T00:00:00Z",
+        },
+        citations: [],
+      },
+      {
+        message: {
+          id: "msg-old",
+          conversationId: "conv-nonempty-stop",
+          role: "assistant",
+          content: "第一轮已落盘回答",
+          status: "COMPLETED",
+          createdAt: "2026-12-23T00:00:01Z",
+        },
+        citations: [],
+      },
+    ];
+    let phase: "baseline" | "cancelled" | "completed" = "baseline";
+    let historyFetches = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-nonempty-stop/messages") && init?.method === "POST") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sseFrame(1, "delta", { delta: "第二轮截断草稿" }));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        phase = "cancelled";
+        return new Response(JSON.stringify({ status: "CANCELLED" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/sessions/conv-nonempty-stop/messages")) {
+        historyFetches += 1;
+        if (phase === "baseline") {
+          return new Response(JSON.stringify({ items: baselineItems }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (phase === "cancelled") {
+          return new Response(JSON.stringify({
+            items: [
+              ...baselineItems,
+              {
+                message: {
+                  id: "msg-turn2-user",
+                  conversationId: "conv-nonempty-stop",
+                  role: "user",
+                  content: "第二轮问题",
+                  status: "COMPLETED",
+                  createdAt: "2026-12-23T00:01:00Z",
+                },
+                citations: [],
+              },
+              {
+                message: {
+                  id: "msg-turn2-cancelled",
+                  conversationId: "conv-nonempty-stop",
+                  role: "assistant",
+                  content: "",
+                  status: "CANCELLED",
+                  errorCode: "cancelled",
+                  createdAt: "2026-12-23T00:01:01Z",
+                },
+                citations: [],
+              },
+            ],
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({
+          items: [
+            ...baselineItems,
+            {
+              message: {
+                id: "msg-turn2-user",
+                conversationId: "conv-nonempty-stop",
+                role: "user",
+                content: "第二轮问题",
+                status: "COMPLETED",
+                createdAt: "2026-12-23T00:01:00Z",
+              },
+              citations: [],
+            },
+            {
+              message: {
+                id: "msg-turn2-completed",
+                conversationId: "conv-nonempty-stop",
+                role: "assistant",
+                content: "第二轮最终持久化回答",
+                status: "COMPLETED",
+                createdAt: "2026-12-23T00:01:02Z",
+              },
+              citations: [],
+            },
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-nonempty-stop",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Non-Empty History Stop Dedup Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Wait for pre-existing assistant message (historyLoaded=true, baselineMessageId="msg-old").
+    expect(await screen.findByText("第一轮已落盘回答")).toBeInTheDocument();
+    const textarea = screen.getByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "第二轮问题" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByText("第二轮截断草稿")).toBeInTheDocument();
+    const fetchesBeforeStop = historyFetches;
+    fireEvent.click(screen.getByTestId("chat-stop-btn"));
+
+    // First refetch after Stop has old history + CANCELLED tombstone -> stopped bubble must stay visible.
+    await waitFor(() => expect(historyFetches).toBeGreaterThan(fetchesBeforeStop));
+    expect(await screen.findByText("第二轮问题")).toBeInTheDocument();
+    expect(screen.getByTestId("message-stopped")).toHaveTextContent("第二轮截断草稿");
+
+    // Once refetch appends a new COMPLETED assistant message after msg-old, stopped bubble clears with zero duplicates.
+    phase = "completed";
+    await client.invalidateQueries({ queryKey: ["conversations", conversation.id, "messages"] });
+    expect(await screen.findByText("第二轮最终持久化回答")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId("message-stopped")).toBeNull();
+    });
+    expect(screen.getAllByTestId("message-assistant")).toHaveLength(2);
+  });
 });

@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/provenance"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
@@ -111,6 +112,7 @@ func writeProvenanceExport(c *gin.Context, exported provenance.ExportResult) {
 	}
 	c.Header("X-Provenance-Signature", exported.Signature)
 	c.Header("X-Provenance-Algorithm", exported.SignAlg)
+	c.Header("X-Provenance-Signature-Version", persistence.ExportSignatureVersion)
 	if exported.SignKID != "" {
 		c.Header("X-Provenance-Key-ID", exported.SignKID)
 	}

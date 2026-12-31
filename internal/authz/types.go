@@ -15,10 +15,12 @@ type Principal struct {
 	CredentialType string `json:"credentialType,omitempty"`
 	CredentialID   string `json:"credentialId,omitempty"`
 	// AuthSource is "external" (OIDC/LDAP/SCIM/dev) or "local" (B25 break-glass
-	// local bootstrap admin). MustChangePassword gates protected routes until
-	// the initial break-glass password has been rotated.
+	// local bootstrap admin). MustChangePassword and MFASetupRequired gate
+	// protected routes until initial password rotation / MFA enrollment finish.
 	AuthSource         string `json:"authSource,omitempty"`
 	MustChangePassword bool   `json:"mustChangePassword,omitempty"`
+	MFAEnabled         bool   `json:"mfaEnabled,omitempty"`
+	MFASetupRequired   bool   `json:"mfaSetupRequired,omitempty"`
 	// APIKeyKnowledgeBaseIDs is the key's own scope. Empty means "all knowledge
 	// bases the subject can read"; the role scope is still applied.
 	APIKeyKnowledgeBaseIDs []string `json:"-"`

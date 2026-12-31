@@ -13,6 +13,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -24,17 +25,18 @@ import (
 )
 
 type Service struct {
-	db            *gorm.DB
-	authz         *authz.Service
-	projection    ProjectionLifecycle
-	embedding     EmbeddingBinding
-	catalog       ModelCatalog
-	tenantParams  TenantParamsResolver
-	quality       QualityGate
-	presets       PresetCatalog
-	uploads       UploadAborter
-	legalHold     LegalHoldChecker
-	searchCleaner SearchIndexCleaner
+	db                  *gorm.DB
+	authz               *authz.Service
+	projection          ProjectionLifecycle
+	embedding           EmbeddingBinding
+	catalog             ModelCatalog
+	tenantParams        TenantParamsResolver
+	deploymentRetrieval configschema.Tier
+	quality             QualityGate
+	presets             PresetCatalog
+	uploads             UploadAborter
+	legalHold           LegalHoldChecker
+	searchCleaner       SearchIndexCleaner
 }
 
 // SearchIndexCleaner removes derived external search records (chunks and
@@ -87,6 +89,14 @@ func (s *Service) SetQualityGate(gate QualityGate) { s.quality = gate }
 // Nil keeps the deployment-plus-knowledge-base view used by tests.
 type TenantParamsResolver interface {
 	TenantRetrievalOverride(ctx context.Context, tenantID string) (string, error)
+}
+
+// DeploymentRetrievalTierProvider is an optional extension of
+// TenantParamsResolver (implemented by *tenantconfig.Service) exposing the
+// deployment retrieval tier so save-time quality gate checks resolve effective
+// defaults identically to configpreview.
+type DeploymentRetrievalTierProvider interface {
+	DeploymentRetrievalTier() configschema.Tier
 }
 
 // ModelCatalog is the deployment and tenant model catalog. The knowledge-base
@@ -186,6 +196,22 @@ func (s *Service) SetModelCatalog(catalog ModelCatalog) {
 // service to the configuration store.
 func (s *Service) SetTenantParamsResolver(resolver TenantParamsResolver) {
 	s.tenantParams = resolver
+}
+
+// SetDeploymentRetrievalTier configures the deployment retrieval tier directly
+// when no DeploymentRetrievalTierProvider is attached via SetTenantParamsResolver.
+func (s *Service) SetDeploymentRetrievalTier(tier configschema.Tier) {
+	s.deploymentRetrieval = tier
+}
+
+func (s *Service) deploymentRetrievalTier() configschema.Tier {
+	if len(s.deploymentRetrieval.Values) > 0 || len(s.deploymentRetrieval.Explicit) > 0 {
+		return s.deploymentRetrieval
+	}
+	if provider, ok := s.tenantParams.(DeploymentRetrievalTierProvider); ok {
+		return provider.DeploymentRetrievalTier()
+	}
+	return configschema.Tier{}
 }
 
 func (s *Service) Create(ctx context.Context, principal authz.Principal, input CreateInput) (models.KnowledgeBase, error) {
@@ -569,20 +595,52 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 }
 
 func (s *Service) checkRetrievalQualityGate(ctx context.Context, tenantID, knowledgeBaseID, existingRaw string, next retrieval.ParamsOverride) (bool, error) {
-	if s.quality == nil || next.RerankEnabled == nil || !*next.RerankEnabled {
+	if s.quality == nil {
 		return false, nil
 	}
-	var current retrieval.ParamsOverride
-	if raw, err := retrieval.ParseOverride(existingRaw); err == nil {
-		current = raw
+	tenantRaw := ""
+	if s.tenantParams != nil {
+		raw, err := s.tenantParams.TenantRetrievalOverride(ctx, tenantID)
+		if err != nil {
+			return false, err
+		}
+		tenantRaw = raw
 	}
-	if current.RerankEnabled == nil || !*current.RerankEnabled {
+	tenantValues, err := rawObject(tenantRaw)
+	if err != nil {
+		return false, err
+	}
+	existingValues, err := rawObject(existingRaw)
+	if err != nil {
+		return false, err
+	}
+	nextBytes, err := json.Marshal(next)
+	if err != nil {
+		return false, fmt.Errorf("encode next retrieval config: %w", err)
+	}
+	nextValues, err := rawObject(string(nextBytes))
+	if err != nil {
+		return false, err
+	}
+	deployment := s.deploymentRetrievalTier()
+	beforeEffective := effectiveRerankEnabled(deployment, tenantValues, existingValues)
+	afterEffective := effectiveRerankEnabled(deployment, tenantValues, nextValues)
+	if !beforeEffective && afterEffective {
 		if err := s.quality.RequireRecentEval(ctx, tenantID, knowledgeBaseID); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
 	return false, nil
+}
+
+func effectiveRerankEnabled(deployment configschema.Tier, tenantValues, kbValues map[string]json.RawMessage) bool {
+	states := configschema.Resolve(configschema.DomainRetrieval, deployment, tenantValues, kbValues, nil)
+	var enabled bool
+	if state, ok := states["rerank_enabled"]; ok {
+		_ = json.Unmarshal(state.Value, &enabled)
+	}
+	return enabled
 }
 
 // refreshProjection invalidates derived pages and graph snapshots after an

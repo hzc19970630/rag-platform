@@ -1,6 +1,7 @@
 package tenantdb
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -43,8 +44,8 @@ func InstallTenantScopeCallbacks(db *gorm.DB) {
 		return
 	}
 	db.Callback().Query().Before("gorm:query").Register("tenant:scope", injectTenantQuery)
-	db.Callback().Update().Before("gorm:update").Register("tenant:scope", injectTenantWrite)
-	db.Callback().Delete().Before("gorm:delete").Register("tenant:scope", injectTenantWrite)
+	db.Callback().Update().After("gorm:setup_reflect_value").Before("gorm:update").Register("tenant:scope", injectTenantUpdate)
+	db.Callback().Delete().Before("gorm:delete").Register("tenant:scope", injectTenantDelete)
 	db.Callback().Create().Before("gorm:create").Register("tenant:scope", injectTenantCreate)
 }
 
@@ -56,8 +57,173 @@ func injectTenantQuery(tx *gorm.DB) {
 	addTenantPredicate(tx, table, tenant)
 }
 
-func injectTenantWrite(tx *gorm.DB) {
-	injectTenantQuery(tx)
+func injectTenantUpdate(tx *gorm.DB) {
+	injectTenantWrite(tx, hasUpdatePrimaryKeyCondition)
+}
+
+func injectTenantDelete(tx *gorm.DB) {
+	injectTenantWrite(tx, hasDeletePrimaryKeyCondition)
+}
+
+func injectTenantWrite(tx *gorm.DB, hasPK func(*gorm.Statement) bool) {
+	if tx == nil || tx.Error != nil {
+		return
+	}
+	tenant, table, ok := scopeTarget(tx)
+	if !ok || hasTenantPredicate(tx.Statement, table, tenant) {
+		return
+	}
+	// Preserve GORM's ErrMissingWhereClause safeguard: injecting tenant_id = ?
+	// before gorm:update / gorm:delete would otherwise make an unscoped write
+	// look like it has a WHERE clause and mutate every row of the tenant.
+	if !tx.AllowGlobalUpdate && !hasExistingWhereClause(tx.Statement) && !hasPK(tx.Statement) {
+		_ = tx.AddError(gorm.ErrMissingWhereClause)
+		return
+	}
+	addTenantPredicate(tx, table, tenant)
+}
+
+func hasExistingWhereClause(stmt *gorm.Statement) bool {
+	if stmt == nil {
+		return false
+	}
+	where, ok := stmt.Clauses["WHERE"]
+	if !ok || where.Expression == nil {
+		return false
+	}
+	if exprs, isWhere := unwrapWhereExprs(where.Expression); isWhere {
+		return whereExprsNonEmpty(exprs)
+	}
+	rv := reflect.ValueOf(where.Expression)
+	if rv.Kind() == reflect.Ptr && rv.IsNil() {
+		return false
+	}
+	return true
+}
+
+func whereExprsNonEmpty(exprs []clause.Expression) bool {
+	for _, expr := range exprs {
+		if expr == nil {
+			continue
+		}
+		switch typed := expr.(type) {
+		case clause.Where:
+			if whereExprsNonEmpty(typed.Exprs) {
+				return true
+			}
+		case *clause.Where:
+			if typed != nil && whereExprsNonEmpty(typed.Exprs) {
+				return true
+			}
+		case clause.AndConditions:
+			if whereExprsNonEmpty(typed.Exprs) {
+				return true
+			}
+		case *clause.AndConditions:
+			if typed != nil && whereExprsNonEmpty(typed.Exprs) {
+				return true
+			}
+		case clause.OrConditions:
+			if whereExprsNonEmpty(typed.Exprs) {
+				return true
+			}
+		case *clause.OrConditions:
+			if typed != nil && whereExprsNonEmpty(typed.Exprs) {
+				return true
+			}
+		default:
+			rv := reflect.ValueOf(expr)
+			if rv.Kind() == reflect.Ptr && rv.IsNil() {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// hasUpdatePrimaryKeyCondition mirrors GORM v1.31.2 callbacks/update.go after
+// gorm:setup_reflect_value has populated Statement.ReflectValue. It inspects
+// ONLY Statement.ReflectValue and never falls back to Statement.Dest or
+// Statement.Model separately (for example, Model((*T)(nil)).Select(...).Updates(&T{ID:...})
+// leaves ReflectValue invalid and emits an UPDATE without a PK WHERE clause).
+func hasUpdatePrimaryKeyCondition(stmt *gorm.Statement) bool {
+	if stmt == nil || stmt.Schema == nil || len(stmt.Schema.PrimaryFields) == 0 {
+		return false
+	}
+	ctx := stmt.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return stmt.ReflectValue.IsValid() && valueHasPrimaryKey(ctx, stmt.Schema, stmt.ReflectValue)
+}
+
+// hasDeletePrimaryKeyCondition mirrors GORM v1.31.2 callbacks/delete.go:
+// Delete extracts primary keys from Statement.ReflectValue, and only falls back
+// to Statement.Model when Statement.ReflectValue.CanAddr() && Dest != Model.
+func hasDeletePrimaryKeyCondition(stmt *gorm.Statement) bool {
+	if stmt == nil || stmt.Schema == nil || len(stmt.Schema.PrimaryFields) == 0 {
+		return false
+	}
+	ctx := stmt.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stmt.ReflectValue.IsValid() && valueHasPrimaryKey(ctx, stmt.Schema, stmt.ReflectValue) {
+		return true
+	}
+	if stmt.ReflectValue.IsValid() && stmt.ReflectValue.CanAddr() && stmt.Dest != stmt.Model && stmt.Model != nil {
+		return valueHasPrimaryKey(ctx, stmt.Schema, reflect.ValueOf(stmt.Model))
+	}
+	return false
+}
+
+func valueHasPrimaryKey(ctx context.Context, sch *schema.Schema, rv reflect.Value) bool {
+	if !rv.IsValid() || sch == nil || sch.ModelType == nil || len(sch.PrimaryFields) == 0 {
+		return false
+	}
+	for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			return false
+		}
+		rv = rv.Elem()
+	}
+	switch rv.Kind() {
+	case reflect.Struct:
+		return structHasPrimaryKey(ctx, sch, rv)
+	case reflect.Slice, reflect.Array:
+		n := rv.Len()
+		if n == 0 {
+			return false
+		}
+		for i := 0; i < n; i++ {
+			elem := rv.Index(i)
+			for elem.Kind() == reflect.Ptr || elem.Kind() == reflect.Interface {
+				if elem.IsNil() {
+					return false
+				}
+				elem = elem.Elem()
+			}
+			if elem.Kind() != reflect.Struct || !structHasPrimaryKey(ctx, sch, elem) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func structHasPrimaryKey(ctx context.Context, sch *schema.Schema, rv reflect.Value) bool {
+	if rv.Type() != sch.ModelType {
+		return false
+	}
+	for _, field := range sch.PrimaryFields {
+		if _, isZero := field.ValueOf(ctx, rv); !isZero {
+			return true
+		}
+	}
+	return false
 }
 
 func injectTenantCreate(tx *gorm.DB) {

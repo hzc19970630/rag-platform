@@ -205,6 +205,7 @@ type fakePGRecorder struct {
 	commits                int
 	rollbacks              int
 	setConfigs             int
+	txOpts                 []driver.TxOptions
 	failExecPattern        string
 	failCommit             bool
 	transientBeginErrs     []error
@@ -216,6 +217,7 @@ func (r *fakePGRecorder) reset() {
 	r.commits = 0
 	r.rollbacks = 0
 	r.setConfigs = 0
+	r.txOpts = nil
 	r.failExecPattern = ""
 	r.failCommit = false
 	r.transientBeginErrs = nil
@@ -265,13 +267,14 @@ func (c *fakePGConn) Begin() (driver.Tx, error) {
 	c.rec.begins++
 	return &fakePGTx{rec: c.rec}, nil
 }
-func (c *fakePGConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+func (c *fakePGConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	if len(c.rec.transientBeginErrs) > 0 {
 		err := c.rec.transientBeginErrs[0]
 		c.rec.transientBeginErrs = c.rec.transientBeginErrs[1:]
 		return nil, err
 	}
 	c.rec.begins++
+	c.rec.txOpts = append(c.rec.txOpts, opts)
 	return &fakePGTx{rec: c.rec}, nil
 }
 func (c *fakePGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
@@ -755,4 +758,227 @@ func TestScopedRejectsNestedCrossTenantPoisoning(t *testing.T) {
 	if rec.setConfigs != 1 {
 		t.Fatalf("cross-tenant Find inside bound tx must not call set_config, got %d", rec.setConfigs)
 	}
+}
+
+func TestInReadOnlySnapshotTxIsolationRetryAndFallbacks(t *testing.T) {
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	t.Run("Postgres opens repeatable-read read-only tx with single set_config and stale-conn retry", func(t *testing.T) {
+		if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+			t.Fatalf("configure enforce mode: %v", err)
+		}
+		rec := &fakePGRecorder{
+			transientBeginErrs:     []error{errors.New("connection reset by peer")},
+			transientSetConfigErrs: []error{io.EOF},
+		}
+		db := openFakePostgresDB(t, rec)
+		InstallOperationTxCallbacks(db)
+
+		err := InReadOnlySnapshotTx(context.Background(), db, "tenant-snap", func(tx *gorm.DB) error {
+			if TxTenantFrom(tx.Statement.Context) != "tenant-snap" {
+				t.Fatalf("TxTenantFrom = %q, want tenant-snap", TxTenantFrom(tx.Statement.Context))
+			}
+			var rows []scopedRow
+			if err := MustScoped(tx, "tenant-snap").Find(&rows).Error; err != nil {
+				return err
+			}
+			return MustScoped(tx, "tenant-snap").Find(&rows).Error
+		})
+		if err != nil {
+			t.Fatalf("InReadOnlySnapshotTx: %v", err)
+		}
+		if rec.begins != 2 || rec.rollbacks != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+			t.Fatalf("unexpected snapshot tx counters: %+v", rec)
+		}
+		if len(rec.txOpts) != 2 {
+			t.Fatalf("expected 2 BeginTx option records, got %d", len(rec.txOpts))
+		}
+		lastOpt := rec.txOpts[len(rec.txOpts)-1]
+		if lastOpt.Isolation != driver.IsolationLevel(sql.LevelRepeatableRead) || !lastOpt.ReadOnly {
+			t.Fatalf("BeginTx opts = %+v, want RepeatableRead + ReadOnly", lastOpt)
+		}
+	})
+
+	t.Run("WithTenant context issues exactly one set_config under operation callbacks", func(t *testing.T) {
+		if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+			t.Fatalf("configure enforce mode: %v", err)
+		}
+		rec := &fakePGRecorder{}
+		db := openFakePostgresDB(t, rec)
+		InstallOperationTxCallbacks(db)
+
+		ctx := WithTenant(context.Background(), "tenant-snap")
+		if err := InReadOnlySnapshotTx(ctx, db, "tenant-snap", func(tx *gorm.DB) error {
+			var rows []scopedRow
+			return MustScoped(tx, "tenant-snap").Find(&rows).Error
+		}); err != nil {
+			t.Fatalf("InReadOnlySnapshotTx with WithTenant ctx: %v", err)
+		}
+		if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+			t.Fatalf("InReadOnlySnapshotTx with WithTenant ctx counters = %+v, want begins=1 commits=1 setConfigs=1", rec)
+		}
+
+		rec.reset()
+		if err := InTx(ctx, db, "tenant-snap", func(tx *gorm.DB) error {
+			var rows []scopedRow
+			return MustScoped(tx, "tenant-snap").Find(&rows).Error
+		}); err != nil {
+			t.Fatalf("InTx with WithTenant ctx: %v", err)
+		}
+		if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+			t.Fatalf("InTx with WithTenant ctx counters = %+v, want begins=1 commits=1 setConfigs=1", rec)
+		}
+
+		rec.reset()
+		reqCtx, finish, err := BeginRequestTx(ctx, db, "tenant-snap")
+		if err != nil {
+			t.Fatalf("BeginRequestTx with WithTenant ctx: %v", err)
+		}
+		var rows []scopedRow
+		if err := MustScoped(db.WithContext(reqCtx), "tenant-snap").Find(&rows).Error; err != nil {
+			finish(err)
+			t.Fatalf("request tx query: %v", err)
+		}
+		finish(nil)
+		if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+			t.Fatalf("BeginRequestTx with WithTenant ctx counters = %+v, want begins=1 commits=1 setConfigs=1", rec)
+		}
+
+		// Nested InTx on an already-open raw db.Transaction with WithTenant ctx also issues exactly one set_config.
+		rec.reset()
+		if err := db.Transaction(func(rawTx *gorm.DB) error {
+			return InTx(ctx, rawTx, "tenant-snap", func(tx *gorm.DB) error {
+				var rows []scopedRow
+				return MustScoped(tx, "tenant-snap").Find(&rows).Error
+			})
+		}); err != nil {
+			t.Fatalf("nested raw db.Transaction InTx with WithTenant ctx: %v", err)
+		}
+		if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+			t.Fatalf("nested raw tx InTx counters = %+v, want begins=1 commits=1 setConfigs=1", rec)
+		}
+	})
+
+	t.Run("Shadow and Off modes still use repeatable-read read-only on Postgres", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode           RLSMode
+			wantSetConfigs int
+		}{
+			{mode: RLSModeShadow, wantSetConfigs: 1},
+			{mode: RLSModeOff, wantSetConfigs: 0},
+		} {
+			if err := ConfigureRLSMode(string(tc.mode)); err != nil {
+				t.Fatalf("configure mode %s: %v", tc.mode, err)
+			}
+			rec := &fakePGRecorder{}
+			db := openFakePostgresDB(t, rec)
+			if err := InReadOnlySnapshotTx(context.Background(), db, "tenant-snap", func(tx *gorm.DB) error {
+				var rows []scopedRow
+				return tx.Find(&rows).Error
+			}); err != nil {
+				t.Fatalf("mode %s snapshot tx: %v", tc.mode, err)
+			}
+			if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != tc.wantSetConfigs {
+				t.Fatalf("mode %s counters = %+v, want setConfigs=%d", tc.mode, rec, tc.wantSetConfigs)
+			}
+			if len(rec.txOpts) != 1 || rec.txOpts[0].Isolation != driver.IsolationLevel(sql.LevelRepeatableRead) || !rec.txOpts[0].ReadOnly {
+				t.Fatalf("mode %s opts = %+v, want RepeatableRead+ReadOnly", tc.mode, rec.txOpts)
+			}
+		}
+	})
+
+	t.Run("error and panic roll back snapshot tx cleanly and empty tenant fails closed", func(t *testing.T) {
+		if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+			t.Fatalf("configure enforce mode: %v", err)
+		}
+		rec := &fakePGRecorder{}
+		db := openFakePostgresDB(t, rec)
+
+		if err := InReadOnlySnapshotTx(context.Background(), db, "  ", func(*gorm.DB) error { return nil }); !errors.Is(err, ErrTenantRequired) {
+			t.Fatalf("empty tenant error = %v, want ErrTenantRequired", err)
+		}
+		if err := InReadOnlySnapshotTx(context.Background(), nil, "tenant-a", func(*gorm.DB) error { return nil }); err == nil {
+			t.Fatal("nil db must return error")
+		}
+
+		boom := errors.New("snapshot failure")
+		if err := InReadOnlySnapshotTx(context.Background(), db, "tenant-a", func(*gorm.DB) error { return boom }); !errors.Is(err, boom) {
+			t.Fatalf("error = %v, want %v", err, boom)
+		}
+		if rec.rollbacks != 1 || rec.commits != 0 {
+			t.Fatalf("failed snapshot tx must roll back: %+v", rec)
+		}
+
+		rec.reset()
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			_ = InReadOnlySnapshotTx(context.Background(), db, "tenant-a", func(*gorm.DB) error {
+				panic("snapshot panic")
+			})
+		}()
+		if !panicked || rec.rollbacks != 1 || rec.commits != 0 {
+			t.Fatalf("panic rollback failed: panicked=%v rec=%+v", panicked, rec)
+		}
+	})
+
+	t.Run("falls back to InTx when nested, inside request tx, or on SQLite", func(t *testing.T) {
+		if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+			t.Fatalf("configure enforce mode: %v", err)
+		}
+		rec := &fakePGRecorder{}
+		db := openFakePostgresDB(t, rec)
+
+		// Inside request tx -> reuses request tx without opening a second transaction.
+		reqCtx, finish, err := BeginRequestTx(context.Background(), db, "tenant-a")
+		if err != nil {
+			t.Fatalf("BeginRequestTx: %v", err)
+		}
+		if err := InReadOnlySnapshotTx(reqCtx, db, "tenant-a", func(tx *gorm.DB) error {
+			var rows []scopedRow
+			return tx.Find(&rows).Error
+		}); err != nil {
+			t.Fatalf("nested request-tx snapshot: %v", err)
+		}
+		if rec.begins != 1 {
+			t.Fatalf("expected request tx reuse (begins=1), got %d", rec.begins)
+		}
+		if err := InReadOnlySnapshotTx(reqCtx, db, "tenant-b", func(*gorm.DB) error { return nil }); !errors.Is(err, ErrTenantScopeMismatch) {
+			t.Fatalf("cross-tenant request-tx snapshot = %v, want ErrTenantScopeMismatch", err)
+		}
+		finish(nil)
+
+		// Nested inside InTx -> delegates to InTx without opening a top-level RepeatableRead tx.
+		rec.reset()
+		if err := InTx(context.Background(), db, "tenant-a", func(tx *gorm.DB) error {
+			return InReadOnlySnapshotTx(tx.Statement.Context, tx, "tenant-a", func(inner *gorm.DB) error {
+				var rows []scopedRow
+				return inner.Find(&rows).Error
+			})
+		}); err != nil {
+			t.Fatalf("nested InTx snapshot: %v", err)
+		}
+		if rec.begins != 1 || rec.commits != 1 {
+			t.Fatalf("nested snapshot should reuse outer tx: %+v", rec)
+		}
+
+		// SQLite falls back cleanly to InTx.
+		sqliteDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		if err := sqliteDB.AutoMigrate(&scopedRow{}); err != nil {
+			t.Fatalf("migrate sqlite: %v", err)
+		}
+		if err := InReadOnlySnapshotTx(context.Background(), sqliteDB, "tenant-a", func(tx *gorm.DB) error {
+			var count int64
+			return tx.Model(&scopedRow{}).Count(&count).Error
+		}); err != nil {
+			t.Fatalf("sqlite snapshot fallback failed: %v", err)
+		}
+	})
 }

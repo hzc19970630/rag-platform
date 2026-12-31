@@ -24,7 +24,7 @@ psql() {
 run_embedctl() {
   local command="$1"
   shift
-  "${compose[@]}" run --rm --no-deps "$@" --entrypoint /usr/local/bin/embedctl api "$command"
+  "${compose[@]}" run --rm --no-deps "$@" --entrypoint /usr/local/bin/embedctl migrate "$command"
 }
 
 request() {

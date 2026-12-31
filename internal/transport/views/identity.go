@@ -36,6 +36,8 @@ func Principal(principal authz.Principal) httpapi.PrincipalView {
 		AllowedMCPTools:    cloneStrings(principal.APIKeyAllowedMCPTools),
 		AuthSource:         principal.AuthSource,
 		MustChangePassword: principal.MustChangePassword,
+		MFAEnabled:         principal.MFAEnabled,
+		MFASetupRequired:   principal.MFASetupRequired,
 	}
 }
 
@@ -84,10 +86,55 @@ func AuthConfig(oidcEnabled bool, oidcIssuer string, ldapEnabled bool, scimEnabl
 
 func DevLogin(result identity.SessionResult) httpapi.DevLoginResponse {
 	return httpapi.DevLoginResponse{
-		Token:     result.Token,
-		ExpiresAt: result.ExpiresAt,
-		User:      User(result.User),
-		Principal: Principal(result.Principal),
+		Token:                 result.Token,
+		ExpiresAt:             result.ExpiresAt,
+		User:                  User(result.User),
+		Principal:             Principal(result.Principal),
+		MFARequired:           result.MFARequired,
+		MFAChallengeToken:     result.MFAChallengeToken,
+		MFAChallengeExpiresAt: result.MFAChallengeExpiresAt,
+	}
+}
+
+func MFAStatus(view identity.MFAStatusView) httpapi.MFAStatusResponse {
+	return httpapi.MFAStatusResponse{
+		Enabled:                view.Enabled,
+		EnrolledAt:             view.EnrolledAt,
+		RecoveryCodesRemaining: view.RecoveryCodesRemaining,
+		Required:               view.Required,
+	}
+}
+
+func MFASetup(view identity.MFASetupView) httpapi.MFASetupResponse {
+	return httpapi.MFASetupResponse{
+		Secret:      view.Secret,
+		OtpauthURI:  view.OtpauthURI,
+		Issuer:      view.Issuer,
+		AccountName: view.AccountName,
+	}
+}
+
+func MFAConfirm(view identity.MFAConfirmView) httpapi.MFAConfirmResponse {
+	codes := cloneStrings(view.RecoveryCodes)
+	if codes == nil {
+		codes = []string{}
+	}
+	return httpapi.MFAConfirmResponse{
+		Enabled:                view.Enabled,
+		EnrolledAt:             view.EnrolledAt,
+		RecoveryCodes:          codes,
+		RecoveryCodesRemaining: view.RecoveryCodesRemaining,
+	}
+}
+
+func MFARecoveryCodes(view identity.MFARecoveryCodesView) httpapi.MFARecoveryCodesResponse {
+	codes := cloneStrings(view.RecoveryCodes)
+	if codes == nil {
+		codes = []string{}
+	}
+	return httpapi.MFARecoveryCodesResponse{
+		RecoveryCodes:          codes,
+		RecoveryCodesRemaining: view.RecoveryCodesRemaining,
 	}
 }
 

@@ -108,7 +108,9 @@ Use `scripts/b7a_corpus_benchmark.py` (zero external dependencies; Python 3 stdl
 
 ### 5.1 Verify Harness Offline (Zero API Keys / Zero Stack)
 ```bash
-# 1. Run built-in unit tests (CER, CJK/Latin token F1, table cell F1, p50/p95, live mock-HTTP)
+# 1. Run built-in unit tests (CER, CJK/Latin token F1, table cell/structure F1,
+#    pure-Python Zhang-Shasha TEDS/TEDS-Struct, real binary corpus manifest checks,
+#    p50/p95, local-docreader stub, and live mock-HTTP)
 python3 scripts/b7a_corpus_benchmark.py --self-test
 
 # 2. Run deterministic offline dry-run across all 5 profiles and emit JSON + Markdown reports
@@ -117,8 +119,29 @@ python3 scripts/b7a_corpus_benchmark.py \
   --out /tmp/b7a3-dry-run
 ```
 
-### 5.2 Prepare a Real Corpus Manifest (`corpus_manifest.json`)
-Store de-identified scanned PDFs/images and their human-verified ground truth locally (never commit customer PHI/financial documents to git):
+### 5.2 Deterministic Real Binary Corpus & Direct `--mode local-docreader`
+The repository includes a compact, deterministic, pure-stdlib real binary corpus under `tests/eval/b7a_corpus/` (`corpus_manifest.json`, reproducible via `python3 tests/eval/b7a_corpus/generate_corpus.py`):
+
+| File | Format | What It Exercises |
+| --- | --- | --- |
+| `digital_financial_report.pdf` | 2-page born-digital PDF (Base-14 Helvetica/Courier) | Multi-page digital text + aligned spaced-column financial & covenant tables (`pdf_parser._try_parse_spaced_table`) |
+| `scanned_invoice_ocr.pdf` | 1-page image-only scanned PDF (zero `/Type1` font / `Tj` text layer) | Full-page PDFium rendering + offline Tesseract 5 OCR on crisp 200 DPI Latin/numeric invoice prose and table |
+| `governance_policy_table.docx` | Real OOXML `.docx` | Headings, body paragraphs, and merged-cell table (`w:gridSpan` + `w:vMerge`) evaluated against spanned HTML ground truth |
+| `regional_ledger.xlsx` | Real OOXML `.xlsx` (2 sheets) | Multi-sheet table extraction (`FinancialSummary` + `SLAMetrics`) exercising multi-table TEDS matching without flattening |
+
+Run real local parsing and offline CPU OCR directly against `services/docreader` (no API server or external API keys required; sets `mode: "local-docreader"` and `is_synthetic_dry_run: false`):
+
+```bash
+# Inside the built docreader container (includes pypdf, pypdfium2, Pillow, Tesseract 5):
+docker run --rm -v "$(pwd)":/src -v /tmp:/out -w /src --entrypoint python docker-compose-docreader:latest \
+  scripts/b7a_corpus_benchmark.py \
+  --mode local-docreader \
+  --corpus-dir tests/eval/b7a_corpus \
+  --out /out/b7a3-local-docreader
+```
+
+### 5.3 Prepare a Custom Corpus Manifest (`corpus_manifest.json`)
+Store de-identified scanned PDFs/images/Office files and their human-verified ground truth locally (never commit customer PHI/financial documents to git). Both snake_case (`ground_truth_text`, `ground_truth_tables`) and camelCase (`expectedText`, `expectedTables` with HTML `<table>` / pipe reference tables for TEDS) are supported:
 
 ```json
 {
@@ -132,15 +155,15 @@ Store de-identified scanned PDFs/images and their human-verified ground truth lo
       "category": "scanned_table_cjk_latin",
       "page_count": 3,
       "ground_truth_text_file": "gt/audit_2026_scan.txt",
-      "ground_truth_tables": [
-        "会计科目", "2026年期末余额(万元)", "货币资金", "128,450.60"
+      "expectedTables": [
+        "<table><thead><tr><th>会计科目</th><th>2026年期末余额(万元)</th></tr></thead><tbody><tr><td>货币资金</td><td>128,450.60</td></tr></tbody></table>"
       ]
     }
   ]
 }
 ```
 
-### 5.3 Benchmark One or Multiple Live Stacks (`--mode live`)
+### 5.4 Benchmark One or Multiple Live Stacks (`--mode live`)
 ```bash
 # Single live endpoint (e.g. dev quickstart or staging stack configured for one profile)
 python3 scripts/b7a_corpus_benchmark.py \
@@ -165,13 +188,16 @@ python3 scripts/b7a_corpus_benchmark.py \
   --out /tmp/b7a3-live-comparison
 ```
 
-### 5.4 Metric Definitions & Suggested Enterprise Go-Live Gates
+### 5.5 Metric Definitions & Suggested Enterprise Go-Live Gates
 
 | Metric | Definition | Suggested Baseline Gate (Adjust per Domain) |
 | --- | --- | --- |
 | `mean_cer` | Whitespace-normalized Levenshtein Character Error Rate across corpus | Finance/Healthcare prose: `<= 0.05` (VLM/Heavy) / `<= 0.12` (CPU-only) |
 | `mean_cjk_latin_token_f1` | Multiset F1 over individual CJK characters + Latin/numeric/decimal tokens | `>= 0.92` (VLM/Heavy) / `>= 0.85` (CPU-only) |
 | `mean_table_cell_f1` | Multiset F1 over normalized cells extracted from pipe/HTML tables (table docs only) | Finance statements / lab panels: `>= 0.85`; route to MinerU/Docling/VLM if `< 0.75` |
-| `latency_p50_ms_per_page` / `latency_p95_ms_per_page` | End-to-end ingestion wall-clock latency divided by document `page_count` | Size worker pool so `p95` meets SLA under peak batch upload |
+| `mean_table_structure_f1` | Positional `(row, col, cell)` and row/column adjacency F1 (penalizes swapped columns/rows even when cell bag matches) | `>= 0.80` for clean digital/unmerged tables |
+| `mean_table_teds` | True PubTabNet structural **TEDS** (`1 - ZhangShashaTED(T_a, T_b) / max(|T_a|, |T_b|)`) over HTML (`colspan`/`rowspan`) & Markdown/pipe table trees with per-table bipartite matching (never flattens multi-table docs) | `>= 0.85` overall; `>= 0.90` on heavy layout parsers (MinerU/Docling/VLM) for merged-header statements |
+| `mean_table_teds_struct` | Structure-only **TEDS-Struct** (zero cell-text substitution cost; isolates HTML/grid topology and `colspan`/`rowspan` fidelity from OCR character typos) | `>= 0.90` (separates layout collapse from character-level OCR noise) |
+| `latency_p50_ms_per_page` / `latency_p95_ms_per_page` | End-to-end ingestion (or local DocReader) wall-clock latency divided by document `page_count` | Size worker pool so `p95` meets SLA under peak batch upload |
 | `failure_rate` | Fraction of documents failing (`FAILED`/`TIMEOUT`) or returning empty text | `<= 0.01` (target `0.00` with `OCR_OFFLINE_MODE=fallback`) |
 | `fallback_rate` | Fraction of documents triggering engine downgrade (e.g. MinerU -> local, VLM -> offline, RapidOCR -> Tesseract) | Monitor trend; sustained `> 0.05` indicates upstream GPU/VLM capacity or timeout issue |

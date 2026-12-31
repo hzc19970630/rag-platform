@@ -22,7 +22,14 @@ tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
 
 $compose config --quiet
-$compose up --build --force-recreate -d
+$compose up --build --force-recreate -d --wait postgres redis minio docreader tablehouse
+$compose run --rm --no-deps --build migrate
+ENV_FILE="$env_file" \
+  RAG_APP_DB_PASSWORD="${RAG_APP_DB_PASSWORD:-change-me-app}" \
+  RAG_MAINTENANCE_DB_PASSWORD="${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}" \
+  ./scripts/m13_setup_rls_roles.sh
+$compose run --rm --no-deps --build seed
+$compose up --build --force-recreate -d --no-deps api worker
 
 ready=0
 for _ in $(seq 1 30); do

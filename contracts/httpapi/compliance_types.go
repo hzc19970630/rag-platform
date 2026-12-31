@@ -309,6 +309,7 @@ type KMSRotationReport struct {
 	KeyID               string    `json:"keyId" oa:"required"`
 	RotatedConnectors   int       `json:"rotatedConnectors" oa:"required"`
 	RotatedProviders    int       `json:"rotatedProviders" oa:"required"`
+	RotatedMFASecrets   int       `json:"rotatedMfaSecrets,omitempty"`
 	SkippedAlreadyFresh int       `json:"skippedAlreadyFresh" oa:"required"`
 	CompletedAt         time.Time `json:"completedAt" oa:"required"`
 }

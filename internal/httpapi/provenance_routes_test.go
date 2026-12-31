@@ -78,17 +78,24 @@ func TestProvenanceRoutesEndToEnd(t *testing.T) {
 	if rec := doReq("/api/v1/provenance/answers/m1"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"messageId":"m1"`) {
 		t.Fatalf("GET answer provenance = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq("/api/v1/provenance/answers/m1/export?format=jsonld"); rec.Code != http.StatusOK || rec.Header().Get("X-Provenance-SHA256") == "" || !strings.Contains(rec.Header().Get("Content-Type"), "application/ld+json") {
+	if rec := doReq("/api/v1/provenance/answers/m1/export?format=jsonld"); rec.Code != http.StatusOK ||
+		rec.Header().Get("X-Provenance-SHA256") == "" ||
+		rec.Header().Get("X-Provenance-Signature-Version") != "v2" ||
+		!strings.Contains(rec.Header().Get("Content-Type"), "application/ld+json") {
 		t.Fatalf("GET export jsonld = %d hdr=%+v", rec.Code, rec.Header())
 	}
-	if rec := doReq("/api/v1/provenance/answers/m1/export?format=turtle"); rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/turtle") {
+	if rec := doReq("/api/v1/provenance/answers/m1/export?format=turtle"); rec.Code != http.StatusOK ||
+		rec.Header().Get("X-Provenance-Signature-Version") != "v2" ||
+		!strings.Contains(rec.Header().Get("Content-Type"), "text/turtle") {
 		t.Fatalf("GET export turtle = %d hdr=%+v", rec.Code, rec.Header())
 	}
 	at := now.Add(time.Minute).Format(time.RFC3339)
 	if rec := doReq("/api/v1/provenance/snapshots?knowledgeBaseId=kb1&at=" + at); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"documentId":"doc1"`) {
 		t.Fatalf("GET snapshot json = %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq("/api/v1/provenance/snapshots?knowledgeBaseId=kb1&at=" + at + "&format=jsonld"); rec.Code != http.StatusOK || rec.Header().Get("X-Provenance-Signature") == "" {
+	if rec := doReq("/api/v1/provenance/snapshots?knowledgeBaseId=kb1&at=" + at + "&format=jsonld"); rec.Code != http.StatusOK ||
+		rec.Header().Get("X-Provenance-Signature") == "" ||
+		rec.Header().Get("X-Provenance-Signature-Version") != "v2" {
 		t.Fatalf("GET snapshot jsonld = %d hdr=%+v", rec.Code, rec.Header())
 	}
 	if rec := doReq("/api/v1/provenance/snapshots?knowledgeBaseId=kb1"); rec.Code != http.StatusBadRequest {

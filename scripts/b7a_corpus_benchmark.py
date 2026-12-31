@@ -12,22 +12,32 @@ tabular, and bilingual CJK/Latin enterprise corpora (finance & healthcare):
     - external_docling
 
   Modes:
-    - --mode dry-run : deterministic offline simulation on built-in synthetic
-                       finance/healthcare fixtures (validates metrics math,
-                       JSON schema, and Markdown reporting without API keys).
-    - --mode live    : benchmarks one or more live rag-platform API endpoints
-                       using either a customer --corpus-manifest JSON or
-                       built-in minimal PDF fixtures.
-    - --self-test    : executes built-in unittest suite covering metrics,
-                       dry-run report validation, and a live mock-HTTP run.
+    - --mode dry-run         : deterministic offline simulation on built-in synthetic
+                               finance/healthcare fixtures (validates metrics math,
+                               JSON schema, and Markdown reporting without API keys).
+    - --mode local-docreader : invokes services/docreader directly on real multi-format
+                               binary corpora (digital PDF, scanned image-only PDF via
+                               local offline OCR, DOCX, XLSX) to measure real CER,
+                               Token F1, Table Cell/Structure F1, TEDS, TEDS-Struct,
+                               and wall-clock ms/page with zero API server required.
+    - --mode live            : benchmarks one or more live rag-platform API endpoints
+                               using either a customer --corpus-manifest JSON or
+                               built-in minimal PDF fixtures.
+    - --self-test            : executes built-in unittest suite covering TEDS, metrics,
+                               manifest/binary validation, dry-run, local-docreader,
+                               and a live mock-HTTP run.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import html
+from html.parser import HTMLParser
 import http.server
+import importlib.util
 import io
 import json
 import math
@@ -38,12 +48,14 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 import zlib
 
 SCHEMA_VERSION = "B7aCorpusBenchmarkReportV1"
@@ -83,9 +95,11 @@ _TOKEN_RE = re.compile(
     r"[A-Za-z0-9]+(?:[.,/_-][A-Za-z0-9]+)*"
 )
 _PIPE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*(?::?-{1,}:?\s*\|?)?\s*$")
+_HTML_TABLE_RE = re.compile(r"<table\b[^>]*>.*?</table>", re.IGNORECASE | re.DOTALL)
 _HTML_ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
 _HTML_CELL_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+DEFAULT_LOCAL_CORPUS_DIR = Path(__file__).resolve().parent.parent / "tests" / "eval" / "b7a_corpus"
 
 
 def normalize_text(text: str) -> str:
@@ -155,7 +169,7 @@ def compute_cjk_latin_token_f1(reference: str, hypothesis: str) -> float:
 
 
 def _normalize_cell(cell: str) -> str:
-    stripped = _HTML_TAG_RE.sub("", cell or "")
+    stripped = html.unescape(_HTML_TAG_RE.sub("", cell or ""))
     collapsed = re.sub(r"\s+", " ", stripped).strip().lower()
     # Remove spaces immediately between digits/punctuation common in OCR outputs.
     collapsed = re.sub(r"(?<=\d)\s+(?=[.,%])", "", collapsed)
@@ -290,6 +304,404 @@ def compute_table_cell_f1(
     else:
         hyp_norm = extract_table_cells(hypothesis_text)
     return compute_multiset_f1(ref_norm, hyp_norm)
+
+
+@dataclass
+class _TableNode:
+    """Ordered labeled node in a canonical HTML/Markdown table tree."""
+
+    tag: str
+    text: str = ""
+    colspan: int = 1
+    rowspan: int = 1
+    children: List["_TableNode"] = field(default_factory=list)
+
+
+def _parse_positive_span(raw: Optional[str]) -> int:
+    if not raw:
+        return 1
+    try:
+        val = int(str(raw).strip())
+        return val if val >= 1 else 1
+    except ValueError:
+        return 1
+
+
+class _HTMLTableTreeParser(HTMLParser):
+    """Stdlib HTMLParser building ordered table trees preserving colspan/rowspan."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: List[_TableNode] = []
+        self._table_stack: List[_TableNode] = []
+        self._row_stack: List[Optional[_TableNode]] = []
+        self._cell_stack: List[Optional[Tuple[_TableNode, List[str]]]] = []
+
+    def _close_open_cell(self) -> None:
+        if not self._cell_stack or self._cell_stack[-1] is None:
+            return
+        cell_node, buf = self._cell_stack[-1]
+        cell_node.text = _normalize_cell("".join(buf))
+        self._cell_stack[-1] = None
+        if self._row_stack and self._row_stack[-1] is not None:
+            self._row_stack[-1].children.append(cell_node)
+
+    def _close_open_row(self) -> None:
+        self._close_open_cell()
+        if not self._row_stack or self._row_stack[-1] is None:
+            return
+        row_node = self._row_stack[-1]
+        self._row_stack[-1] = None
+        if row_node.children and self._table_stack:
+            self._table_stack[-1].children.append(row_node)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t == "table":
+            self._table_stack.append(_TableNode(tag="table"))
+            self._row_stack.append(None)
+            self._cell_stack.append(None)
+            return
+        if not self._table_stack:
+            return
+        if t in ("thead", "tbody", "tfoot"):
+            # Transparent row containers so <table><thead>...</thead><tbody>...</tbody></table>
+            # canonicalizes identically to <table><tr>...</tr></table> and Markdown tables.
+            return
+        if t == "tr":
+            self._close_open_row()
+            self._row_stack[-1] = _TableNode(tag="tr")
+            return
+        if t in ("td", "th"):
+            self._close_open_cell()
+            if self._row_stack[-1] is None:
+                self._row_stack[-1] = _TableNode(tag="tr")
+            attr_map = {k.lower(): v for k, v in attrs}
+            colspan = _parse_positive_span(attr_map.get("colspan"))
+            rowspan = _parse_positive_span(attr_map.get("rowspan"))
+            self._cell_stack[-1] = (_TableNode(tag=t, colspan=colspan, rowspan=rowspan), [])
+            return
+        if t == "br" and self._cell_stack[-1] is not None:
+            self._cell_stack[-1][1].append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if not self._table_stack:
+            return
+        if t in ("td", "th"):
+            self._close_open_cell()
+        elif t == "tr":
+            self._close_open_row()
+        elif t == "table":
+            self._close_open_row()
+            table_node = self._table_stack.pop()
+            self._row_stack.pop()
+            self._cell_stack.pop()
+            if table_node.children:
+                self.tables.append(table_node)
+
+    def handle_data(self, data: str) -> None:
+        if self._cell_stack and self._cell_stack[-1] is not None:
+            self._cell_stack[-1][1].append(data)
+
+    def finalize(self) -> None:
+        while self._table_stack:
+            self._close_open_row()
+            table_node = self._table_stack.pop()
+            self._row_stack.pop()
+            self._cell_stack.pop()
+            if table_node.children:
+                self.tables.append(table_node)
+
+
+def _pipe_row_cells(line: str) -> Optional[List[str]]:
+    """Split a Markdown/DocReader pipe row (with or without outer pipes)."""
+    stripped = line.strip()
+    if not stripped or "|" not in stripped:
+        return None
+    if _PIPE_SEP_RE.match(stripped):
+        return None
+    inner = stripped[1:] if stripped.startswith("|") else stripped
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    parts = inner.split("|")
+    if len(parts) < 2:
+        return None
+    return [_normalize_cell(part) for part in parts]
+
+
+def _build_pipe_table_tree(rows: Sequence[Sequence[str]]) -> _TableNode:
+    tr_nodes: List[_TableNode] = []
+    for row_idx, row in enumerate(rows):
+        cell_tag = "th" if row_idx == 0 else "td"
+        tr_nodes.append(
+            _TableNode(
+                tag="tr",
+                children=[_TableNode(tag=cell_tag, text=cell) for cell in row],
+            )
+        )
+    return _TableNode(tag="table", children=tr_nodes)
+
+
+def extract_table_trees(text: str) -> List[_TableNode]:
+    """Parse HTML tables and Markdown/pipe tables into separate ordered table trees.
+
+    Multiple tables within one document are preserved as distinct table trees
+    (never flattened into one combined table). Supports HTML <table>/<thead>/
+    <tbody>/<tr>/<td>/<th> (preserving colspan and rowspan) as well as Markdown
+    and DocReader outer-pipe-free pipe tables ('col1 | col2 | col3').
+    """
+    if not text:
+        return []
+
+    trees: List[_TableNode] = []
+    parser = _HTMLTableTreeParser()
+    parser.feed(text)
+    parser.close()
+    parser.finalize()
+    trees.extend(parser.tables)
+
+    remaining = _HTML_TABLE_RE.sub("\n\n", text) if parser.tables else text
+    current_rows: List[List[str]] = []
+    saw_separator = False
+
+    def flush_pipe_table() -> None:
+        nonlocal current_rows, saw_separator
+        if len(current_rows) >= 2 or (len(current_rows) == 1 and saw_separator):
+            trees.append(_build_pipe_table_tree(current_rows))
+        current_rows = []
+        saw_separator = False
+
+    for raw_line in remaining.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip()
+        if not line:
+            flush_pipe_table()
+            continue
+        if _PIPE_SEP_RE.match(line):
+            saw_separator = True
+            continue
+        cells = _pipe_row_cells(line)
+        if cells is not None and any(cells):
+            current_rows.append(cells)
+        else:
+            flush_pipe_table()
+    flush_pipe_table()
+    return trees
+
+
+def _postorder_index(root: _TableNode) -> Tuple[List[Optional[_TableNode]], List[int], List[int]]:
+    """Return 1-indexed (nodes, leftmost_leaf, keyroots) for Zhang-Shasha TED."""
+    nodes: List[Optional[_TableNode]] = [None]
+    leftmost: List[int] = [0]
+
+    def dfs(node: _TableNode) -> int:
+        first_leaf: Optional[int] = None
+        for child in node.children:
+            child_leaf = dfs(child)
+            if first_leaf is None:
+                first_leaf = child_leaf
+        idx = len(nodes)
+        nodes.append(node)
+        leaf_idx = idx if first_leaf is None else first_leaf
+        leftmost.append(leaf_idx)
+        return leaf_idx
+
+    dfs(root)
+    last_by_leaf: Dict[int, int] = {}
+    for idx in range(1, len(nodes)):
+        last_by_leaf[leftmost[idx]] = idx
+    keyroots = sorted(last_by_leaf.values())
+    return nodes, leftmost, keyroots
+
+
+def _node_substitution_cost(a: _TableNode, b: _TableNode, *, structure_only: bool) -> float:
+    """PubTabNet TEDS substitution cost between two labeled table tree nodes."""
+    if a.tag != b.tag or a.colspan != b.colspan or a.rowspan != b.rowspan:
+        return 1.0
+    if a.tag not in ("td", "th") or structure_only:
+        return 0.0
+    if a.text == b.text:
+        return 0.0
+    max_len = max(len(a.text), len(b.text))
+    if max_len == 0:
+        return 0.0
+    return _levenshtein_distance(a.text, b.text) / float(max_len)
+
+
+def zhang_shasha_distance(
+    tree_a: _TableNode,
+    tree_b: _TableNode,
+    *,
+    structure_only: bool = False,
+) -> float:
+    """Exact Zhang-Shasha ordered Tree Edit Distance in pure Python stdlib."""
+    nodes1, l1, keyroots1 = _postorder_index(tree_a)
+    nodes2, l2, keyroots2 = _postorder_index(tree_b)
+    n1 = len(nodes1) - 1
+    n2 = len(nodes2) - 1
+    if n1 == 0:
+        return float(n2)
+    if n2 == 0:
+        return float(n1)
+
+    treedist: List[List[float]] = [[0.0] * (n2 + 1) for _ in range(n1 + 1)]
+
+    for i in keyroots1:
+        li = l1[i]
+        i_off = li - 1
+        m = i - i_off
+        for j in keyroots2:
+            lj = l2[j]
+            j_off = lj - 1
+            p = j - j_off
+            fd: List[List[float]] = [[0.0] * (p + 1) for _ in range(m + 1)]
+            for r in range(1, m + 1):
+                fd[r][0] = float(r)
+            for c in range(1, p + 1):
+                fd[0][c] = float(c)
+
+            for i1 in range(li, i + 1):
+                r = i1 - i_off
+                node_a = nodes1[i1]
+                assert node_a is not None
+                li1 = l1[i1]
+                for j1 in range(lj, j + 1):
+                    c = j1 - j_off
+                    node_b = nodes2[j1]
+                    assert node_b is not None
+                    del_cost = fd[r - 1][c] + 1.0
+                    ins_cost = fd[r][c - 1] + 1.0
+                    if li1 == li and l2[j1] == lj:
+                        sub_cost = fd[r - 1][c - 1] + _node_substitution_cost(
+                            node_a, node_b, structure_only=structure_only
+                        )
+                        best = min(del_cost, ins_cost, sub_cost)
+                        fd[r][c] = best
+                        treedist[i1][j1] = best
+                    else:
+                        map_cost = fd[li1 - 1 - i_off][l2[j1] - 1 - j_off] + treedist[i1][j1]
+                        fd[r][c] = min(del_cost, ins_cost, map_cost)
+
+    return treedist[n1][n2]
+
+
+def _tree_node_count(root: _TableNode) -> int:
+    return 1 + sum(_tree_node_count(child) for child in root.children)
+
+
+def _single_table_teds(
+    tree_a: _TableNode,
+    tree_b: _TableNode,
+    *,
+    structure_only: bool = False,
+) -> float:
+    max_nodes = max(_tree_node_count(tree_a), _tree_node_count(tree_b))
+    if max_nodes == 0:
+        return 1.0
+    dist = zhang_shasha_distance(tree_a, tree_b, structure_only=structure_only)
+    return max(0.0, 1.0 - (dist / float(max_nodes)))
+
+
+def _match_table_scores(score_matrix: Sequence[Sequence[float]]) -> float:
+    """Match reference & hypothesis tables by maximum total TEDS and divide by max(R, H)."""
+    rows = len(score_matrix)
+    cols = len(score_matrix[0]) if rows else 0
+    if rows == 0 or cols == 0:
+        return 0.0
+    denom = float(max(rows, cols))
+
+    # Exact bitmask DP maximum-weight matching for small table counts (typical <= 10 tables/doc).
+    if min(rows, cols) <= 10 and max(rows, cols) <= 16:
+        if rows <= cols:
+            mat = score_matrix
+            small, large = rows, cols
+        else:
+            mat = [[score_matrix[r][c] for r in range(rows)] for c in range(cols)]
+            small, large = cols, rows
+        dp: Dict[int, float] = {0: 0.0}
+        for r in range(small):
+            next_dp = dict(dp)
+            row_scores = mat[r]
+            for mask, total in dp.items():
+                for c in range(large):
+                    bit = 1 << c
+                    if not (mask & bit):
+                        cand = total + row_scores[c]
+                        new_mask = mask | bit
+                        if cand > next_dp.get(new_mask, -1.0):
+                            next_dp[new_mask] = cand
+            dp = next_dp
+        best_total = max(dp.values(), default=0.0)
+        return round(best_total / denom, 4)
+
+    # Greedy fallback for documents with very large numbers of tables.
+    pairs = [
+        (score_matrix[r][c], r, c)
+        for r in range(rows)
+        for c in range(cols)
+    ]
+    pairs.sort(key=lambda item: item[0], reverse=True)
+    used_r = set()
+    used_c = set()
+    best_total = 0.0
+    for score, r, c in pairs:
+        if r in used_r or c in used_c:
+            continue
+        used_r.add(r)
+        used_c.add(c)
+        best_total += score
+    return round(best_total / denom, 4)
+
+
+def compute_table_teds(
+    reference_text: str,
+    hypothesis_text: str,
+    *,
+    reference_tables: Optional[Sequence[str]] = None,
+    hypothesis_tables: Optional[Sequence[str]] = None,
+    structure_only: bool = False,
+) -> Optional[float]:
+    """Compute PubTabNet structural TEDS using exact Zhang-Shasha Tree Edit Distance."""
+    if reference_tables is not None:
+        ref_trees: List[_TableNode] = []
+        for tbl in reference_tables:
+            ref_trees.extend(extract_table_trees(tbl))
+    else:
+        ref_trees = extract_table_trees(reference_text)
+    if not ref_trees:
+        return None
+
+    if hypothesis_tables is not None:
+        hyp_trees: List[_TableNode] = []
+        for tbl in hypothesis_tables:
+            hyp_trees.extend(extract_table_trees(tbl))
+    else:
+        hyp_trees = extract_table_trees(hypothesis_text)
+    if not hyp_trees:
+        return 0.0
+
+    matrix = [
+        [_single_table_teds(rt, ht, structure_only=structure_only) for ht in hyp_trees]
+        for rt in ref_trees
+    ]
+    return _match_table_scores(matrix)
+
+
+def compute_table_teds_struct(
+    reference_text: str,
+    hypothesis_text: str,
+    *,
+    reference_tables: Optional[Sequence[str]] = None,
+    hypothesis_tables: Optional[Sequence[str]] = None,
+) -> Optional[float]:
+    """Compute structure-only TEDS (TEDS-Struct), ignoring cell text differences."""
+    return compute_table_teds(
+        reference_text,
+        hypothesis_text,
+        reference_tables=reference_tables,
+        hypothesis_tables=hypothesis_tables,
+        structure_only=True,
+    )
 
 
 def percentile(values: Sequence[float], pct: float) -> float:
@@ -794,6 +1206,22 @@ def _build_minimal_pdf_bytes(
     return bytes(out)
 
 
+def _resolve_manifest_relpath(base_dir_resolved: Path, rel_path: str, field_name: str, doc_id: str) -> Path:
+    if "\x00" in rel_path:
+        raise ValueError(f"document {doc_id!r} {field_name} must not contain NUL bytes")
+    candidate_rel = Path(rel_path)
+    if candidate_rel.is_absolute() or rel_path.startswith(("/", "\\")):
+        raise ValueError(f"document {doc_id!r} {field_name} must be a relative path: {rel_path!r}")
+    resolved = (base_dir_resolved / candidate_rel).resolve()
+    try:
+        resolved.relative_to(base_dir_resolved)
+    except ValueError as exc:
+        raise ValueError(
+            f"document {doc_id!r} {field_name} escapes manifest directory: {rel_path!r}"
+        ) from exc
+    return resolved
+
+
 def load_corpus_manifest(manifest_path: Optional[str]) -> Tuple[str, List[Dict[str, Any]]]:
     """Load and validate a JSON corpus manifest, or return the built-in fixtures."""
     if not manifest_path:
@@ -803,7 +1231,7 @@ def load_corpus_manifest(manifest_path: Optional[str]) -> Tuple[str, List[Dict[s
         raw = json.load(fh)
     if not isinstance(raw, dict) or not isinstance(raw.get("documents"), list) or not raw["documents"]:
         raise ValueError("corpus manifest must be a JSON object with a non-empty 'documents' list")
-    base_dir = path.parent
+    base_dir_resolved = path.parent.resolve()
     docs: List[Dict[str, Any]] = []
     seen_ids = set()
     for idx, entry in enumerate(raw["documents"]):
@@ -814,30 +1242,56 @@ def load_corpus_manifest(manifest_path: Optional[str]) -> Tuple[str, List[Dict[s
             raise ValueError(f"duplicate or empty document id: {doc_id!r}")
         seen_ids.add(doc_id)
         file_rel = str(entry.get("file") or "").strip()
+        resolved_file = ""
+        if file_rel:
+            resolved_file_path = _resolve_manifest_relpath(base_dir_resolved, file_rel, "file", doc_id)
+            if not resolved_file_path.is_file():
+                raise ValueError(f"document {doc_id!r} file does not exist or is not a regular file: {file_rel!r}")
+            resolved_file = str(resolved_file_path)
         filename = str(entry.get("filename") or (Path(file_rel).name if file_rel else f"{doc_id}.pdf")).strip()
-        resolved_file = str((base_dir / file_rel).resolve()) if file_rel else ""
-        gt_text = str(entry.get("ground_truth_text") or "")
-        gt_text_file = str(entry.get("ground_truth_text_file") or "").strip()
-        if not gt_text and gt_text_file:
-            gt_text = (base_dir / gt_text_file).read_text(encoding="utf-8")
+        gt_text = str(entry.get("ground_truth_text") or entry.get("expectedText") or "")
+        gt_text_file = str(entry.get("ground_truth_text_file") or entry.get("expectedTextFile") or "").strip()
+        if gt_text_file:
+            resolved_gt_path = _resolve_manifest_relpath(
+                base_dir_resolved, gt_text_file, "ground_truth_text_file", doc_id
+            )
+            if not resolved_gt_path.is_file():
+                raise ValueError(
+                    f"document {doc_id!r} ground_truth_text_file does not exist or is not a regular file: {gt_text_file!r}"
+                )
+            if not gt_text:
+                gt_text = resolved_gt_path.read_text(encoding="utf-8")
         if not gt_text.strip():
             raise ValueError(f"document {doc_id!r} requires non-empty ground_truth_text or ground_truth_text_file")
-        gt_tables = entry.get("ground_truth_tables") or []
-        if not isinstance(gt_tables, list):
+        expected_tables_raw = entry.get("expectedTables")
+        if expected_tables_raw is None:
+            expected_tables_raw = entry.get("expected_tables")
+        expected_tables: List[str] = []
+        if expected_tables_raw is not None:
+            if not isinstance(expected_tables_raw, list):
+                raise ValueError(f"document {doc_id!r} expectedTables must be a list of HTML/pipe table strings")
+            expected_tables = [str(tbl) for tbl in expected_tables_raw if str(tbl).strip()]
+        gt_tables = entry.get("ground_truth_tables")
+        if gt_tables is not None and not isinstance(gt_tables, list):
             raise ValueError(f"document {doc_id!r} ground_truth_tables must be a list of strings")
-        page_count = int(entry.get("page_count") or 1)
+        gt_table_cells = [str(c) for c in (gt_tables or [])]
+        if not gt_table_cells and expected_tables:
+            for tbl in expected_tables:
+                gt_table_cells.extend(extract_table_cells(tbl))
+        page_count = int(entry.get("page_count") or entry.get("pageCount") or 1)
         if page_count < 1:
             raise ValueError(f"document {doc_id!r} page_count must be >= 1")
         docs.append({
             "id": doc_id,
             "filename": filename,
             "file_path": resolved_file,
-            "mime_type": str(entry.get("mime_type") or "application/pdf"),
+            "mime_type": str(entry.get("mime_type") or entry.get("mimeType") or "application/pdf"),
             "domain": str(entry.get("domain") or "general"),
             "category": str(entry.get("category") or "scanned"),
             "page_count": page_count,
             "ground_truth_text": gt_text,
-            "ground_truth_tables": [str(c) for c in gt_tables],
+            "ground_truth_tables": gt_table_cells,
+            "expected_tables": expected_tables,
         })
     corpus_name = str(raw.get("name") or path.stem)
     return corpus_name, docs
@@ -1039,17 +1493,24 @@ def _score_document_result(doc: Dict[str, Any], observed: Dict[str, Any]) -> Dic
     elapsed_ms = float(observed.get("elapsed_ms") or 0.0)
     ms_per_page = round(elapsed_ms / float(page_count), 2)
     extracted = str(observed.get("extracted_text") or "")
+    ref_tables = doc.get("expected_tables") or None
+    struct_ref_text = "\n\n".join(ref_tables) if ref_tables else doc["ground_truth_text"]
+    has_ref_table_trees = bool(ref_tables) or bool(extract_table_trees(doc["ground_truth_text"]))
     succeeded = status == "EVIDENCE_READY" and (bool(extracted.strip()) or not doc["ground_truth_text"].strip())
     if succeeded:
         cer = compute_cer(doc["ground_truth_text"], extracted)
         token_f1 = compute_cjk_latin_token_f1(doc["ground_truth_text"], extracted)
         table_f1 = compute_table_cell_f1(doc.get("ground_truth_tables") or [], extracted)
-        table_structure_f1 = compute_table_structure_f1(doc["ground_truth_text"], extracted)
+        table_structure_f1 = compute_table_structure_f1(struct_ref_text, extracted)
+        table_teds = compute_table_teds(doc["ground_truth_text"], extracted, reference_tables=ref_tables)
+        table_teds_struct = compute_table_teds_struct(doc["ground_truth_text"], extracted, reference_tables=ref_tables)
     else:
         cer = 1.0
         token_f1 = 0.0
         table_f1 = 0.0 if (doc.get("ground_truth_tables") or []) else None
-        table_structure_f1 = 0.0 if extract_table_rows(doc["ground_truth_text"]) else None
+        table_structure_f1 = 0.0 if extract_table_rows(struct_ref_text) else None
+        table_teds = 0.0 if has_ref_table_trees else None
+        table_teds_struct = 0.0 if has_ref_table_trees else None
     return {
         "id": doc["id"],
         "filename": doc["filename"],
@@ -1064,6 +1525,8 @@ def _score_document_result(doc: Dict[str, Any], observed: Dict[str, Any]) -> Dic
         "cjk_latin_token_f1": token_f1,
         "table_cell_f1": table_f1,
         "table_structure_f1": table_structure_f1,
+        "table_teds": table_teds,
+        "table_teds_struct": table_teds_struct,
         "fallback_triggered": bool(observed.get("fallback_triggered", False)),
         "fallback_reason": str(observed.get("fallback_reason") or ""),
         "engines_observed": list(observed.get("engines_observed") or []),
@@ -1091,6 +1554,16 @@ def aggregate_profile_results(
         for item in doc_results
         if item.get("table_structure_f1") is not None
     ]
+    table_teds_vals = [
+        float(item["table_teds"])
+        for item in doc_results
+        if item.get("table_teds") is not None
+    ]
+    table_teds_struct_vals = [
+        float(item["table_teds_struct"])
+        for item in doc_results
+        if item.get("table_teds_struct") is not None
+    ]
     per_page_latencies: List[float] = []
     for item in doc_results:
         per_page_latencies.extend([float(item["ms_per_page"])] * max(1, int(item["page_count"])))
@@ -1104,6 +1577,8 @@ def aggregate_profile_results(
         "mean_cjk_latin_token_f1": round(sum(token_f1s) / float(len(token_f1s)), 4) if token_f1s else 0.0,
         "mean_table_cell_f1": round(sum(table_f1s) / float(len(table_f1s)), 4) if table_f1s else None,
         "mean_table_structure_f1": round(sum(table_struct_f1s) / float(len(table_struct_f1s)), 4) if table_struct_f1s else None,
+        "mean_table_teds": round(sum(table_teds_vals) / float(len(table_teds_vals)), 4) if table_teds_vals else None,
+        "mean_table_teds_struct": round(sum(table_teds_struct_vals) / float(len(table_teds_struct_vals)), 4) if table_teds_struct_vals else None,
         "latency_mean_ms_per_page": round(sum(per_page_latencies) / float(len(per_page_latencies)), 2) if per_page_latencies else 0.0,
         "latency_p50_ms_per_page": percentile(per_page_latencies, 50.0),
         "latency_p95_ms_per_page": percentile(per_page_latencies, 95.0),
@@ -1118,6 +1593,172 @@ def aggregate_profile_results(
         "summary": summary,
         "documents": list(doc_results),
     }
+
+
+class _DocreaderMsgShim:
+    def __init__(self, **kwargs: Any) -> None:
+        self.__dict__.update(kwargs)
+
+
+def _load_local_docreader_module() -> Any:
+    """Import services/docreader/main.py directly, adding minimal gRPC/proto shims only when absent."""
+    docreader_dir = Path(__file__).resolve().parent.parent / "services" / "docreader"
+    main_path = docreader_dir / "main.py"
+    if not main_path.is_file():
+        raise RuntimeError(f"services/docreader/main.py not found at {main_path}")
+    if str(docreader_dir) not in sys.path:
+        sys.path.insert(0, str(docreader_dir))
+
+    if "docreader_pb2" not in sys.modules:
+        try:
+            import docreader_pb2  # noqa: F401
+        except ImportError:
+            pb2 = types.ModuleType("docreader_pb2")
+            for name in (
+                "DocumentBlock", "TableMeta", "SheetMeta", "TableRowBatch", "TableRow",
+                "ParseDocumentResponse", "ParseDocumentEvent", "OcrPage", "OcrPageSkip",
+            ):
+                setattr(pb2, name, _DocreaderMsgShim)
+            sys.modules["docreader_pb2"] = pb2
+    if "docreader_pb2_grpc" not in sys.modules:
+        try:
+            import docreader_pb2_grpc  # noqa: F401
+        except ImportError:
+            pb2_grpc = types.ModuleType("docreader_pb2_grpc")
+            pb2_grpc.DocumentReaderServicer = object
+            sys.modules["docreader_pb2_grpc"] = pb2_grpc
+    if "grpc" not in sys.modules:
+        try:
+            import grpc  # noqa: F401
+        except ImportError:
+            grpc_shim = types.ModuleType("grpc")
+            grpc_shim.server = lambda *args, **kwargs: None
+            grpc_shim.insecure_server = lambda *args, **kwargs: None
+            grpc_shim.max_receive_message_length = object()
+            sys.modules["grpc"] = grpc_shim
+
+    module_name = "b7a_local_docreader_main"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    spec = importlib.util.spec_from_file_location(module_name, str(main_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"unable to load docreader spec from {main_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+LOCAL_DOCREADER_PROFILES: Tuple[str, ...] = ("local_offline_tesseract", "local_offline_rapidocr")
+
+
+def run_local_docreader(
+    profiles: Sequence[str],
+    corpus_name: str,
+    documents: Sequence[Dict[str, Any]],
+    *,
+    ocr_languages: str = "",
+    docreader_module: Any = None,
+) -> Dict[str, Any]:
+    """Run real local services/docreader parsing & offline CPU OCR directly on binary fixtures."""
+    invalid = [p for p in profiles if p not in LOCAL_DOCREADER_PROFILES]
+    if invalid:
+        raise ValueError(
+            f"--mode local-docreader supports only {', '.join(LOCAL_DOCREADER_PROFILES)}; got {invalid}"
+        )
+    docreader = docreader_module if docreader_module is not None else _load_local_docreader_module()
+    available_fn = getattr(docreader, "offline_ocr_engines", None)
+    available = list(available_fn()) if callable(available_fn) else []
+    stats_reset = getattr(docreader, "_stats_reset", None)
+    profile_reports: Dict[str, Any] = {}
+
+    for profile in profiles:
+        doc_results: List[Dict[str, Any]] = []
+        for doc in documents:
+            file_path = doc.get("file_path") or ""
+            source: Any
+            if file_path:
+                source = file_path
+            else:
+                source = _build_minimal_pdf_bytes(
+                    doc["ground_truth_text"].splitlines(),
+                    page_count=doc["page_count"],
+                )
+            started = time.monotonic()
+            try:
+                if callable(stats_reset):
+                    stats_reset()
+                ocr_pages: List[Dict[str, Any]] = []
+                row_batches: List[Dict[str, Any]] = []
+                blocks, _title = docreader.parse_content(
+                    doc["filename"],
+                    doc["mime_type"],
+                    source,
+                    row_sink=row_batches.append,
+                    ocr_sink=ocr_pages.append,
+                )
+                parts: List[str] = []
+                engines_observed: List[str] = []
+                if blocks:
+                    engines_observed.append("docreader_native")
+                    for blk in blocks:
+                        txt = getattr(blk, "text", None)
+                        if isinstance(txt, str) and txt.strip():
+                            parts.append(txt.strip())
+
+                fallback_triggered = False
+                fallback_reason = ""
+                for page in ocr_pages:
+                    if profile == "local_offline_tesseract":
+                        req_engine = "tesseract"
+                    else:
+                        if "rapidocr" in available:
+                            req_engine = "auto"
+                        elif "tesseract" in available:
+                            req_engine = "tesseract"
+                            fallback_triggered = True
+                            fallback_reason = "rapidocr_unavailable_fallback_tesseract"
+                        else:
+                            req_engine = "rapidocr"
+                    ocr_text, used_engine, _ocr_ms = docreader.recognize_page_offline(
+                        page["content"],
+                        engine=req_engine,
+                        languages=ocr_languages,
+                    )
+                    if used_engine and used_engine not in engines_observed:
+                        engines_observed.append(used_engine)
+                    if profile == "local_offline_rapidocr" and used_engine == "tesseract" and not fallback_triggered:
+                        fallback_triggered = True
+                        fallback_reason = "rapidocr_fallback_to_tesseract"
+                    if ocr_text and ocr_text.strip():
+                        parts.append(ocr_text.strip())
+
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                extracted = "\n\n".join(parts)
+                observed = {
+                    "status": "EVIDENCE_READY" if extracted.strip() else "FAILED",
+                    "extracted_text": extracted,
+                    "elapsed_ms": elapsed_ms,
+                    "fallback_triggered": fallback_triggered,
+                    "fallback_reason": fallback_reason,
+                    "engines_observed": engines_observed,
+                    "error": "" if extracted.strip() else "empty_extracted_text",
+                }
+            except Exception as exc:  # noqa: BLE001
+                observed = {
+                    "status": "FAILED",
+                    "extracted_text": "",
+                    "elapsed_ms": (time.monotonic() - started) * 1000.0,
+                    "fallback_triggered": False,
+                    "fallback_reason": "",
+                    "engines_observed": [],
+                    "error": str(exc)[:300],
+                }
+            doc_results.append(_score_document_result(doc, observed))
+        profile_reports[profile] = aggregate_profile_results(
+            profile, f"local-docreader://{profile}", doc_results
+        )
+    return _assemble_report("local-docreader", corpus_name, documents, profile_reports)
 
 
 def run_dry_run(
@@ -1232,15 +1873,23 @@ def _assemble_report(
     profile_reports: Dict[str, Any],
 ) -> Dict[str, Any]:
     is_dry = mode == "dry-run"
-    disclaimer = (
-        "DRY-RUN SYNTHETIC SIMULATION: Metrics were computed from deterministic offline "
-        "fixture perturbations to validate the B7a-3 benchmark harness, metrics formulas, "
-        "JSON schema, and Markdown report format. Run --mode live against real scanned "
-        "corpora before making procurement or production routing decisions."
-        if is_dry
-        else "LIVE CORPUS MEASUREMENT: Metrics reflect the configured rag-platform endpoints "
-        "and corpus manifest captured at run time."
-    )
+    if is_dry:
+        disclaimer = (
+            "DRY-RUN SYNTHETIC SIMULATION: Metrics were computed from deterministic offline "
+            "fixture perturbations to validate the B7a-3 benchmark harness, metrics formulas, "
+            "JSON schema, and Markdown report format. Run --mode local-docreader or --mode live "
+            "against real corpora before making procurement or production routing decisions."
+        )
+    elif mode == "local-docreader":
+        disclaimer = (
+            "LOCAL DOCREADER MEASUREMENT: Metrics were measured directly against services/docreader "
+            "native parsers and offline CPU OCR engines on the configured binary corpus at run time."
+        )
+    else:
+        disclaimer = (
+            "LIVE CORPUS MEASUREMENT: Metrics reflect the configured rag-platform endpoints "
+            "and corpus manifest captured at run time."
+        )
     report = {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
@@ -1251,7 +1900,9 @@ def _assemble_report(
             "name": corpus_name,
             "document_count": len(documents),
             "total_pages": sum(int(d["page_count"]) for d in documents),
-            "table_document_count": sum(1 for d in documents if d.get("ground_truth_tables")),
+            "table_document_count": sum(
+                1 for d in documents if d.get("ground_truth_tables") or d.get("expected_tables")
+            ),
             "domains": sorted({str(d["domain"]) for d in documents}),
         },
         "profiles": profile_reports,
@@ -1264,7 +1915,7 @@ def validate_report(report: Dict[str, Any]) -> None:
     """Validate B7aCorpusBenchmarkReportV1 structure and numeric invariants."""
     if report.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"invalid schema_version: {report.get('schema_version')!r}")
-    if report.get("mode") not in ("dry-run", "live"):
+    if report.get("mode") not in ("dry-run", "live", "local-docreader"):
         raise ValueError(f"invalid mode: {report.get('mode')!r}")
     profiles = report.get("profiles")
     if not isinstance(profiles, dict) or not profiles:
@@ -1278,6 +1929,8 @@ def validate_report(report: Dict[str, Any]) -> None:
         "mean_cjk_latin_token_f1",
         "mean_table_cell_f1",
         "mean_table_structure_f1",
+        "mean_table_teds",
+        "mean_table_teds_struct",
         "latency_mean_ms_per_page",
         "latency_p50_ms_per_page",
         "latency_p95_ms_per_page",
@@ -1295,10 +1948,15 @@ def validate_report(report: Dict[str, Any]) -> None:
                 raise ValueError(f"profile {name!r} summary missing {key!r}")
         if not (0.0 <= summary["mean_cjk_latin_token_f1"] <= 1.0):
             raise ValueError(f"invalid token F1 for {name}")
-        if summary["mean_table_cell_f1"] is not None and not (0.0 <= summary["mean_table_cell_f1"] <= 1.0):
-            raise ValueError(f"invalid table cell F1 for {name}")
-        if summary["mean_table_structure_f1"] is not None and not (0.0 <= summary["mean_table_structure_f1"] <= 1.0):
-            raise ValueError(f"invalid table structure F1 for {name}")
+        for tbl_metric in (
+            "mean_table_cell_f1",
+            "mean_table_structure_f1",
+            "mean_table_teds",
+            "mean_table_teds_struct",
+        ):
+            val = summary[tbl_metric]
+            if val is not None and not (0.0 <= val <= 1.0):
+                raise ValueError(f"invalid {tbl_metric} for {name}")
         if not (0.0 <= summary["failure_rate"] <= 1.0):
             raise ValueError(f"invalid failure_rate for {name}")
         if not (0.0 <= summary["fallback_rate"] <= 1.0):
@@ -1323,8 +1981,8 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         "",
         "## Profile Comparison",
         "",
-        "| Profile | Tier | CER (lower better) | CJK/Latin Token F1 | Table Cell F1 | Table Structure F1 | p50 ms/page | p95 ms/page | Failure Rate | Fallback Rate |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Profile | Tier | CER (lower better) | CJK/Latin Token F1 | Table Cell F1 | Table Struct F1 | TEDS | TEDS-Struct | p50 ms/page | p95 ms/page | Failure Rate | Fallback Rate |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for profile_name, entry in report["profiles"].items():
         s = entry["summary"]
@@ -1332,24 +1990,31 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         table_struct_f1_str = (
             f"{s['mean_table_structure_f1']:.4f}" if s["mean_table_structure_f1"] is not None else "n/a"
         )
+        teds_str = f"{s['mean_table_teds']:.4f}" if s.get("mean_table_teds") is not None else "n/a"
+        teds_struct_str = (
+            f"{s['mean_table_teds_struct']:.4f}" if s.get("mean_table_teds_struct") is not None else "n/a"
+        )
         lines.append(
             f"| `{profile_name}` | `{entry['deployment_tier']}` | "
-            f"{s['mean_cer']:.4f} | {s['mean_cjk_latin_token_f1']:.4f} | {table_f1_str} | {table_struct_f1_str} | "
+            f"{s['mean_cer']:.4f} | {s['mean_cjk_latin_token_f1']:.4f} | "
+            f"{table_f1_str} | {table_struct_f1_str} | {teds_str} | {teds_struct_str} | "
             f"{s['latency_p50_ms_per_page']:.1f} | {s['latency_p95_ms_per_page']:.1f} | "
             f"{s['failure_rate'] * 100:.1f}% | {s['fallback_rate'] * 100:.1f}% |"
         )
     lines.extend(["", "## Per-Document Breakdown", ""])
-    lines.append("| Profile | Document | Domain | Pages | Status | CER | Token F1 | Table F1 | Table Struct F1 | ms/page | Fallback |")
-    lines.append("| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+    lines.append("| Profile | Document | Domain | Pages | Status | CER | Token F1 | Table F1 | Struct F1 | TEDS | TEDS-Struct | ms/page | Fallback |")
+    lines.append("| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for profile_name, entry in report["profiles"].items():
         for doc in entry["documents"]:
             tf1 = f"{doc['table_cell_f1']:.4f}" if doc["table_cell_f1"] is not None else "n/a"
             tsf1 = f"{doc['table_structure_f1']:.4f}" if doc.get("table_structure_f1") is not None else "n/a"
+            teds = f"{doc['table_teds']:.4f}" if doc.get("table_teds") is not None else "n/a"
+            teds_s = f"{doc['table_teds_struct']:.4f}" if doc.get("table_teds_struct") is not None else "n/a"
             fb = doc["fallback_reason"] or ("yes" if doc["fallback_triggered"] else "no")
             lines.append(
                 f"| `{profile_name}` | `{doc['filename']}` | {doc['domain']} | {doc['page_count']} | "
-                f"`{doc['status']}` | {doc['cer']:.4f} | {doc['cjk_latin_token_f1']:.4f} | {tf1} | {tsf1} | "
-                f"{doc['ms_per_page']:.1f} | {fb} |"
+                f"`{doc['status']}` | {doc['cer']:.4f} | {doc['cjk_latin_token_f1']:.4f} | "
+                f"{tf1} | {tsf1} | {teds} | {teds_s} | {doc['ms_per_page']:.1f} | {fb} |"
             )
     lines.append("")
     return "\n".join(lines)
@@ -1671,10 +2336,302 @@ class _BenchmarkSelfTests(unittest.TestCase):
             self.assertEqual(mineru_prof["summary"]["fallback_rate"], 1.0)
             self.assertEqual(mineru_prof["documents"][0]["fallback_reason"], "mineru_fallback_to_local_docreader")
             self.assertEqual(deleted_kbs, ["kb-mock-1", "kb-mock-1"])
+            self.assertEqual(prof["mean_table_teds"], 1.0)
+            self.assertEqual(prof["mean_table_teds_struct"], 1.0)
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_teds_html_markdown_equivalence_and_span_penalties(self):
+        ref_html = (
+            "<table><thead><tr><th>Metric</th><th>2025</th><th>2026</th></tr></thead>"
+            "<tbody>"
+            "<tr><td>Cash</td><td>112.3</td><td>128.4</td></tr>"
+            "<tr><td>Debt</td><td>41.9</td><td>45.8</td></tr>"
+            "</tbody></table>"
+        )
+        hyp_md = (
+            "| Metric | 2025 | 2026 |\n"
+            "| --- | --- | --- |\n"
+            "| Cash | 112.3 | 128.4 |\n"
+            "| Debt | 41.9 | 45.8 |"
+        )
+        hyp_docreader = (
+            "Metric | 2025 | 2026\n"
+            "Cash | 112.3 | 128.4\n"
+            "Debt | 41.9 | 45.8"
+        )
+        self.assertEqual(compute_table_teds(ref_html, hyp_md), 1.0)
+        self.assertEqual(compute_table_teds_struct(ref_html, hyp_md), 1.0)
+        self.assertEqual(compute_table_teds(ref_html, hyp_docreader), 1.0)
+        self.assertEqual(compute_table_teds_struct(ref_html, hyp_docreader), 1.0)
+
+        # Cell text perturbation only: TEDS drops, TEDS-Struct stays 1.0!
+        text_perturbed = (
+            "Metric | 2025 | 2026\n"
+            "Cash | 999.9 | 128.4\n"
+            "Debt | 41.9 | 45.8"
+        )
+        teds_txt = compute_table_teds(ref_html, text_perturbed)
+        teds_txt_struct = compute_table_teds_struct(ref_html, text_perturbed)
+        self.assertIsNotNone(teds_txt)
+        self.assertLess(teds_txt, 1.0)
+        self.assertGreater(teds_txt, 0.85)
+        self.assertEqual(teds_txt_struct, 1.0)
+
+        # colspan / rowspan structural penalty!
+        spanned_ref = (
+            '<table><tr><th colspan="2">Scope</th><th>Owner</th></tr>'
+            '<tr><td rowspan="2">Crypto</td><td>KEK</td><td>SecOps</td></tr>'
+            '<tr><td>HSM</td><td>SecOps</td></tr></table>'
+        )
+        unspanned_same_cells = (
+            '<table><tr><th>Scope</th><th>Owner</th></tr>'
+            '<tr><td>Crypto</td><td>KEK</td><td>SecOps</td></tr>'
+            '<tr><td>HSM</td><td>SecOps</td></tr></table>'
+        )
+        self.assertEqual(compute_table_teds(spanned_ref, spanned_ref), 1.0)
+        span_teds = compute_table_teds(spanned_ref, unspanned_same_cells)
+        span_teds_struct = compute_table_teds_struct(spanned_ref, unspanned_same_cells)
+        self.assertIsNotNone(span_teds)
+        self.assertIsNotNone(span_teds_struct)
+        self.assertLess(span_teds, 0.90)
+        self.assertLess(span_teds_struct, 0.90)
+
+        # Non-tabular document returns None.
+        self.assertIsNone(compute_table_teds("Plain narrative prose.", "Plain narrative prose."))
+
+    def test_teds_row_insertion_invariance_vs_positional_f1(self):
+        ref_tbl = (
+            "Item | Q1 | Q2\n"
+            "Alpha | 10 | 12\n"
+            "Beta | 20 | 24\n"
+            "Gamma | 30 | 36\n"
+            "Delta | 40 | 48\n"
+            "Epsilon | 50 | 60"
+        )
+        # Insert 1 extra row near top: shifts 5 rows down by 1 index.
+        hyp_inserted = (
+            "Item | Q1 | Q2\n"
+            "Inserted | 0 | 0\n"
+            "Alpha | 10 | 12\n"
+            "Beta | 20 | 24\n"
+            "Gamma | 30 | 36\n"
+            "Delta | 40 | 48\n"
+            "Epsilon | 50 | 60"
+        )
+        pos_f1 = compute_table_structure_f1(ref_tbl, hyp_inserted)
+        teds = compute_table_teds(ref_tbl, hyp_inserted)
+        self.assertIsNotNone(pos_f1)
+        self.assertIsNotNone(teds)
+        # Positional F1 collapses because every shifted row index mismatches;
+        # Zhang-Shasha TEDS pays only 1 row insertion cost (4 nodes / 29 nodes)!
+        self.assertLess(pos_f1, 0.65)
+        self.assertGreater(teds, 0.80)
+        self.assertGreater(teds - pos_f1, 0.20)
+
+    def test_teds_multi_table_matching_without_flattening(self):
+        doc_two_tables = (
+            "Table A\n\n"
+            "Region | ARR\n"
+            "CN-East | 28.4\n"
+            "EU-Central | 11.8\n\n"
+            "Table B\n\n"
+            "Region | Uptime\n"
+            "CN-East | 99.996\n"
+            "EU-Central | 99.968"
+        )
+        # Reordered tables: optimal matching still scores 1.0 and NEVER flattens into 1 table!
+        doc_reordered = (
+            "Region | Uptime\n"
+            "CN-East | 99.996\n"
+            "EU-Central | 99.968\n\n"
+            "Region | ARR\n"
+            "CN-East | 28.4\n"
+            "EU-Central | 11.8"
+        )
+        self.assertEqual(len(extract_table_trees(doc_two_tables)), 2)
+        self.assertEqual(compute_table_teds(doc_two_tables, doc_reordered), 1.0)
+
+        # Missing 1 of 2 tables -> averaged over max(2, 1) = 2 -> 0.5!
+        doc_one_table = "Region | ARR\nCN-East | 28.4\nEU-Central | 11.8"
+        self.assertAlmostEqual(compute_table_teds(doc_two_tables, doc_one_table), 0.5, places=4)
+
+        # Extra hallucinated 3rd table -> averaged over max(2, 3) = 3 -> 0.6667!
+        doc_three_tables = doc_two_tables + "\n\nExtra | Val\nX | 1"
+        self.assertAlmostEqual(compute_table_teds(doc_two_tables, doc_three_tables), round(2.0 / 3.0, 4), places=4)
+
+    def test_b7a_corpus_manifest_and_real_binary_fixtures(self):
+        manifest_path = DEFAULT_LOCAL_CORPUS_DIR / "corpus_manifest.json"
+        self.assertTrue(manifest_path.is_file(), f"missing corpus manifest at {manifest_path}")
+        corpus_name, docs = load_corpus_manifest(str(manifest_path))
+        self.assertEqual(corpus_name, "b7a-multiformat-real-binary-corpus-v1")
+        self.assertEqual(len(docs), 4)
+        by_id = {d["id"]: d for d in docs}
+        self.assertEqual(
+            set(by_id.keys()),
+            {"digital_financial_report", "scanned_invoice_ocr", "governance_policy_table", "regional_ledger"},
+        )
+
+        # Digital multi-page PDF
+        dig_bytes = Path(by_id["digital_financial_report"]["file_path"]).read_bytes()
+        self.assertTrue(dig_bytes.startswith(b"%PDF-"))
+        self.assertIn(b"/Count 2", dig_bytes)
+        self.assertIn(b"/Type1", dig_bytes)
+
+        # Scanned image-only PDF MUST have ZERO text layer
+        scan_bytes = Path(by_id["scanned_invoice_ocr"]["file_path"]).read_bytes()
+        self.assertTrue(scan_bytes.startswith(b"%PDF-"))
+        self.assertIn(b"/Subtype /Image", scan_bytes)
+        self.assertNotIn(b"/Type1", scan_bytes)
+        self.assertNotIn(b"/BaseFont", scan_bytes)
+        self.assertNotIn(b" Tj", scan_bytes)
+        self.assertNotIn(b" TJ", scan_bytes)
+
+        # DOCX with merged cells (w:gridSpan + w:vMerge)
+        docx_path = Path(by_id["governance_policy_table"]["file_path"])
+        docx_bytes = docx_path.read_bytes()
+        self.assertTrue(docx_bytes.startswith(b"PK\x03\x04"))
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            doc_xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertIn("w:gridSpan", doc_xml)
+            self.assertIn("w:vMerge", doc_xml)
+
+        # XLSX with 2 sheets
+        xlsx_path = Path(by_id["regional_ledger"]["file_path"])
+        xlsx_bytes = xlsx_path.read_bytes()
+        self.assertTrue(xlsx_bytes.startswith(b"PK\x03\x04"))
+        with zipfile.ZipFile(xlsx_path, "r") as zf:
+            wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+            self.assertIn("FinancialSummary", wb_xml)
+            self.assertIn("SLAMetrics", wb_xml)
+
+        # Every manifest entry declares expectedTables & derived ground_truth_tables
+        for doc in docs:
+            self.assertTrue(doc["expected_tables"], f"{doc['id']} missing expectedTables")
+            self.assertTrue(doc["ground_truth_tables"], f"{doc['id']} missing ground_truth_tables")
+
+    def test_local_docreader_mode_runner_with_stubbed_docreader(self):
+        manifest_path = DEFAULT_LOCAL_CORPUS_DIR / "corpus_manifest.json"
+        corpus_name, docs = load_corpus_manifest(str(manifest_path))
+        by_filename = {d["filename"]: d for d in docs}
+
+        class _StubDocreader:
+            @staticmethod
+            def _stats_reset():
+                return None
+
+            @staticmethod
+            def offline_ocr_engines():
+                return ["tesseract"]
+
+            @staticmethod
+            def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
+                doc = by_filename[filename]
+                if filename == "scanned_invoice_ocr.pdf":
+                    assert ocr_sink is not None
+                    ocr_sink({"page_number": 1, "mime_type": "image/jpeg", "content": b"fake-jpeg"})
+                    return [], ""
+                return [_DocreaderMsgShim(kind="paragraph", text=doc["ground_truth_text"])], filename
+
+            @staticmethod
+            def recognize_page_offline(content, engine="auto", languages="", timeout_sec=None):
+                return by_filename["scanned_invoice_ocr.pdf"]["ground_truth_text"], "tesseract", 12
+
+        report = run_local_docreader(
+            ["local_offline_tesseract"],
+            corpus_name,
+            docs,
+            docreader_module=_StubDocreader,
+        )
+        validate_report(report)
+        self.assertEqual(report["mode"], "local-docreader")
+        self.assertFalse(report["is_synthetic_dry_run"])
+        summary = report["profiles"]["local_offline_tesseract"]["summary"]
+        self.assertEqual(summary["documents_succeeded"], 4)
+        self.assertEqual(summary["mean_cer"], 0.0)
+        self.assertIsNotNone(summary["mean_table_teds"])
+        self.assertIsNotNone(summary["mean_table_teds_struct"])
+        self.assertGreater(summary["mean_table_teds"], 0.85)
+        scan_doc = next(
+            d for d in report["profiles"]["local_offline_tesseract"]["documents"]
+            if d["id"] == "scanned_invoice_ocr"
+        )
+        self.assertIn("tesseract", scan_doc["engines_observed"])
+        md = render_markdown_report(report)
+        self.assertIn("| TEDS | TEDS-Struct |", md)
+
+    def test_load_corpus_manifest_path_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            outside_file = root / "outside.txt"
+            outside_file.write_text("outside secret", encoding="utf-8")
+
+            corpus_dir = root / "corpus"
+            sub_dir = corpus_dir / "docs"
+            gt_dir = corpus_dir / "gt"
+            sub_dir.mkdir(parents=True)
+            gt_dir.mkdir(parents=True)
+
+            valid_pdf = sub_dir / "sample.pdf"
+            valid_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+            valid_gt = gt_dir / "sample.txt"
+            valid_gt.write_text("Valid ground truth text", encoding="utf-8")
+
+            escape_link = corpus_dir / "escape_link.txt"
+            escape_link.symlink_to(outside_file)
+
+            def _write_manifest(doc_entry: Dict[str, Any]) -> str:
+                mpath = corpus_dir / "manifest.json"
+                mpath.write_text(
+                    json.dumps({"name": "validation-test", "documents": [doc_entry]}),
+                    encoding="utf-8",
+                )
+                return str(mpath)
+
+            # Valid relative file + ground_truth_text_file succeed.
+            name, loaded = load_corpus_manifest(
+                _write_manifest({
+                    "id": "ok-1",
+                    "file": "docs/sample.pdf",
+                    "ground_truth_text_file": "gt/sample.txt",
+                })
+            )
+            self.assertEqual(name, "validation-test")
+            self.assertEqual(loaded[0]["file_path"], str(valid_pdf.resolve()))
+            self.assertEqual(loaded[0]["ground_truth_text"], "Valid ground truth text")
+
+            # Empty file with inline ground_truth_text still works.
+            _, loaded_inline = load_corpus_manifest(
+                _write_manifest({
+                    "id": "inline-1",
+                    "ground_truth_text": "Inline text only",
+                })
+            )
+            self.assertEqual(loaded_inline[0]["file_path"], "")
+
+            # Reject traversal, absolute paths, NUL bytes, symlinks escaping base_dir, missing files, and directories.
+            bad_cases = [
+                {"id": "f-trav", "file": "../outside.txt", "ground_truth_text": "ok"},
+                {"id": "f-abs", "file": str(valid_pdf.resolve()), "ground_truth_text": "ok"},
+                {"id": "f-nul", "file": "docs/sample\x00.pdf", "ground_truth_text": "ok"},
+                {"id": "f-missing", "file": "docs/missing.pdf", "ground_truth_text": "ok"},
+                {"id": "f-dir", "file": "docs", "ground_truth_text": "ok"},
+                {"id": "f-symlink", "file": "escape_link.txt", "ground_truth_text": "ok"},
+                {"id": "gt-trav", "ground_truth_text_file": "../outside.txt"},
+                {"id": "gt-abs", "ground_truth_text_file": str(valid_gt.resolve())},
+                {"id": "gt-nul", "ground_truth_text_file": "gt/sample\x00.txt"},
+                {"id": "gt-missing", "ground_truth_text_file": "gt/missing.txt"},
+                {"id": "gt-dir", "ground_truth_text_file": "gt"},
+                {"id": "gt-symlink", "ground_truth_text_file": "escape_link.txt"},
+                # Even when inline ground_truth_text is present, a malicious ground_truth_text_file is rejected.
+                {"id": "gt-smuggle", "ground_truth_text": "ok", "ground_truth_text_file": "../outside.txt"},
+            ]
+            for entry in bad_cases:
+                with self.subTest(case=entry["id"]):
+                    with self.assertRaises(ValueError):
+                        load_corpus_manifest(_write_manifest(entry))
 
 
 def run_self_tests() -> int:
@@ -1690,9 +2647,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("dry-run", "live"),
+        choices=("dry-run", "local-docreader", "live"),
         default="dry-run",
-        help="Execution mode: offline deterministic dry-run or live rag-platform API benchmark.",
+        help="Execution mode: offline dry-run, direct local services/docreader run, or live API benchmark.",
     )
     parser.add_argument(
         "--profiles",
@@ -1711,9 +2668,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-profile endpoint mapping for --mode live (repeatable: profile=http://host:port/api/v1).",
     )
     parser.add_argument(
+        "--corpus-dir",
+        default="",
+        help="Directory containing corpus_manifest.json (defaults to tests/eval/b7a_corpus in --mode local-docreader).",
+    )
+    parser.add_argument(
         "--corpus-manifest",
         default="",
-        help="Optional path to a JSON corpus manifest with real scanned PDFs/images and ground truth.",
+        help="Optional path to a JSON corpus manifest with real binary/scanned documents and ground truth.",
+    )
+    parser.add_argument(
+        "--ocr-languages",
+        default=os.getenv("OCR_OFFLINE_LANGUAGES", "eng"),
+        help="Language pack passed to offline Tesseract OCR in --mode local-docreader (default: eng).",
     )
     parser.add_argument(
         "--auth",
@@ -1736,17 +2703,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_manifest_arg(mode: str, corpus_manifest: str, corpus_dir: str) -> Optional[str]:
+    if corpus_manifest:
+        return corpus_manifest
+    if corpus_dir:
+        candidate = Path(corpus_dir) / "corpus_manifest.json"
+        if not candidate.is_file():
+            raise ValueError(f"corpus_manifest.json not found in --corpus-dir {corpus_dir!r}")
+        return str(candidate)
+    if mode == "local-docreader":
+        default_manifest = DEFAULT_LOCAL_CORPUS_DIR / "corpus_manifest.json"
+        if default_manifest.is_file():
+            return str(default_manifest)
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_tests()
 
-    profiles = _parse_profiles(args.profiles)
-    corpus_name, documents = load_corpus_manifest(args.corpus_manifest or None)
+    manifest_arg = _resolve_manifest_arg(args.mode, args.corpus_manifest, args.corpus_dir)
+    corpus_name, documents = load_corpus_manifest(manifest_arg)
     if args.mode == "dry-run":
+        profiles = _parse_profiles(args.profiles)
         report = run_dry_run(profiles, corpus_name, documents)
+    elif args.mode == "local-docreader":
+        if not args.profiles or args.profiles.strip().lower() == "all":
+            docreader = _load_local_docreader_module()
+            avail = list(docreader.offline_ocr_engines()) if hasattr(docreader, "offline_ocr_engines") else []
+            profiles = [p for p in LOCAL_DOCREADER_PROFILES if PROFILE_SPECS[p]["expected_engines"] in avail]
+            if not profiles:
+                profiles = ["local_offline_tesseract"]
+            report = run_local_docreader(
+                profiles,
+                corpus_name,
+                documents,
+                ocr_languages=args.ocr_languages,
+                docreader_module=docreader,
+            )
+        else:
+            profiles = _parse_profiles(args.profiles)
+            report = run_local_docreader(
+                profiles,
+                corpus_name,
+                documents,
+                ocr_languages=args.ocr_languages,
+            )
     else:
+        profiles = _parse_profiles(args.profiles)
         profile_endpoints = _parse_profile_urls(args.profile_url, profiles, args.base_url)
         report = run_live(
             profile_endpoints,

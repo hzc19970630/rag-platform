@@ -31,6 +31,8 @@ commands:
                   with must_change_password=true
   reset-password  rotate an existing auth_source=local administrator password,
                   revoke active sessions, and require password change on login
+  reset-mfa       clear TOTP MFA credentials for a local administrator and
+                  revoke active sessions
   status          list existing auth_source=local administrators (non-secret)
 
 security note:
@@ -131,6 +133,8 @@ func run(ctx context.Context, db *gorm.DB, minPasswordLen int, args []string, st
 		return runBootstrap(ctx, db, minPasswordLen, args[1:], stdin, stdout, stderr)
 	case "reset-password":
 		return runResetPassword(ctx, db, minPasswordLen, args[1:], stdin, stdout, stderr)
+	case "reset-mfa":
+		return runResetMFA(ctx, db, args[1:], stdout, stderr)
 	case "status":
 		return runStatus(ctx, db, args[1:], stdout, stderr)
 	default:
@@ -239,6 +243,31 @@ func runResetPassword(ctx context.Context, db *gorm.DB, minPasswordLen int, args
 	return nil
 }
 
+func runResetMFA(ctx context.Context, db *gorm.DB, args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("reset-mfa", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	email := flags.String("email", "", "local administrator email (required)")
+	tenantID := flags.String("tenant-id", "", "optional tenant id membership guard")
+	asJSON := flags.Bool("json", false, "emit JSON output")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	info, err := identity.ResetLocalAdminMFA(ctx, db, *email, *tenantID)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		raw, err := json.MarshalIndent(info, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, string(raw))
+		return nil
+	}
+	fmt.Fprintf(stdout, "Reset MFA for local administrator %s (%s); all active sessions revoked, mfa_enabled=false.\n", info.Email, info.UserID)
+	return nil
+}
+
 func runStatus(ctx context.Context, db *gorm.DB, args []string, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("status", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -267,8 +296,8 @@ func runStatus(ctx context.Context, db *gorm.DB, args []string, stdout, stderr i
 		for _, m := range admin.Memberships {
 			roles = append(roles, m.TenantID+":"+m.Role)
 		}
-		fmt.Fprintf(stdout, "%s\t%s\tmust_change_password=%t\ttenants=%s\n",
-			admin.UserID, admin.Email, admin.MustChangePassword, strings.Join(roles, ","))
+		fmt.Fprintf(stdout, "%s\t%s\tmust_change_password=%t\tmfa_enabled=%t\ttenants=%s\n",
+			admin.UserID, admin.Email, admin.MustChangePassword, admin.MFAEnabled, strings.Join(roles, ","))
 	}
 	return nil
 }

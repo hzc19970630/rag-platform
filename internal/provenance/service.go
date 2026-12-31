@@ -2,7 +2,6 @@ package provenance
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -311,27 +310,21 @@ func sanitizeFilename(name string) string {
 
 func signExport(body []byte, format, contentType, filename string, nodeCount int, generatedAt time.Time) (ExportResult, error) {
 	signer := persistence.DefaultAuditChainSigner()
-	digestAlg := signer.DigestAlgorithm()
-	digestHex := hex.EncodeToString(signer.DigestBytes(body))
-	sig, alg, kid, err := signer.SignExportPayloadStrict(body)
+	integrity, err := signer.SignExportBytes(body)
 	if err != nil {
 		return ExportResult{}, err
-	}
-	sha256Val := ""
-	if !signer.Profile().IsSM() {
-		sha256Val = digestHex
 	}
 	return ExportResult{
 		Format:      format,
 		ContentType: contentType,
 		Filename:    sanitizeFilename(filename),
 		Body:        body,
-		DigestAlg:   digestAlg,
-		Digest:      digestHex,
-		SHA256:      sha256Val,
-		Signature:   sig,
-		SignAlg:     alg,
-		SignKID:     kid,
+		DigestAlg:   integrity.DigestAlg,
+		Digest:      integrity.Digest,
+		SHA256:      integrity.SHA256,
+		Signature:   integrity.Signature,
+		SignAlg:     integrity.SignAlg,
+		SignKID:     integrity.SignKID,
 		NodeCount:   nodeCount,
 		GeneratedAt: generatedAt,
 	}, nil

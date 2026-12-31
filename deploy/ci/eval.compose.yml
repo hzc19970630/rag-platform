@@ -11,6 +11,8 @@ services:
       CHAT_SOURCE: remote
       EMBEDDING_SOURCE: remote
       DOCREADER_TASK_TIMEOUT_SECONDS: "1800"
+      OCR_OFFLINE_MODE: ${OCR_OFFLINE_MODE:-fallback}
+      OCR_OFFLINE_ENGINE: ${OCR_OFFLINE_ENGINE:-auto}
   worker:
     environment:
       APP_ENV: development
@@ -18,3 +20,5 @@ services:
       CHAT_SOURCE: remote
       EMBEDDING_SOURCE: remote
       DOCREADER_TASK_TIMEOUT_SECONDS: "1800"
+      OCR_OFFLINE_MODE: ${OCR_OFFLINE_MODE:-fallback}
+      OCR_OFFLINE_ENGINE: ${OCR_OFFLINE_ENGINE:-auto}

@@ -616,4 +616,31 @@ describe("api client", () => {
     expect(events[1].type).toBe("error");
     expect(events[1].data).toMatchObject({ code: "rate_limit_error", message: "too fast" });
   });
+
+  it("does not refresh, retry, or trigger authExpiredHandler on 401 from password/dev/MFA auth endpoints (including query strings)", async () => {
+    const onExpired = vi.fn();
+    const unregister = registerAuthExpiredHandler(onExpired);
+    const noRefreshPaths = [
+      "/auth/local/change-password",
+      "/auth/dev-login",
+      "/auth/mfa/verify",
+      "/auth/mfa/confirm",
+      "/auth/mfa/disable",
+      "/auth/mfa/recovery-codes/regenerate",
+      "/auth/local/change-password?foo=1",
+    ];
+    try {
+      for (const path of noRefreshPaths) {
+        const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ error: "unauthenticated" }, 401));
+        vi.stubGlobal("fetch", fetchMock);
+
+        await expect(api(path, { method: "POST" })).rejects.toBeInstanceOf(ApiError);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(String(fetchMock.mock.calls[0][0])).not.toContain("/auth/refresh");
+        expect(onExpired).not.toHaveBeenCalled();
+      }
+    } finally {
+      unregister();
+    }
+  });
 });

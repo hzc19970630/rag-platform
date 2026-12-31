@@ -27,7 +27,7 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 - **Zero-config without a fork**: preset packs are data; defaults are copied at creation, tenants can clone/edit their own packs, and built-in packs stay read-only.
 - **Integrable**: unified `stdio` + hosted remote Streamable HTTP / Legacy SSE MCP (`B22-C`, 21 tools incl. cross-KB `search_federated` and 7 opt-in gated write tools, 3 Resources, 2 Prompts, `allowedMcpTools` allowlists, per-key rate limits, `npx`/`uvx` launchers) plus TypeScript / Python SDKs.
 
-**Highlights through v0.17.0**: building on the `v0.14.0` governance baseline (`B1` HA, `B2` Helm v3, `B3-B1`/`B3-B2` OIDC claims & SCIM 2.0, `B6-c`/`B6-d` folder & department-tree ACLs, `B7b` S3/OA/DMS/WebDAV connectors, `B8` financial compliance, `B18` W3C PROV-O, `B22-C` remote MCP, `B32`/`B33` legal holds & access reviews, `B41`–`B43` budgets/WPS+offline OCR/MCP allowlists), releases `v0.15.0`–`v0.17.0` add `B31` domestic GM `SM2/SM3/SM4` crypto-agility & GM/T 0024 gateway templates (`v0.15.0`), `B25` break-glass local bootstrap admin (`cmd/adminctl`) & `B26` paired FAQ first-class evidence entries (`v0.16.0`), and `D4` out-of-process `connector-plugin/v1` HTTP connector plugins & 3-mode source ACL mapping (`v0.17.0`). See [CHANGELOG](CHANGELOG.md) for the full list.
+**Highlights through v0.17.0**: building on the `v0.14.0` governance baseline (`B1` HA, `B2` Helm v3, `B3-B1`/`B3-B2` OIDC claims & SCIM 2.0, `B6-c`/`B6-d` folder & department-tree ACLs, `B7b` S3/OA/DMS/WebDAV connectors, `B8` financial compliance, `B18` W3C PROV-O, `B22-C` remote MCP, `B32`/`B33` legal holds & access reviews, `B41`–`B43` budgets/WPS+offline OCR/MCP allowlists), releases `v0.15.0`–`v0.17.0` add `B31` domestic GM `SM2/SM3/SM4` crypto-agility & GM/T 0024 gateway templates (`v0.15.0`), `B25` break-glass local bootstrap admin (`cmd/adminctl`) & `B26` paired FAQ first-class evidence entries (`v0.16.0`), and `D4` out-of-process `connector-plugin/v2` HTTP connector plugins (backward-compatible with `v1`, with cursor pagination, HMAC-SHA256 signing, and 4 zero-dependency reference plugins in `examples/connector-plugins/`) & 3-mode source ACL mapping (`v0.17.0`). See [CHANGELOG](CHANGELOG.md) for the full list.
 
 > Current release: [v0.17.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.17.0).
 > Before production or commercial redistribution, read the [capability boundaries](#capability-boundaries), [security policy](SECURITY.md), and [compliance baseline](docs/compliance-assessment.md): real-corpus OCR quality gates (`B7a-3`), hardware HSM/SDF integration, bundled SaaS/IM connector plugin implementations, industry packs (`B23-V`), and `AGPL-3.0` commercial legal sign-off (`A2`) remain customer-/distribution-triggered.
@@ -127,7 +127,7 @@ cosign verify-blob \
   SHA256SUMS
 ```
 
-Image signatures, digests, SBOMs, and upgrade/rollback steps are in the [release manual](docs/releases.md). Every release ships `release-manifest.txt`, SBOMs for both images, and `SHA256SUMS`.
+Image signatures, digests, SBOMs, and upgrade/rollback steps are in the [release manual](docs/releases.md). Every release ships `release-manifest.txt`, 10 per-architecture CycloneDX SBOMs for all 5 multi-arch (`linux/amd64`, `linux/arm64`) images (`api`, `docreader`, `tablehouse`, `mcp`, `web`), the web static tarball, six `rag-mcp` binaries, and `SHA256SUMS`.
 
 ## Documentation
 

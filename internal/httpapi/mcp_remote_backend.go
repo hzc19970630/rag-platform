@@ -49,6 +49,9 @@ func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context,
 		if verified.MustChangePassword {
 			return ctx, authz.Principal{}, mapDomainError(apperror.ErrPasswordChangeRequired)
 		}
+		if verified.MFASetupRequired {
+			return ctx, authz.Principal{}, mapDomainError(apperror.ErrMFASetupRequired)
+		}
 		return tenantdb.WithTenant(ctx, verified.TenantID), verified, nil
 	}
 	if b.deps.Identity == nil {
@@ -66,6 +69,9 @@ func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context,
 	}
 	if principal.MustChangePassword {
 		return ctx, authz.Principal{}, mapDomainError(apperror.ErrPasswordChangeRequired)
+	}
+	if principal.MFASetupRequired {
+		return ctx, authz.Principal{}, mapDomainError(apperror.ErrMFASetupRequired)
 	}
 	principal = b.withFreshRequestMetadata(ctx, principal)
 	return tenantdb.WithTenant(ctx, principal.TenantID), principal, nil

@@ -13,6 +13,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -378,12 +379,30 @@ func (s *Service) OpenExportDownload(ctx context.Context, principal authz.Princi
 		return recordAuditTx(tx, principal, "ediscovery_export_downloaded", "ediscovery_export", job.ID, true,
 			fmt.Sprintf("bundleSha256=%s", job.BundleSHA256))
 	})
+	digestAlg := exportDigestAlgFromScope(job.ScopeDeclaration)
 	return ExportDownload{
 		Body:         reader,
 		Filename:     fmt.Sprintf("ediscovery-%s.zip", job.ID),
 		SizeBytes:    job.BundleSizeBytes,
 		BundleSHA256: job.BundleSHA256,
+		DigestAlg:    digestAlg,
 	}, nil
+}
+
+func exportDigestAlgFromScope(scopeRaw string) string {
+	trimmed := strings.TrimSpace(scopeRaw)
+	if trimmed != "" && trimmed != "{}" {
+		var parsed struct {
+			DigestAlg string `json:"digestAlg"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			switch alg := strings.ToLower(strings.TrimSpace(parsed.DigestAlg)); alg {
+			case cryptoagile.DigestAlgSHA256, cryptoagile.DigestAlgSM3:
+				return alg
+			}
+		}
+	}
+	return cryptoagile.DigestAlgorithm(cryptoagile.DefaultProfile())
 }
 
 // ExpireExports removes expired eDiscovery export bundles from object storage

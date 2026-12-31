@@ -43,6 +43,9 @@ func (s *Service) LoginLDAP(ctx context.Context, username, password, userAgent, 
 	if err != nil {
 		return SessionResult{}, err
 	}
+	if user.MFAEnabled {
+		return s.beginMFAChallenge(ctx, user, membership, userAgent, ipAddress, "login", "credential_type=session;auth_source=ldap")
+	}
 	return s.createSession(ctx, user, membership, userAgent, ipAddress)
 }
 

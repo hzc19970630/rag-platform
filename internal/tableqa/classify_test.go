@@ -80,6 +80,47 @@ func TestTokensKeepLookupTerms(t *testing.T) {
 	}
 }
 
+func TestTokensPreserveHyphenatedIdentifiersAndOrderBeforeCJK(t *testing.T) {
+	question := "请对比分析 2025-Q3 季度 CN-East、APAC-SG 和 EU-Central 区域的服务成本率与可靠性达标表现"
+	tokens := Tokens(question)
+
+	// 1. All hyphenated identifiers are preserved intact in lowercase AND appear within the first 8 tokens!
+	top8 := map[string]bool{}
+	for i := 0; i < len(tokens) && i < 8; i++ {
+		top8[tokens[i]] = true
+	}
+	for _, want := range []string{"2025-q3", "cn-east", "apac-sg", "eu-central"} {
+		if !top8[want] {
+			t.Fatalf("identifier %q missing from top-8 tokens (got %v)", want, tokens)
+		}
+	}
+
+	// 2. Component parts are also available alongside whole tokens.
+	all := map[string]bool{}
+	for _, tok := range tokens {
+		all[tok] = true
+	}
+	for _, part := range []string{"2025", "q3", "cn", "east", "apac", "sg", "eu", "central"} {
+		if !all[part] {
+			t.Fatalf("component part %q missing from tokens %v", part, tokens)
+		}
+	}
+
+	// 3. Every alphanumeric/code token precedes the first CJK n-gram.
+	seenCJK := false
+	for _, tok := range tokens {
+		isCJK := containsHan([]rune(tok))
+		if isCJK {
+			seenCJK = true
+		} else if seenCJK {
+			t.Fatalf("alphanumeric token %q appeared after CJK n-grams in %v", tok, tokens)
+		}
+	}
+	if !seenCJK {
+		t.Fatalf("expected CJK n-grams to remain present after alphanumeric tokens: %v", tokens)
+	}
+}
+
 func TestParseNumber(t *testing.T) {
 	cases := map[string]float64{
 		"1,234.5": 1234.5,

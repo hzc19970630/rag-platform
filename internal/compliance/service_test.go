@@ -201,6 +201,101 @@ func TestComplianceRotationAndEgressNarrowing(t *testing.T) {
 	}
 }
 
+func TestRotateCredentialsRotatesUserMFASecretsScopedToTenantMembers(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.Connector{}, &models.ModelProvider{},
+		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	persistence.InstallAuditChainCallbacks(db)
+
+	now := time.Now().UTC()
+	k1, k2 := randomKey(t), randomKey(t)
+	oldCipher, err := secrets.NewCipher(k1)
+	if err != nil {
+		t.Fatalf("old cipher: %v", err)
+	}
+	newCipher, err := secrets.NewKeyring("k2:"+k2, k1, "k2")
+	if err != nil {
+		t.Fatalf("new cipher: %v", err)
+	}
+
+	activePlain := []byte("01234567890123456789")
+	pendingPlain := []byte("abcdefghij0123456789")
+	otherPlain := []byte("other-tenant-secret!")
+	activeOld, _ := oldCipher.Encrypt(activePlain)
+	pendingOld, _ := oldCipher.Encrypt(pendingPlain)
+	otherOld, _ := oldCipher.Encrypt(otherPlain)
+
+	db.Create(&models.Tenant{ID: "t-mfa-rot", Name: "MFA Corp", CreatedAt: now})
+	db.Create(&models.Tenant{ID: "t-other", Name: "Other Corp", CreatedAt: now})
+	db.Create(&models.User{
+		ID: "u-owner", Email: "owner@mfa.test", DisplayName: "Owner",
+		MFAEnabled: true, MFATOTPSecretCipher: activeOld, MFATOTPPendingCipher: pendingOld,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	db.Create(&models.User{
+		ID: "u-other", Email: "other@other.test", DisplayName: "Other",
+		MFAEnabled: true, MFATOTPSecretCipher: otherOld,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	db.Create(&models.Membership{TenantID: "t-mfa-rot", UserID: "u-owner", Role: "owner", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-other", UserID: "u-other", Role: "owner", CreatedAt: now})
+
+	svc := NewService(Options{DB: db, Cipher: newCipher})
+	owner := authz.Principal{TenantID: "t-mfa-rot", SubjectID: "u-owner", CredentialType: "session"}
+
+	report, err := svc.RotateCredentials(context.Background(), owner)
+	if err != nil {
+		t.Fatalf("RotateCredentials: %v", err)
+	}
+	if report.RotatedMFASecrets != 2 || report.SkippedAlreadyFresh != 0 {
+		t.Fatalf("expected 2 rotated MFA secrets, got %+v", report)
+	}
+
+	var rotatedOwner, untouchedOther models.User
+	db.First(&rotatedOwner, "id = ?", "u-owner")
+	db.First(&untouchedOther, "id = ?", "u-other")
+	if rotatedOwner.MFATOTPSecretCipher == activeOld || newCipher.NeedsRotation(rotatedOwner.MFATOTPSecretCipher) {
+		t.Fatalf("active MFA secret was not rotated: %q", rotatedOwner.MFATOTPSecretCipher)
+	}
+	if rotatedOwner.MFATOTPPendingCipher == pendingOld || newCipher.NeedsRotation(rotatedOwner.MFATOTPPendingCipher) {
+		t.Fatalf("pending MFA secret was not rotated: %q", rotatedOwner.MFATOTPPendingCipher)
+	}
+	gotActive, err := newCipher.DecryptContext(context.Background(), rotatedOwner.MFATOTPSecretCipher)
+	if err != nil || string(gotActive) != string(activePlain) {
+		t.Fatalf("decrypted rotated active secret mismatch: err=%v", err)
+	}
+	gotPending, err := newCipher.DecryptContext(context.Background(), rotatedOwner.MFATOTPPendingCipher)
+	if err != nil || string(gotPending) != string(pendingPlain) {
+		t.Fatalf("decrypted rotated pending secret mismatch: err=%v", err)
+	}
+	if untouchedOther.MFATOTPSecretCipher != otherOld {
+		t.Fatalf("non-member user's MFA secret must not be rotated by another tenant")
+	}
+
+	// Second pass skips both fresh MFA ciphertexts.
+	report2, err := svc.RotateCredentials(context.Background(), owner)
+	if err != nil || report2.RotatedMFASecrets != 0 || report2.SkippedAlreadyFresh != 2 {
+		t.Fatalf("expected second rotation to skip 2 fresh MFA ciphertexts, got %+v %v", report2, err)
+	}
+
+	// Verify JSON marshaling exposes rotatedMfaSecrets accurately.
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal rotation report: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"rotatedMfaSecrets":2`) {
+		t.Fatalf("expected rotatedMfaSecrets:2 in JSON report, got %s", string(encoded))
+	}
+}
+
 func TestRotateCredentialsRunsKMSOutsideDBTxWithOptimisticCompare(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {

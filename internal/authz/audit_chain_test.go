@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
@@ -88,8 +89,12 @@ func TestAuditChainVerifyTamperPurgeAndSignedExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportAudit jsonl: %v", err)
 	}
-	if exp.Count != 5 || len(exp.SHA256) != 64 || len(exp.Signature) != 64 {
-		t.Fatalf("unexpected jsonl export: count=%d sha=%s sig=%s", exp.Count, exp.SHA256, exp.Signature)
+	if exp.Count != 5 || len(exp.SHA256) != 64 || len(exp.Signature) != 64 || exp.SignatureVersion != persistence.ExportSignatureVersion {
+		t.Fatalf("unexpected jsonl export: count=%d sha=%s sig=%s ver=%s", exp.Count, exp.SHA256, exp.Signature, exp.SignatureVersion)
+	}
+	// v2 signing signs raw export body bytes directly (no double-hashing).
+	if exp.Signature != exp.SHA256 || !persistence.DefaultAuditChainSigner().VerifyExportBytes(exp.Body, exp.Signature, exp.SignAlg, exp.SignKID) {
+		t.Fatalf("v2 unkeyed audit export must sign raw body bytes without double-hashing: sha=%s sig=%s", exp.SHA256, exp.Signature)
 	}
 	lines := strings.Split(strings.TrimSpace(string(exp.Body)), "\n")
 	if len(lines) != 5 {
@@ -282,4 +287,72 @@ func TestVerifyAuditChainRejectsForgedOrMismatchedAnchorCheckpoint(t *testing.T)
 	if mismatchRes.HeadSignature != "" {
 		t.Fatalf("mismatched checkpoint chain must not receive HeadSignature, got %q", mismatchRes.HeadSignature)
 	}
+}
+
+func TestAuditChainExportV2SignsRawPayloadForHMACAndSM2(t *testing.T) {
+	t.Cleanup(func() { persistence.ConfigureAuditChainSigner("", "") })
+	ctx := context.Background()
+	owner := Principal{TenantID: "t-a", SubjectID: "u-owner", CredentialType: "session"}
+
+	t.Run("HMAC-SHA256 signs raw payload bytes", func(t *testing.T) {
+		db, svc := openAuditChainTestDB(t)
+		signer := persistence.ConfigureAuditChainSigner("audit-export-v2-hmac", "kid-v2")
+		if err := db.Create(&models.AuditLog{
+			TenantID: "t-a", ActorID: "u-owner", Action: "write", ResourceType: "document", ResourceID: "doc-hmac", Allowed: true, Reason: "ok",
+		}).Error; err != nil {
+			t.Fatalf("create audit: %v", err)
+		}
+		exp, err := svc.ExportAudit(ctx, owner, AuditExportQuery{Format: "jsonl"})
+		if err != nil {
+			t.Fatalf("ExportAudit hmac: %v", err)
+		}
+		if exp.SignatureVersion != persistence.ExportSignatureVersion ||
+			exp.DigestAlg != persistence.AuditHashAlgSHA256 ||
+			exp.SHA256 != exp.Digest ||
+			exp.SignAlg != persistence.AuditHashAlgHMACSHA256 ||
+			exp.SignKID != "kid-v2" {
+			t.Fatalf("unexpected v2 HMAC export metadata: %+v", exp)
+		}
+		if !signer.VerifyExportBytes(exp.Body, exp.Signature, exp.SignAlg, exp.SignKID) {
+			t.Fatal("v2 HMAC audit export signature failed raw-payload verification")
+		}
+	})
+
+	t.Run("SM2-SM3 signs raw payload bytes and omits SHA256", func(t *testing.T) {
+		db, svc := openAuditChainTestDB(t)
+		_, privHex, _, err := cryptoagile.GenerateSM2KeyPair()
+		if err != nil {
+			t.Fatalf("GenerateSM2KeyPair: %v", err)
+		}
+		sm2Signer, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{
+			KeyID:      "sm2-audit-v2",
+			PrivateKey: privHex,
+		})
+		if err != nil {
+			t.Fatalf("NewSM2Signer: %v", err)
+		}
+		signer := persistence.ConfigureAuditChainSignerWithOptions(persistence.AuditChainSignerOptions{
+			Profile:   cryptoagile.ProfileSM,
+			SM2Signer: sm2Signer,
+		})
+		if err := db.Create(&models.AuditLog{
+			TenantID: "t-a", ActorID: "u-owner", Action: "write", ResourceType: "document", ResourceID: "doc-sm2", Allowed: true, Reason: "ok",
+		}).Error; err != nil {
+			t.Fatalf("create audit: %v", err)
+		}
+		exp, err := svc.ExportAudit(ctx, owner, AuditExportQuery{Format: "jsonl"})
+		if err != nil {
+			t.Fatalf("ExportAudit sm2: %v", err)
+		}
+		if exp.SignatureVersion != persistence.ExportSignatureVersion ||
+			exp.DigestAlg != persistence.AuditHashAlgSM3 ||
+			exp.SHA256 != "" ||
+			exp.SignAlg != persistence.AuditSignAlgSM2SM3 ||
+			exp.SignKID != "sm2-audit-v2" {
+			t.Fatalf("unexpected v2 SM2 export metadata: %+v", exp)
+		}
+		if !signer.VerifyExportBytes(exp.Body, exp.Signature, exp.SignAlg, exp.SignKID) {
+			t.Fatal("v2 SM2-SM3 audit export signature failed raw-payload verification")
+		}
+	})
 }

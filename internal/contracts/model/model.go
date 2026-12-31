@@ -146,15 +146,24 @@ type ChatResponse struct {
 // <evidence>, </evidence>, <user_question>, and </user_question> (case-
 // insensitively, including optional whitespace or attributes) so untrusted
 // document chunks cannot break out of the <evidence> container.
-var delimiterTagPattern = regexp.MustCompile(`(?i)<\s*/?\s*(?:evidence|user_question)(?:[\s/][^>]*)?>`)
+var (
+	delimiterTagPattern  = regexp.MustCompile(`(?i)<\s*/?\s*(?:evidence|user_question)(?:[\s/][^>]*)?>`)
+	angleBracketReplacer = strings.NewReplacer("<", "&lt;", ">", "&gt;")
+)
+
+// NeutralizeDelimiterTags escapes prompt-template structural delimiter tags
+// (<evidence>, </evidence>, <user_question>, </user_question>, case-insensitively
+// with optional whitespace or attributes) so untrusted document or tool output
+// cannot break out of prompt containers.
+func NeutralizeDelimiterTags(text string) string {
+	return neutralizeDelimiterTags(text)
+}
 
 func neutralizeDelimiterTags(text string) string {
 	if !strings.ContainsAny(text, "<>") {
 		return text
 	}
-	return delimiterTagPattern.ReplaceAllStringFunc(text, func(tag string) string {
-		return "&lt;" + tag[1:len(tag)-1] + "&gt;"
-	})
+	return delimiterTagPattern.ReplaceAllStringFunc(text, angleBracketReplacer.Replace)
 }
 
 // RenderContext formats the evidence block list for a model prompt. Each block

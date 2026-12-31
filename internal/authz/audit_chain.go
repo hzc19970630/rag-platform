@@ -3,10 +3,8 @@ package authz
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -77,20 +75,21 @@ type AuditExportQuery struct {
 // AuditExportResult carries the rendered export bytes plus cryptographic
 // integrity metadata for response headers.
 type AuditExportResult struct {
-	Format      string
-	ContentType string
-	Filename    string
-	Body        []byte
-	Count       int64
-	DigestAlg   string
-	Digest      string
-	SHA256      string
-	Signature   string
-	SignAlg     string
-	SignKID     string
-	HeadSeq     int64
-	HeadHash    string
-	Truncated   bool
+	Format           string
+	ContentType      string
+	Filename         string
+	Body             []byte
+	Count            int64
+	DigestAlg        string
+	Digest           string
+	SHA256           string
+	Signature        string
+	SignAlg          string
+	SignKID          string
+	SignatureVersion string
+	HeadSeq          int64
+	HeadHash         string
+	Truncated        bool
 }
 
 func (s *Service) requireAuditAdmin(ctx context.Context, principal Principal) error {
@@ -423,10 +422,7 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 	}
 
 	signer := persistence.DefaultAuditChainSigner()
-	digestAlg := signer.DigestAlgorithm()
 	var buf bytes.Buffer
-	hasher := signer.NewDigestHash()
-	writer := io.MultiWriter(&buf, hasher)
 	var jsonEnc *json.Encoder
 
 	contentType := "application/x-ndjson; charset=utf-8"
@@ -434,9 +430,9 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 	if format == "csv" {
 		contentType = "text/csv; charset=utf-8"
 		ext = "csv"
-		_, _ = writer.Write([]byte("\uFEFFid,createdAt,tenantId,actorId,action,resourceType,resourceId,allowed,reason,requestId,ipAddress,userAgent,chainSeq,prevHash,entryHash,hashAlg,hashKid\r\n"))
+		_, _ = buf.Write([]byte("\uFEFFid,createdAt,tenantId,actorId,action,resourceType,resourceId,allowed,reason,requestId,ipAddress,userAgent,chainSeq,prevHash,entryHash,hashAlg,hashKid\r\n"))
 	} else {
-		jsonEnc = json.NewEncoder(writer)
+		jsonEnc = json.NewEncoder(&buf)
 		jsonEnc.SetEscapeHTML(false)
 	}
 
@@ -506,11 +502,11 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 				}
 				for i, col := range cols {
 					if i > 0 {
-						_, _ = writer.Write([]byte(","))
+						_, _ = buf.Write([]byte(","))
 					}
-					_, _ = writer.Write([]byte(csvEscape(col)))
+					_, _ = buf.Write([]byte(csvEscape(col)))
 				}
-				_, _ = writer.Write([]byte("\r\n"))
+				_, _ = buf.Write([]byte("\r\n"))
 			}
 			cursor = row.ID
 			written++
@@ -520,21 +516,19 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 		}
 	}
 
-	digest := hasher.Sum(nil)
-	digestHex := hex.EncodeToString(digest)
-	sig, signAlg, signKID, err := signer.SignExportPayloadStrict(digest)
+	integrity, err := signer.SignExportBytes(buf.Bytes())
 	if err != nil {
 		return AuditExportResult{}, fmt.Errorf("sign audit export: %w", err)
-	}
-	sha256Val := ""
-	if !signer.Profile().IsSM() {
-		sha256Val = digestHex
 	}
 
 	head, _, _ := store.LoadChainHead(ctx, principal.TenantID)
 	stamp := s.now().UTC().Format("20060102T150405Z")
 	filename := fmt.Sprintf("audit-%s-%s.%s", principal.TenantID, stamp, ext)
 
+	digestPrefix := integrity.Digest
+	if len(digestPrefix) > 16 {
+		digestPrefix = digestPrefix[:16]
+	}
 	_ = s.auditStore.Create(ctx, models.AuditLog{
 		TenantID:     principal.TenantID,
 		ActorID:      principal.SubjectID,
@@ -542,27 +536,28 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 		ResourceType: "audit_chain",
 		ResourceID:   principal.TenantID,
 		Allowed:      true,
-		Reason:       fmt.Sprintf("format=%s;count=%d;truncated=%t;%s=%s", format, written, truncated, digestAlg, digestHex[:16]),
+		Reason:       fmt.Sprintf("format=%s;count=%d;truncated=%t;%s=%s", format, written, truncated, integrity.DigestAlg, digestPrefix),
 		RequestID:    principal.RequestID,
 		IPAddress:    principal.IPAddress,
 		UserAgent:    principal.UserAgent,
 	})
 
 	return AuditExportResult{
-		Format:      format,
-		ContentType: contentType,
-		Filename:    filename,
-		Body:        buf.Bytes(),
-		Count:       written,
-		DigestAlg:   digestAlg,
-		Digest:      digestHex,
-		SHA256:      sha256Val,
-		Signature:   sig,
-		SignAlg:     signAlg,
-		SignKID:     signKID,
-		HeadSeq:     head.LastSeq,
-		HeadHash:    head.LastHash,
-		Truncated:   truncated,
+		Format:           format,
+		ContentType:      contentType,
+		Filename:         filename,
+		Body:             buf.Bytes(),
+		Count:            written,
+		DigestAlg:        integrity.DigestAlg,
+		Digest:           integrity.Digest,
+		SHA256:           integrity.SHA256,
+		Signature:        integrity.Signature,
+		SignAlg:          integrity.SignAlg,
+		SignKID:          integrity.SignKID,
+		SignatureVersion: integrity.SignatureVersion,
+		HeadSeq:          head.LastSeq,
+		HeadHash:         head.LastHash,
+		Truncated:        truncated,
 	}, nil
 }
 

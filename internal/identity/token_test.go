@@ -131,3 +131,123 @@ func TestTokenSignerRequiresConfiguredActiveKey(t *testing.T) {
 		t.Fatal("an entry without kid:secret form must be rejected")
 	}
 }
+
+func TestTokenSignerSeparatesSessionAndMFAChallengeTypes(t *testing.T) {
+	signer := testSigner(t)
+	now := time.Now()
+	sessionToken, err := signer.issue(validClaims(now.Add(time.Hour)))
+	if err != nil {
+		t.Fatalf("issue session token: %v", err)
+	}
+	challengeToken, err := signer.issueMFAChallenge(mfaChallengeClaims{
+		Subject:     "user-1",
+		TenantID:    "tenant-1",
+		TokenID:     "mfa-1",
+		AuthSource:  "local",
+		AuditAction: "local_admin_login",
+		AuditReason: "auth_source=local",
+		ExpiresAt:   now.Add(5 * time.Minute),
+		IssuedAt:    now.Add(-time.Second),
+	})
+	if err != nil {
+		t.Fatalf("issue mfa challenge: %v", err)
+	}
+
+	// Challenge token verifies with verifyMFAChallenge and NEVER with session verify.
+	claims, err := signer.verifyMFAChallenge(challengeToken)
+	if err != nil || claims.Subject != "user-1" || claims.TenantID != "tenant-1" || claims.TokenID != "mfa-1" {
+		t.Fatalf("verifyMFAChallenge = (%+v, %v)", claims, err)
+	}
+	if _, err := signer.verify(challengeToken); err == nil {
+		t.Fatal("MFA_CHALLENGE token must never verify as a session JWT")
+	}
+
+	// Regular session token must never verify as an MFA_CHALLENGE token.
+	if _, err := signer.verifyMFAChallenge(sessionToken); err == nil {
+		t.Fatal("session JWT must never verify as an MFA_CHALLENGE token")
+	}
+
+	// Expired MFA challenge token must be rejected.
+	expiredChallenge, err := signer.issueMFAChallenge(mfaChallengeClaims{
+		Subject:   "user-1",
+		TenantID:  "tenant-1",
+		TokenID:   "mfa-expired",
+		ExpiresAt: now.Add(-time.Second),
+		IssuedAt:  now.Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("issue expired challenge: %v", err)
+	}
+	if _, err := signer.verifyMFAChallenge(expiredChallenge); err == nil {
+		t.Fatal("expired MFA challenge must be rejected")
+	}
+}
+
+func TestMFAChallengePreservesNanosecondIssuedAtAndRejectsTamperedIatNano(t *testing.T) {
+	signer := testSigner(t)
+	now := time.Date(2026, 8, 15, 14, 22, 33, 456789123, time.UTC)
+	signer.now = func() time.Time { return now }
+
+	token, err := signer.issueMFAChallenge(mfaChallengeClaims{
+		Subject:   "user-1",
+		TenantID:  "tenant-1",
+		TokenID:   "mfa-nano-1",
+		ExpiresAt: now.Add(5 * time.Minute),
+		IssuedAt:  now,
+	})
+	if err != nil {
+		t.Fatalf("issueMFAChallenge: %v", err)
+	}
+	claims, err := signer.verifyMFAChallenge(token)
+	if err != nil {
+		t.Fatalf("verifyMFAChallenge: %v", err)
+	}
+	if !claims.IssuedAt.Equal(now) {
+		t.Fatalf("IssuedAt = %v (ns=%d), want exact %v (ns=%d)", claims.IssuedAt, claims.IssuedAt.UnixNano(), now, now.UnixNano())
+	}
+
+	// Legacy token without iat_ns still verifies using whole-second iat.
+	header := encodeSegment([]byte(`{"alg":"HS256","typ":"MFA_CHALLENGE","kid":"new"}`))
+	legacyPayload := encodeSegment([]byte(`{"sub":"user-1","tenant":"tenant-1","jti":"mfa-legacy","iss":"rag-platform","aud":"rag-api","exp":` +
+		formatInt64(now.Add(5*time.Minute).Unix()) + `,"iat":` + formatInt64(now.Unix()) + `}`))
+	legacyInput := header + "." + legacyPayload
+	legacyToken := legacyInput + "." + encodeSegment(signer.sign("new", legacyInput))
+	legacyClaims, err := signer.verifyMFAChallenge(legacyToken)
+	if err != nil {
+		t.Fatalf("legacy verifyMFAChallenge: %v", err)
+	}
+	if !legacyClaims.IssuedAt.Equal(time.Unix(now.Unix(), 0).UTC()) {
+		t.Fatalf("legacy IssuedAt = %v, want %v", legacyClaims.IssuedAt, time.Unix(now.Unix(), 0).UTC())
+	}
+
+	// Mismatched iat_ns (different second than iat) must be rejected.
+	badPayload := encodeSegment([]byte(`{"sub":"user-1","tenant":"tenant-1","jti":"mfa-bad","iss":"rag-platform","aud":"rag-api","exp":` +
+		formatInt64(now.Add(5*time.Minute).Unix()) + `,"iat":` + formatInt64(now.Unix()) + `,"iat_ns":` + formatInt64(now.Add(2*time.Second).UnixNano()) + `}`))
+	badInput := header + "." + badPayload
+	badToken := badInput + "." + encodeSegment(signer.sign("new", badInput))
+	if _, err := signer.verifyMFAChallenge(badToken); err == nil {
+		t.Fatal("mismatched iat_ns must be rejected")
+	}
+}
+
+func formatInt64(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}

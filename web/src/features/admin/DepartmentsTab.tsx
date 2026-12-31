@@ -253,7 +253,7 @@ export function DepartmentsTab({ active }: Props) {
   }, [tenantMembers.data, members.data]);
 
   return (
-    <Row gutter={[16, 16]}>
+    <Row gutter={[16, 16]} data-testid="admin-tab-departments">
       <Col xs={24} lg={10}>
         <Card
           size="small"

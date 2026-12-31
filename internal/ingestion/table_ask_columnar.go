@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -179,6 +180,101 @@ type columnarLookupPlan struct {
 	ColumnCount int
 }
 
+func prioritizeLookupTokens(header, tokens []string, maxTokens int) []string {
+	if maxTokens <= 0 || len(tokens) == 0 {
+		return nil
+	}
+	exactHeaders := make(map[string]struct{}, len(header)*2)
+	headerSegments := make(map[string]struct{}, len(header)*4)
+	addHeader := func(raw string) {
+		trimmed := strings.ToLower(strings.TrimSpace(raw))
+		if trimmed == "" {
+			return
+		}
+		exactHeaders[trimmed] = struct{}{}
+		for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}) {
+			if len([]rune(seg)) >= 2 {
+				headerSegments[seg] = struct{}{}
+			}
+		}
+	}
+	for _, h := range header {
+		addHeader(h)
+	}
+	for _, col := range tableqa.SQLColumnNames(header) {
+		addHeader(col)
+	}
+	matchesHeader := func(tok string) bool {
+		norm := strings.ToLower(strings.TrimSpace(tok))
+		if len([]rune(norm)) < 2 {
+			return false
+		}
+		if _, ok := exactHeaders[norm]; ok {
+			return true
+		}
+		if _, ok := headerSegments[norm]; ok {
+			return true
+		}
+		return false
+	}
+	hasHan := func(tok string) bool {
+		for _, r := range tok {
+			if unicode.Is(unicode.Han, r) {
+				return true
+			}
+		}
+		return false
+	}
+	isIdentifier := func(tok string) bool {
+		if hasHan(tok) {
+			return false
+		}
+		norm := strings.ToLower(strings.TrimSpace(tok))
+		if _, isExactHeader := exactHeaders[norm]; isExactHeader {
+			return false
+		}
+		if strings.ContainsAny(norm, "-_") {
+			return true
+		}
+		for _, r := range norm {
+			if unicode.IsDigit(r) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var (
+		identBucket  []string
+		alnumBucket  []string
+		otherBucket  []string
+		headerBucket []string
+	)
+	for _, tok := range tokens {
+		switch {
+		case isIdentifier(tok):
+			identBucket = append(identBucket, tok)
+		case matchesHeader(tok):
+			headerBucket = append(headerBucket, tok)
+		case !hasHan(tok):
+			alnumBucket = append(alnumBucket, tok)
+		default:
+			otherBucket = append(otherBucket, tok)
+		}
+	}
+	ordered := make([]string, 0, len(tokens))
+	ordered = append(ordered, identBucket...)
+	ordered = append(ordered, alnumBucket...)
+	ordered = append(ordered, otherBucket...)
+	ordered = append(ordered, headerBucket...)
+	if len(ordered) > maxTokens {
+		ordered = ordered[:maxTokens]
+	}
+	return ordered
+}
+
 func buildColumnarLookupPlan(header []string, question, whereFilters string, filterParams []any, maxTokens, limit int) columnarLookupPlan {
 	plainWhere := combineWhere(whereFilters)
 	plainPlan := func() columnarLookupPlan {
@@ -194,10 +290,7 @@ func buildColumnarLookupPlan(header []string, question, whereFilters string, fil
 	if maxTokens <= 0 {
 		return plainPlan()
 	}
-	tokens := tableqa.Tokens(question)
-	if len(tokens) > maxTokens {
-		tokens = tokens[:maxTokens]
-	}
+	tokens := prioritizeLookupTokens(header, tableqa.Tokens(question), maxTokens)
 	columns := tableqa.SQLColumnNames(header)
 	if len(tokens) == 0 || len(columns) == 0 {
 		return plainPlan()
@@ -278,10 +371,7 @@ func columnarKeywordClauseWithLimit(header []string, question string, maxTokens 
 	if maxTokens <= 0 {
 		return "", nil, "", nil
 	}
-	tokens := tableqa.Tokens(question)
-	if len(tokens) > maxTokens {
-		tokens = tokens[:maxTokens]
-	}
+	tokens := prioritizeLookupTokens(header, tableqa.Tokens(question), maxTokens)
 	columns := tableqa.SQLColumnNames(header)
 	if len(tokens) == 0 || len(columns) == 0 {
 		return "", nil, "", nil
@@ -475,6 +565,25 @@ func (s *Service) lookupColumnar(ctx context.Context, principal authz.Principal,
 		answer.Rows = append(answer.Rows, item.row)
 	}
 	if len(answer.Rows) == 0 {
+		actualRows := max(int64(asset.RowCount), asset.TotalRows, asset.MaterializedRows)
+		if !asset.Truncated && actualRows > 0 && actualRows <= int64(limit) {
+			var fallbackRows []TableRowView
+			if lookup.SourceTable == "t" {
+				fallbackRows = rows
+			} else {
+				var fbErr error
+				fallbackRows, fbErr = s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, combineWhere(whereFilters), filterParams, limit)
+				if fbErr != nil {
+					return TableAskResult{}, fbErr
+				}
+			}
+			if len(fallbackRows) > 0 {
+				answer.Rows = fallbackRows
+				answer.MatchedRows = len(fallbackRows)
+				answer.Notes = append(answer.Notes, "no row matched the question keywords; returned all rows from small table for full context")
+				return answer, nil
+			}
+		}
 		answer.Notes = append(answer.Notes, "no row matched the question keywords")
 	}
 	return answer, nil

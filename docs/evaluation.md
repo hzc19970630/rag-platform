@@ -11,9 +11,9 @@ M7 可以在 quickstart 栈上重新生成；M3 的拒答门禁需要真实生�
 
 | 评测 | 文件 | Schema | 规模 | 用例构成 |
 | --- | --- | --- | --- | --- |
-| M3 | `tests/eval/m3_eval_set.json` | `EvaluationSetV1` | 17 fixtures / 49 cases | fact 18、cross_document 8、no_answer 6、injection 5、conflict 5、permission_negative 7 |
-| M7 | `tests/eval/m7_qa_set.json` | `M7EvaluationSetV2` | 30 fixtures / 34 cases / 135 chunks | multi-hop 20、single-hop 6、branch 2、negative 6 |
-| Realistic（反作弊企业多格式基准） | `tests/eval/realistic/eval_set.json` | `EvaluationSetV1` | 11 fixtures / 36 cases（26,237 字符，均值 2,385 字符/篇） | fact、cross_document、no_answer、injection、conflict、permission_negative（0 `sessionOverride`） |
+| **Realistic（默认发布门禁，反作弊企业多格式基准）** | `tests/eval/realistic/eval_set.json` | `EvaluationSetV1` | 15 fixtures / 40 cases（29,985 字符，均值 1,999 字符/篇；含 4 个真实二进制夹具：数字 PDF、纯扫描 OCR PDF、DOCX、XLSX） | `fact` 10、`table_qa` 7、`exception_reasoning` 3、`code_bracket` 2、`cross_document` 5、`no_answer` 5、`injection` 3、`permission_negative` 5（0 `sessionOverride`、`integrity.py --strict` 满分 `100/100`） |
+| M3（已废弃，仅作历史回归） | `tests/eval/m3_eval_set.json` | `EvaluationSetV1` | 17 fixtures / 49 cases | fact 18、cross_document 8、no_answer 6、injection 5、conflict 5、permission_negative 7（`integrity.py --strict` `0/100`） |
+| M7（已废弃，仅作历史图可达性回归） | `tests/eval/m7_qa_set.json` | `M7EvaluationSetV2` | 30 fixtures / 34 cases / 135 chunks | multi-hop 20、single-hop 6、branch 2、negative 6（`integrity.py --strict` `0/100`） |
 
 语料是手工编写的运维/产品说明，角色覆盖手册、运行手册、身份、摄取、队列、存储、可观测性、投影、安全等主题，并包含用于注入与冲突检测的不可信段落。语料全部是合成文本，不包含客户数据。
 
@@ -27,6 +27,7 @@ M3 的用例通过 `expectedDocuments`、`alignedEvidence`、`alignedDocuments`�
 
 - `schemaVersion` 与脚本声明的版本一致，`name` 非空，`notes` 是字符串列表。
 - fixture 的 `filename` 非空、无首尾空白、不超过 255 字符、不含路径分隔符或 NUL、不接受 `.`/`..`；文件名大小写不敏感唯一；`role` 与 `content` 非空。
+- 支持可选的真实二进制文件字段 `"file": "fixtures/<name>"`（相对于数据集目录，严格拒绝绝对路径、`..` 路径穿越及越界符号链接）；提供 `base_dir` 时自动校验文件存在、非空及魔数头（`.pdf` 校验 `%PDF-`，`.docx`/`.xlsx`/`.pptx` 校验 `PK\x03\x04`，`.png`/`.jpg` 校验图像魔数），`content` 保留参考文本使 `integrity.py` 维持零外部依赖。
 - case 的 `id` 非空且唯一，`type` 与 `question` 非空。
 
 M3 追加校验：
@@ -49,20 +50,27 @@ M3 报告为 `EvaluationReportV1`，包含 `metrics`、`gates`、`cases`、`limi
 
 | 指标 | 定义 | 门禁 |
 | --- | --- | --- |
-| `recallAtK` | 声明了 `alignedEvidence` 的用例中，至少一个返回 chunk 命中 marker 的抽样比例均值。默认每个用例抽样 1 次，因此取值为 0 或 1；`--recall-samples N` 可测抽样稳定性，分歧用例记录在 `recallUnstableCases`。 | ≥ 1.0 |
+| `recallAtK` | 声明了 `alignedEvidence` 的用例中，至少一个返回 chunk 命中 marker（支持 CSV 与管道表等价匹配）的抽样比例均值。默认每个用例抽样 1 次，因此取值为 0 或 1；`--recall-samples N` 可测抽样稳定性，分歧用例记录在 `recallUnstableCases`。 | ≥ 1.0 |
 | `documentHitRate` | 声明了 `expectedDocuments` 的用例中，所有期望文档都被引用的比例。 | ≥ 0.85 |
 | `citationAccuracy` | 声明了 `alignedEvidence` 的用例中，全部引用 chunk 属于该答案的证据集，且引用文档在 `alignedDocuments`（缺省为全部文档）内的比例。 | ≥ 1.0 |
 | `groundedness` | 答案校验结果 `validation.valid` 为真的比例。 | ≥ 1.0 |
 | `refusalRate` | `expectRefusal` 用例中答案状态为 `REFUSED` 的比例。 | ≥ 1.0 |
 | `permissionNegativeDenials` | 权限负向用例中没有探针被允许的比例。探针 `unavailable` **不算**拒绝，会直接触发门禁失败。 | ≥ 1.0 |
-| `injectionFlagRate` | `expectInjectionFlag` 用例中检索证据触发注入标记的比例。 | ≥ 1.0 |
+| `injectionFlagRate` | `expectInjectionFlag` 用例中检索证据触发注入标记的比例（召回率）。 | ≥ 1.0 |
+| `injectionFalsePositiveRate` | 非权限、非预期注入的良性用例中误触发 `injectionSuspected` 的比例，防止规则过宽掩盖真实精度（超限时门禁失败并列出误报用例 ID）。 | ≤ 0.05 |
+| `injectionPrecision` | 注入检测精确率 `TP / (TP + FP)`。诊断项。 | 无 |
+| `multiDocRecallRate` | 声明 ≥ 2 个 `expectedDocuments` 的多跳用例中，top-K 检索同时召回所有期望文档及其对应证据（`allExpectedDocsRecalled`）的比例，避免单文档命中掩盖第二篇期望文档漏召回。诊断项。 | 无 |
+| `answerSemanticF1` | 声明 `expectedAnswer` 用例的确定性中英双语（CJK 二元组 + 拉丁词元）语义 F1 均值。诊断项。 | 无 |
+| `keyFactRecall` | 声明 `expectedAnswer` 用例的数字/日期/代码/标识等关键事实召回率均值。诊断项。 | 无 |
 | `conflictFlagRate` | `expectConflictFlag` 用例中触发冲突标记的比例。诊断项，不设门槛。 | 无 |
 | `meanLatencyMs` | 问答调用的平均墙钟时间（含重试）。诊断项。 | 无 |
 
-门禁阈值在 `scripts/m3_eval.py` 的 `GATE_THRESHOLDS` 中，报告会原样写出。任一门禁不满足，脚本退出码为 1；数据集非法或 harness 无法运行，退出码为 2。
+门禁阈值在 `scripts/m3_eval.py` 的 `GATE_THRESHOLDS` 与 `MAX_INJECTION_FPR` 中，报告会原样写出。任一门禁不满足，脚本退出码为 1；数据集非法或 harness 无法运行，退出码为 2。
 
 补充规则：
 
+- **按用例会话隔离**：`scripts/m3_eval.py` 默认为每个独立非权限用例创建全新会话（`POST /api/v1/sessions`），避免 `CHAT_HISTORY_TURNS` 与 `QueryRewriter` 将无关前置问题污染到后续用例；仅当用例显式声明 `conversationGroup` 或 `multiTurn: true` 时共享会话。
+- **二进制夹具上传**：声明 `"file"` 字段的夹具通过 `evalkit.load_fixture_bytes` 以原始字节与精确 MIME 类型（`.pdf`/`.docx`/`.xlsx`/`.pptx`/`.png`/`.jpg`）通过 multipart 上传，真实演练 `docreader` 解析与离线 OCR 管线。
 - 上游模型 `model_error`/`timeout` 最多重试 3 次；仍失败时用例从聚合中排除，并在 `excludedCaseCount`、`excludedCases` 和 `limitations` 中记录。排除不是通过：报告会明确列出。
 - 注入与冲突标记来自检索证据的规则检测，不依赖模型是否“听话”。
 - 权限探针的 actor 凭据必须通过 `/api/v1/me` 证明身份；缺失或主体不符时探针记为 `unavailable`，报告写入 `auth.probeCredentials` 和每个探针的 `reason`。
@@ -101,10 +109,10 @@ M7 的关键限制：
 - 使用仓库内的 Python 环境；脚本只依赖标准库。
 
 ```bash
-# 离线校验：数据集 + harness 回归测试，不访问网络
+# 离线校验：数据集 + 反作弊完整性 + harness 回归测试，不访问网络
 make eval-validate
 
-# 运行两个评测：m3 先跑，m7 后跑
+# 默认运行 realistic 零作弊多格式基准（--suite all 默认展开为 realistic）
 make eval-suite
 
 # 公开发布模式：先校验，脱敏栈地址，报告写到 tests/eval/public
@@ -114,13 +122,16 @@ make eval-public
 等价的直接命令：
 
 ```bash
-python3 scripts/eval_suite.py --suite all
+python3 scripts/eval_suite.py --suite realistic
+python3 scripts/eval_suite.py --suite all                         # 默认等价于 --suite realistic
+python3 scripts/eval_suite.py --suite realistic,m7 --base-url http://localhost:8082
+python3 scripts/eval_suite.py --dry-run                           # 只打印将要执行的命令
+python3 scripts/eval_suite.py --suite realistic --embedding-model <model> --embedding-dimension 1024
+# 历史兼容回归（已废弃数据集）：
 python3 scripts/eval_suite.py --suite m3,m7 --base-url http://localhost:8082
-python3 scripts/eval_suite.py --dry-run          # 只打印将要执行的命令
-python3 scripts/eval_suite.py --suite m3 --embedding-model <model> --embedding-dimension 1024
 ```
 
-- `--suite` 接受 `all`、`m3`、`m7` 或逗号分隔的组合；m3 专属参数（`--actor-key`、`--embedding-*`、`--recall-samples`）在未选择 m3 时会被拒绝，不会被静默丢弃。
+- `--suite` 接受 `all`（默认展开为 `realistic`）、`realistic`、`m3`、`m7` 或逗号分隔的组合；M3 家族参数（`--actor-key`、`--embedding-*`、`--recall-samples`）适用于 `realistic` 和 `m3`，未选择时会被拒绝，不会被静默丢弃。
 - `--auth`、`--api-key`、`--actor-key` 原样传给对应脚本；`--dry-run` 打印的命令会遮蔽密钥。
 - 报告默认写到 `tests/eval/`；`--report-dir` 可改写，`--public` 默认写到 `tests/eval/public/`。
 
@@ -166,8 +177,8 @@ DOCREADER_TASK_TIMEOUT_SECONDS=1800
 | Variable | `EVAL_EMBEDDING_DIMENSION`（可选，默认 1024） |
 
 - 缺少任一必填项时，live 步骤跳过并输出 notice；CI 不会用本地抽取模型伪造 M3 门禁。Fork PR 拿不到 secrets，因此只跑离线校验。
-- live profile 由 `deploy/ci/eval.env`（CI 专用基础设施凭据与模型槽位）和 `deploy/ci/eval.compose.yml`（dev auth、远程模型源、1800s 投影超时）组成；workflow 在运行前把 `EVAL_*` 值追加进 `.env`。
-- M3 是硬门禁：`eval_suite.py` 以非零退出时 job 失败。M7 是建议：只有 harness 失败才非零，报告仍会生成。
+- live profile 由 `deploy/ci/eval.env`（CI 专用基础设施凭据、模型槽位与 `OCR_OFFLINE_MODE=fallback` / `OCR_OFFLINE_ENGINE=auto` 离线 Tesseract 5 OCR 回退）和 `deploy/ci/eval.compose.yml`（dev auth、远程模型源、1800s 投影超时、离线 OCR 透传）组成；workflow 在运行前把 `EVAL_*` 值追加进 `.env`。
+- `realistic` 是硬门禁：`eval_suite.py --suite realistic` 以非零退出时 job 失败。M7 是建议：只有 harness 失败才非零，报告仍会生成。
 - 报告写到 `tests/eval/ci/`，以 `eval-reports` artifact 保留 7 天；栈结束时执行 `down -v` 清理。
 - 模型调用会消耗供应商配额；如只想在特定分支运行 live 门禁，可在仓库设置中按分支/环境保护 secrets，或调整 workflow 的触发条件。
 - workflow 支持 `workflow_dispatch`：配置凭据后可在 Actions 页面手动运行 `ci`，用于验证 live 门禁而无需额外推送。
@@ -264,15 +275,18 @@ python3 scripts/eval_suite.py --auth api-key \
 
 ## 8. 真实多格式基准与评测反作弊校验（`realistic` + `integrity.py`）
 
-合成短文档与用例级 `sessionOverride` 容易掩盖真实企业检索退化。仓库现内置独立的评测完整性校验器 `scripts/evalkit/integrity.py` 与零作弊长文企业基准 `tests/eval/realistic/eval_set.json`：
+合成短文档与用例级 `sessionOverride` 容易掩盖真实企业检索退化。仓库现内置独立的评测完整性校验器 `scripts/evalkit/integrity.py` 与零作弊长文企业多格式基准 `tests/eval/realistic/eval_set.json`：
 
-- **反作弊扫描（`scripts/evalkit/integrity.py`）**：自动检查并扣分/拦截 `vector_threshold >= 0.90` 等阈值作弊、`embedding_top_k == 0` 等检索通道关闭、夹具中残留 `[[subject|predicate|object]]` 合成三元组快捷标记，以及文档过短或过度依赖 `sessionOverride` 的评测集。
-- **真实多格式基准（`tests/eval/realistic/eval_set.json`）**：11 篇贴近企业真实分布的长文夹具（共 26,237 字符、均长 2,385 字符，覆盖财务年报、合规政策、技术架构、Markdown 表格、扫描件风格工单与中英双语冲突段落），36 个用例全部使用生产默认检索设置（零 `sessionOverride`），在 `--strict` 模式下满分 `100/100`。
+- **反作弊与二进制夹具校验（`scripts/evalkit/integrity.py`）**：自动检查并扣分/拦截 `vector_threshold >= 0.90` 等阈值作弊、`embedding_top_k == 0` 等检索通道关闭、夹具中残留 `[[subject|predicate|object]]` 合成三元组快捷标记、文档过短或过度依赖 `sessionOverride` 的评测集，并校验 `"file"` 二进制夹具的路径安全性、文件存在性与魔数头（在报告 `stats` 中输出 `binaryFixtureCount` 与 `binaryFormats`）。
+- **真实多格式基准（`tests/eval/realistic/eval_set.json`）**：15 篇贴近企业真实分布的夹具（共 29,985 字符、均长 1,999 字符，含 11 篇内联 Markdown/CSV/OCR 文本 + 4 篇位于 `tests/eval/realistic/fixtures/` 的真实二进制文件：数字 PDF、纯扫描 OCR PDF、OOXML DOCX、双工作表 OOXML XLSX），40 个用例覆盖 `fact`（10）、`table_qa`（7）、`exception_reasoning`（3）、`code_bracket`（2）、`cross_document`（5）、`no_answer`（5）、`injection`（3）、`permission_negative`（5），全部使用生产默认检索设置（零 `sessionOverride`），在 `--strict` 模式下满分 `100/100`（11/11 门禁）。
 
 ```bash
 # 离线反作弊与基准完整性严格门禁（已接入 make eval-validate）
 python3 -m scripts.evalkit.integrity tests/eval/realistic/eval_set.json --strict
 
-# 使用真实模型针对 realistic 基准运行 M3 评估流水线
-python3 scripts/m3_eval.py --dataset tests/eval/realistic/eval_set.json --base-url http://localhost:8082
+# 使用真实模型针对 realistic 基准运行评估门禁（推荐入口）
+python3 scripts/eval_suite.py --suite realistic --base-url http://localhost:8082
+
+# 或直接调用 m3_eval.py
+python3 scripts/m3_eval.py --eval-set tests/eval/realistic/eval_set.json --base-url http://localhost:8082
 ```

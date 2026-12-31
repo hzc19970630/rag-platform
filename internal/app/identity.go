@@ -16,6 +16,10 @@ func identityOptions(cfg config.AuthConfig) identity.AuthOptions {
 		ActiveKeyID:       cfg.ActiveKeyID,
 		DevAuthEnabled:    cfg.DevAuthEnabled,
 		APIKeyPepper:      cfg.APIKeyPepper,
+		MFA: identity.MFAOptions{
+			Issuer:              cfg.MFA.Issuer,
+			ChallengeTTLSeconds: cfg.MFA.ChallengeTTLSeconds,
+		},
 		OIDC: identity.OIDCOptions{
 			Enabled:       cfg.OIDC.Enabled,
 			Issuer:        cfg.OIDC.Issuer,
@@ -62,6 +66,7 @@ func identityOptions(cfg config.AuthConfig) identity.AuthOptions {
 		},
 		LocalAdmin: identity.LocalAdminOptions{
 			Enabled:            cfg.LocalAdmin.Enabled,
+			MFARequired:        cfg.LocalAdmin.MFARequired,
 			RateLimitPerMinute: cfg.LocalAdmin.RateLimitPerMinute,
 			PasswordMinLength:  cfg.LocalAdmin.PasswordMinLength,
 		},

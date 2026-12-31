@@ -24,6 +24,7 @@ const CODE_KEYS: Record<string, string> = {
   unauthenticated: "errors.codes.unauthenticated",
   forbidden: "errors.codes.forbidden",
   password_change_required: "errors.codes.password_change_required",
+  mfa_setup_required: "errors.codes.mfa_setup_required",
   not_found: "errors.codes.not_found",
   conflict: "errors.codes.conflict",
   legal_hold_active: "errors.codes.legal_hold_active",

@@ -766,9 +766,9 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 
 ## 27. 连接器插件化与源权限 ACL 映射（D4）
 
-- **进程外 HTTP 插件协议（`connector-plugin/v1`）**：为保持主镜像 `CGO_ENABLED=0` 静态二进制与只读根文件系统安全边界，平台**不加载** Go `.so` 动态库也不通过 `os/exec` 拉起子进程，而是通过运维显式配置的 `CONNECTOR_PLUGIN_DIR`（目录内 `*.json` 清单）或 `CONNECTOR_PLUGINS_JSON` 在 `api` 与 `worker` 启动时同步注册外部 HTTP 连接器插件。
-  - **清单字段**：`schemaVersion: "connector-plugin/v1"`、`type`（不可与内置 `http_manifest`/`s3`/`enterprise_dms`/`webdav` 冲突）、`displayName`、`endpoint`（插件服务基础 URL）、可选 `authHeader` + `authSecretEnv`（仅引用环境变量名且必须以 `CONNECTOR_PLUGIN_SECRET_` 为前缀，绝不将密钥写死在清单中）、`supportedCredentialTypes`、`supportsSourceAcl`、`timeoutSeconds`。
-  - **协议端点**：插件服务实现 `POST /v1/test`、`POST /v1/manifest`（返回 `defaultAcl` 与逐条 `items[].acl`）与 `POST /v1/fetch`（返回原始文件字节流）。所有请求统一走平台 `Fetcher.DoRequest`（复用 SSRF 校验、云元数据 IP 封禁、每连接器限流与清单/文件体积上限）。
+- **进程外 HTTP 插件协议（`connector-plugin/v2`，向后兼容 `v1`）**：为保持主镜像 `CGO_ENABLED=0` 静态二进制与只读根文件系统安全边界，平台**不加载** Go `.so` 动态库也不通过 `os/exec` 拉起子进程，而是通过运维显式配置的 `CONNECTOR_PLUGIN_DIR`（目录内 `*.json` 清单）或 `CONNECTOR_PLUGINS_JSON` 在 `api` 与 `worker` 启动时同步注册外部 HTTP 连接器插件。
+  - **清单字段**：`schemaVersion: "connector-plugin/v2"`（兼容 `"connector-plugin/v1"`）、`type`（不可与内置 `http_manifest`/`s3`/`enterprise_dms`/`webdav` 冲突）、`displayName`、`endpoint`（插件服务基础 URL）、可选 `requireTls`、`authHeader` + `authSecretEnv` 与 HMAC-SHA256 签名密钥 `signingSecretEnv`（均仅引用环境变量名且必须以 `CONNECTOR_PLUGIN_SECRET_` 为前缀，绝不将密钥写死在清单中；请求携带 `X-Rag-Plugin-Timestamp` / `X-Rag-Plugin-Signature` 头）、`supportedCredentialTypes`、`supportsSourceAcl`、`timeoutSeconds` 与每插件熔断器配置。
+  - **协议端点**：`v2` 插件服务实现 `GET /v2/schema`、`POST /v2/test`、`POST /v2/manifest`（支持游标分页、`deletedExternalIds` 显式删除列表、`defaultAcl` 与逐条 `items[].acl`）与 `POST /v2/fetch`（返回原始文件字节流），同时向下兼容 `/v1/test`、`/v1/manifest`、`/v1/fetch`。所有请求统一走平台 `Fetcher.DoRequest`（复用 SSRF 校验、云元数据 IP 封禁、每连接器限流、每插件熔断与清单/文件体积上限）；仓库 `examples/connector-plugins/` 提供飞书、企微、钉钉与 Confluence/SharePoint 4 个零依赖参考插件。
   - **动态发现与健康检查**：`GET /api/v1/connector-types` 返回内置连接器与已加载外部插件元数据；`GET /api/v1/tenant/config/health` 自动报告 `connectors.plugins` 状态。
 - **三种 `aclMode` 权限映射模式**：
   - `knowledge_base`（默认）：100% 沿用既有知识库及目标目录权限，零额外 SQL/检索开销。
@@ -778,4 +778,4 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
     - 外部标识未匹配任何租户主体时**默认拒绝（Fail-Closed）**，并在 `GET /api/v1/connectors/:id/permissions` 中告警 `unmappedKeys` 与 `itemAclSummary.unmappedDocuments`。
     - 支持父部门到子部门向下继承、SCIM 2.0 组 `externalId`/名称自动匹配、显式映射规则（`rules`）与路径前缀规则（`pathRules`，适用于 S3/WebDAV）。
     - **ACL-only 增量热更新**：源文档内容版本未变但 ACL 变化时，凭 `connector_items.acl_hash` 仅热更新 `document_source_acls` 并递增知识库 `acl_version`，**零文件重下、零重解析、零重嵌入**；删除 `source_item_acl` 连接器时刻意保留既有 `document_source_acls`，避免已同步涉密文档暴露。
-- **实栈验收命令**：`make d4-acceptance`（`scripts/d4_acceptance.sh`，隔离 PostgreSQL + Redis + MinIO + Docreader + 独立 HTTP `connector-plugin/v1` sidecar + API + Worker + `TENANT_RLS_MODE=enforce`）。
+- **实栈验收命令**：`make d4-acceptance`（`scripts/d4_acceptance.sh`，隔离 PostgreSQL + Redis + MinIO + Docreader + 独立 HTTP `connector-plugin/v2`（兼容 `v1`）sidecar + API + Worker + `TENANT_RLS_MODE=enforce`）。

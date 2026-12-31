@@ -11,6 +11,7 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "e2e": "playwright test",
+    "e2e:real-auth": "playwright test --config=playwright.real-auth.config.ts",
     "e2e:headed": "playwright test --headed",
     "e2e:report": "playwright show-report",
     "e2e:typecheck": "tsc --noEmit -p tsconfig.e2e.json"

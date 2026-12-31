@@ -3,6 +3,7 @@ package tenantdb
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -727,6 +728,333 @@ func TestP1TenantInjectionBypassesClosed(t *testing.T) {
 		}
 		if len(noTenantFieldRows) != 1 || noTenantFieldRows[0].ID != "a-1" {
 			t.Fatalf("struct without TenantID field bypassed tenant scoping: %+v", noTenantFieldRows)
+		}
+	})
+}
+
+func assertInjectRowsUnchanged(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	var rows []injectTestRow
+	if err := Unscoped(db, "verify rows unchanged").Order("id ASC").Find(&rows).Error; err != nil {
+		t.Fatalf("load rows: %v", err)
+	}
+	if len(rows) != 2 ||
+		rows[0].ID != "a-1" || rows[0].TenantID != "tenant-a" || rows[0].Name != "a" ||
+		rows[1].ID != "b-1" || rows[1].TenantID != "tenant-b" || rows[1].Name != "b" {
+		t.Fatalf("unscoped write mutated rows: %+v", rows)
+	}
+}
+
+func TestInjectTenantWritePreservesErrMissingWhereClause(t *testing.T) {
+	ctx := tenantContext("tenant-a")
+
+	t.Run("unscoped writes fail closed with ErrMissingWhereClause and modify zero rows", func(t *testing.T) {
+		cases := []struct {
+			name string
+			run  func(db *gorm.DB) *gorm.DB
+		}{
+			{
+				name: "Delete zero struct",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Delete(&injectTestRow{})
+				},
+			},
+			{
+				name: "Model zero struct Update",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Model(&injectTestRow{}).Update("name", "wiped")
+				},
+			},
+			{
+				name: "Model zero struct Updates map",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Model(&injectTestRow{}).Updates(map[string]any{"name": "wiped"})
+				},
+			},
+			{
+				name: "Model zero struct Updates struct with PK on Dest",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Model(&injectTestRow{}).Updates(&injectTestRow{ID: "a-1", Name: "wiped"})
+				},
+			},
+			{
+				name: "Model typed nil pointer Select Updates struct with PK on Dest",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Model((*injectTestRow)(nil)).Select("name").Updates(&injectTestRow{ID: "a-1", Name: "wiped"})
+				},
+			},
+			{
+				name: "Model with PK Delete non-addressable zero struct",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Model(&injectTestRow{ID: "a-1"}).Delete(injectTestRow{})
+				},
+			},
+			{
+				name: "Table Update without WHERE",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Table("chunks").Update("name", "wiped")
+				},
+			},
+			{
+				name: "Delete empty slice",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Delete(&[]injectTestRow{})
+				},
+			},
+			{
+				name: "Delete slice containing zero-PK element",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Delete(&[]injectTestRow{{ID: "a-1"}, {}})
+				},
+			},
+			{
+				name: "Delete with empty clause.Where{}",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Clauses(clause.Where{}).Delete(&injectTestRow{})
+				},
+			},
+			{
+				name: "Update with nested nil/empty clause.Where",
+				run: func(db *gorm.DB) *gorm.DB {
+					return db.WithContext(ctx).Clauses(&clause.Where{
+						Exprs: []clause.Expression{nil, clause.Where{}, clause.AndConditions{}},
+					}).Model(&injectTestRow{}).Update("name", "wiped")
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db := openInjectDB(t)
+				res := tc.run(db)
+				if !errors.Is(res.Error, gorm.ErrMissingWhereClause) {
+					t.Fatalf("%s error = %v, want gorm.ErrMissingWhereClause", tc.name, res.Error)
+				}
+				if res.RowsAffected != 0 {
+					t.Fatalf("%s RowsAffected = %d, want 0", tc.name, res.RowsAffected)
+				}
+				assertInjectRowsUnchanged(t, db)
+			})
+		}
+	})
+
+	t.Run("valid primary-key writes succeed for tenant-a and affect zero rows for tenant-b", func(t *testing.T) {
+		db := openInjectDB(t)
+
+		// 1. Model(&existing).Updates(map)
+		res := db.WithContext(ctx).Model(&injectTestRow{ID: "b-1"}).Updates(map[string]any{"name": "hacked"})
+		if res.Error != nil || res.RowsAffected != 0 {
+			t.Fatalf("cross-tenant Model(PK).Updates = (rows=%d, err=%v), want (0, nil)", res.RowsAffected, res.Error)
+		}
+		res = db.WithContext(ctx).Model(&injectTestRow{ID: "a-1"}).Updates(map[string]any{"name": "updated-map"})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("same-tenant Model(PK).Updates = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+
+		// 2. Updates(&existing) without separate Model
+		res = db.WithContext(ctx).Updates(&injectTestRow{ID: "b-1", Name: "hacked"})
+		if res.Error != nil || res.RowsAffected != 0 {
+			t.Fatalf("cross-tenant Updates(PK) = (rows=%d, err=%v), want (0, nil)", res.RowsAffected, res.Error)
+		}
+		res = db.WithContext(ctx).Updates(&injectTestRow{ID: "a-1", Name: "updated-struct"})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("same-tenant Updates(PK) = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+
+		// 3. Save(&existing)
+		res = db.WithContext(ctx).Save(&injectTestRow{ID: "a-1", TenantID: "tenant-a", Name: "saved-a"})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("same-tenant Save(PK) = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+		var savedA injectTestRow
+		if err := Unscoped(db, "verify saved row").First(&savedA, "id = ?", "a-1").Error; err != nil || savedA.Name != "saved-a" {
+			t.Fatalf("saved row = %+v, err=%v", savedA, err)
+		}
+
+		// 4. Delete(&existing) and addressable Model(&existing).Delete(&zero)
+		res = db.WithContext(ctx).Delete(&injectTestRow{ID: "b-1"})
+		if res.Error != nil || res.RowsAffected != 0 {
+			t.Fatalf("cross-tenant Delete(PK) = (rows=%d, err=%v), want (0, nil)", res.RowsAffected, res.Error)
+		}
+		res = db.WithContext(ctx).Model(&injectTestRow{ID: "b-1"}).Delete(&injectTestRow{})
+		if res.Error != nil || res.RowsAffected != 0 {
+			t.Fatalf("cross-tenant Model(PK).Delete(&zero) = (rows=%d, err=%v), want (0, nil)", res.RowsAffected, res.Error)
+		}
+		res = db.WithContext(ctx).Model(&injectTestRow{ID: "a-1"}).Delete(&injectTestRow{})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("same-tenant Model(PK).Delete(&zero) = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+		if err := db.WithContext(ctx).Create(&injectTestRow{ID: "a-1", Name: "a1-restored"}).Error; err != nil {
+			t.Fatalf("restore a-1: %v", err)
+		}
+		res = db.WithContext(ctx).Delete(&injectTestRow{ID: "a-1"})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("same-tenant Delete(PK) = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+
+		// 5. Delete(&Model{}, "id = ?", id) inline condition
+		if err := db.WithContext(ctx).Create(&injectTestRow{ID: "a-2", Name: "a2"}).Error; err != nil {
+			t.Fatalf("seed a-2: %v", err)
+		}
+		res = db.WithContext(ctx).Delete(&injectTestRow{}, "id = ?", "b-1")
+		if res.Error != nil || res.RowsAffected != 0 {
+			t.Fatalf("cross-tenant inline Delete = (rows=%d, err=%v), want (0, nil)", res.RowsAffected, res.Error)
+		}
+		res = db.WithContext(ctx).Delete(&injectTestRow{}, "id = ?", "a-2")
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("same-tenant inline Delete = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+
+		// 6. Delete(&[]Row{{ID: ...}}) slice with all PKs populated scopes to tenant-a only
+		if err := db.WithContext(ctx).Create(&injectTestRow{ID: "a-3", Name: "a3"}).Error; err != nil {
+			t.Fatalf("seed a-3: %v", err)
+		}
+		res = db.WithContext(ctx).Delete(&[]injectTestRow{{ID: "a-3"}, {ID: "b-1"}})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("slice Delete = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+
+		// Verify tenant-b row survived every operation untouched.
+		var rowB injectTestRow
+		if err := Unscoped(db, "verify tenant-b untouched").First(&rowB, "id = ?", "b-1").Error; err != nil || rowB.Name != "b" {
+			t.Fatalf("tenant-b row was altered or removed: %+v err=%v", rowB, err)
+		}
+	})
+
+	t.Run("AllowGlobalUpdate scopes writes to context tenant only", func(t *testing.T) {
+		db := openInjectDB(t)
+		if err := db.WithContext(ctx).Create(&injectTestRow{ID: "a-2", Name: "a2"}).Error; err != nil {
+			t.Fatalf("seed a-2: %v", err)
+		}
+
+		res := db.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: true}).Model(&injectTestRow{}).Update("name", "bulk-a")
+		if res.Error != nil || res.RowsAffected != 2 {
+			t.Fatalf("AllowGlobalUpdate Update = (rows=%d, err=%v), want (2, nil)", res.RowsAffected, res.Error)
+		}
+		var rowB injectTestRow
+		if err := Unscoped(db, "verify tenant-b after global update").First(&rowB, "id = ?", "b-1").Error; err != nil || rowB.Name != "b" {
+			t.Fatalf("AllowGlobalUpdate Update mutated tenant-b: %+v err=%v", rowB, err)
+		}
+
+		res = db.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&injectTestRow{})
+		if res.Error != nil || res.RowsAffected != 2 {
+			t.Fatalf("AllowGlobalUpdate Delete = (rows=%d, err=%v), want (2, nil)", res.RowsAffected, res.Error)
+		}
+		var remaining []injectTestRow
+		if err := Unscoped(db, "verify tenant-b after global delete").Find(&remaining).Error; err != nil {
+			t.Fatalf("load remaining: %v", err)
+		}
+		if len(remaining) != 1 || remaining[0].ID != "b-1" || remaining[0].TenantID != "tenant-b" {
+			t.Fatalf("AllowGlobalUpdate Delete removed wrong rows: %+v", remaining)
+		}
+	})
+
+	t.Run("MustScoped updates tenant-a only without ErrMissingWhereClause", func(t *testing.T) {
+		db := openInjectDB(t)
+		res := MustScoped(db.WithContext(ctx), "tenant-a").Model(&injectTestRow{}).Updates(map[string]any{"name": "scoped-a"})
+		if res.Error != nil || res.RowsAffected != 1 {
+			t.Fatalf("MustScoped Updates = (rows=%d, err=%v), want (1, nil)", res.RowsAffected, res.Error)
+		}
+		var rows []injectTestRow
+		if err := Unscoped(db, "verify scoped update").Order("id ASC").Find(&rows).Error; err != nil {
+			t.Fatalf("load rows: %v", err)
+		}
+		if len(rows) != 2 || rows[0].Name != "scoped-a" || rows[1].Name != "b" {
+			t.Fatalf("MustScoped Updates produced unexpected rows: %+v", rows)
+		}
+	})
+
+	t.Run("hasUpdatePrimaryKeyCondition, hasDeletePrimaryKeyCondition, and hasExistingWhereClause edge cases", func(t *testing.T) {
+		db := openInjectDB(t)
+		stmt := &gorm.Statement{DB: db, Context: ctx}
+		if err := stmt.Parse(&injectTestRow{}); err != nil {
+			t.Fatalf("parse schema: %v", err)
+		}
+
+		if hasUpdatePrimaryKeyCondition(nil) || hasDeletePrimaryKeyCondition(nil) {
+			t.Fatal("nil statement must return false")
+		}
+		if hasUpdatePrimaryKeyCondition(&gorm.Statement{}) || hasDeletePrimaryKeyCondition(&gorm.Statement{}) {
+			t.Fatal("nil schema must return false")
+		}
+		if hasExistingWhereClause(nil) {
+			t.Fatal("nil statement WHERE must return false")
+		}
+
+		// Maps, primitives, nil pointers, zero structs, wrong struct types, and slices with nil elements return false.
+		for name, val := range map[string]any{
+			"map":             map[string]any{"id": "a-1"},
+			"primitive":       "a-1",
+			"nil_ptr":         (*injectTestRow)(nil),
+			"zero_struct":     injectTestRow{},
+			"wrong_struct":    injectDocRow{ID: "a-1"},
+			"slice_with_nil":  []*injectTestRow{{ID: "a-1"}, nil},
+			"empty_ptr_slice": []*injectTestRow{},
+		} {
+			s := &gorm.Statement{DB: db, Context: ctx, Schema: stmt.Schema, ReflectValue: reflect.ValueOf(val)}
+			if hasUpdatePrimaryKeyCondition(s) {
+				t.Errorf("hasUpdatePrimaryKeyCondition(%s) = true, want false", name)
+			}
+			if hasDeletePrimaryKeyCondition(s) {
+				t.Errorf("hasDeletePrimaryKeyCondition(%s) = true, want false", name)
+			}
+		}
+
+		// Update checks ONLY ReflectValue and NEVER falls back to Dest or Model separately.
+		if hasUpdatePrimaryKeyCondition(&gorm.Statement{
+			DB:      db,
+			Context: ctx,
+			Schema:  stmt.Schema,
+			Model:   &injectTestRow{ID: "a-1"},
+			Dest:    &injectTestRow{ID: "a-1"},
+		}) {
+			t.Fatal("hasUpdatePrimaryKeyCondition must not fall back to Model/Dest when ReflectValue is invalid")
+		}
+
+		// Delete falls back to Model ONLY when ReflectValue is valid, addressable, and Dest != Model.
+		nonAddrZero := injectTestRow{}
+		if hasDeletePrimaryKeyCondition(&gorm.Statement{
+			DB:           db,
+			Context:      ctx,
+			Schema:       stmt.Schema,
+			Model:        &injectTestRow{ID: "a-1"},
+			Dest:         nonAddrZero,
+			ReflectValue: reflect.ValueOf(nonAddrZero),
+		}) {
+			t.Fatal("hasDeletePrimaryKeyCondition must return false when ReflectValue is non-addressable")
+		}
+		addrZero := &injectTestRow{}
+		if !hasDeletePrimaryKeyCondition(&gorm.Statement{
+			DB:           db,
+			Context:      ctx,
+			Schema:       stmt.Schema,
+			Model:        &injectTestRow{ID: "a-1"},
+			Dest:         addrZero,
+			ReflectValue: reflect.ValueOf(addrZero).Elem(),
+		}) {
+			t.Fatal("hasDeletePrimaryKeyCondition must use Model when ReflectValue is addressable and Dest != Model")
+		}
+
+		// Pointer-to-slice and array in ReflectValue return true when all PKs are non-zero.
+		for name, rv := range map[string]reflect.Value{
+			"ptr_slice": reflect.ValueOf(&[]*injectTestRow{{ID: "a-1"}}),
+			"array":     reflect.ValueOf([1]injectTestRow{{ID: "a-1"}}),
+		} {
+			s := &gorm.Statement{DB: db, Context: ctx, Schema: stmt.Schema, ReflectValue: rv}
+			if !hasUpdatePrimaryKeyCondition(s) {
+				t.Errorf("hasUpdatePrimaryKeyCondition(%s) = false, want true", name)
+			}
+			if !hasDeletePrimaryKeyCondition(s) {
+				t.Errorf("hasDeletePrimaryKeyCondition(%s) = false, want true", name)
+			}
+		}
+
+		// Typed nil pointer in Clauses["WHERE"] returns false.
+		nilWhereStmt := &gorm.Statement{Clauses: map[string]clause.Clause{
+			"WHERE": {Name: "WHERE", Expression: (*clause.Where)(nil)},
+		}}
+		if hasExistingWhereClause(nilWhereStmt) {
+			t.Fatal("typed nil *clause.Where must return false")
 		}
 	})
 }

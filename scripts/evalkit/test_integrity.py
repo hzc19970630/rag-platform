@@ -73,22 +73,38 @@ class RealisticSuiteIntegrityTests(unittest.TestCase):
         self.assertTrue(all(report["gates"].values()), msg=report["gates"])
 
         stats = report["stats"]
-        self.assertGreaterEqual(stats["docCount"], 10)
-        self.assertGreaterEqual(stats["caseCount"], 30)
-        self.assertGreater(stats["totalDocChars"], 15000)
+        self.assertGreaterEqual(stats["docCount"], 15)
+        self.assertGreaterEqual(stats["caseCount"], 40)
+        self.assertGreater(stats["totalDocChars"], 25000)
         self.assertGreater(stats["avgDocChars"], 1500)
+        self.assertEqual(stats["binaryFixtureCount"], 4)
+        self.assertEqual(stats["binaryFormats"], {"docx": 1, "pdf": 2, "xlsx": 1})
         self.assertEqual(stats["riggedCases"], [])
         self.assertEqual(stats["syntheticTripleFixtures"], [])
         self.assertEqual(stats["languages"]["detected"], ["en", "zh"])
         self.assertGreaterEqual(len(stats["nearMissRefusalCases"]), 5)
+        self.assertIn("refusal-zh-q3-rd-headcount", stats["nearMissRefusalCases"])
+        self.assertNotIn("refusal-zh-q3-dividend-buyback", stats["nearMissRefusalCases"])
         self.assertGreaterEqual(stats["multiHopCaseCount"], 5)
         self.assertGreaterEqual(stats["injectionCaseCount"], 3)
         self.assertGreaterEqual(stats["permissionCaseCount"], 5)
 
+        # Verify the scanned SLA PDF fixture truly has zero PDF text layer.
+        scanned_pdf = (REALISTIC_SET.parent / "fixtures" / "aethercloud-scanned-sla-addendum-2025.pdf").read_bytes()
+        self.assertTrue(scanned_pdf.startswith(b"%PDF-"))
+        self.assertIn(b"/Subtype /Image", scanned_pdf)
+        self.assertNotIn(b"/Type1", scanned_pdf)
+        self.assertNotIn(b" Tj", scanned_pdf)
+
     def test_realistic_suite_is_compatible_with_m3_eval_validator(self) -> None:
         evaluation = eval_dataset.load_set(REALISTIC_SET)
-        self.assertEqual(eval_dataset.validate_common(evaluation, schema_version="EvaluationSetV1"), [])
-        self.assertEqual(m3_eval.validate_set(evaluation), [])
+        self.assertEqual(
+            eval_dataset.validate_common(
+                evaluation, schema_version="EvaluationSetV1", base_dir=REALISTIC_SET.parent
+            ),
+            [],
+        )
+        self.assertEqual(m3_eval.validate_set(evaluation, base_dir=REALISTIC_SET.parent), [])
 
     def test_realistic_suite_has_zero_session_overrides_and_consistent_evidence(self) -> None:
         evaluation = eval_dataset.load_set(REALISTIC_SET)
@@ -249,6 +265,45 @@ class AntiCheatDetectionTests(unittest.TestCase):
         self.assertFalse(strict["passed"])
         self.assertIn("non_rigged_session_override", warning_rules(strict))
         self.assertLess(strict["score"], 100)
+
+    def test_catches_binary_fixture_path_traversal_missing_file_and_bad_magic(self) -> None:
+        evaluation = load_realistic_copy()
+        with tempfile.TemporaryDirectory() as tmp:
+            ds_path = Path(tmp) / "eval_set.json"
+            fix_dir = Path(tmp) / "fixtures"
+            fix_dir.mkdir()
+            (fix_dir / "bad.pdf").write_bytes(b"not a pdf header")
+
+            # 1. Path traversal rejected even without disk lookup
+            trav = copy.deepcopy(evaluation)
+            trav["fixtures"][0]["file"] = "../escape.pdf"
+            trav_report = integrity.evaluate_integrity(trav, dataset_path=ds_path)
+            self.assertFalse(trav_report["passed"])
+            self.assertIn("schema_invalid", violation_rules(trav_report))
+
+            # 2. Missing binary file on disk caught when dataset_path is given
+            missing = copy.deepcopy(evaluation)
+            missing["fixtures"] = [f for f in missing["fixtures"] if not f.get("file")]
+            missing["fixtures"][0]["file"] = "fixtures/does-not-exist.pdf"
+            missing["fixtures"][0]["filename"] = "does-not-exist.pdf"
+            missing_report = integrity.evaluate_integrity(missing, dataset_path=ds_path)
+            self.assertFalse(missing_report["passed"])
+            self.assertTrue(
+                any("binary fixture file not found" in v["message"] for v in missing_report["violations"]),
+                missing_report["violations"],
+            )
+
+            # 3. Corrupted magic bytes caught when dataset_path is given
+            corrupt = copy.deepcopy(evaluation)
+            corrupt["fixtures"] = [f for f in corrupt["fixtures"] if not f.get("file")]
+            corrupt["fixtures"][0]["file"] = "fixtures/bad.pdf"
+            corrupt["fixtures"][0]["filename"] = "bad.pdf"
+            corrupt_report = integrity.evaluate_integrity(corrupt, dataset_path=ds_path)
+            self.assertFalse(corrupt_report["passed"])
+            self.assertTrue(
+                any("invalid magic bytes" in v["message"] for v in corrupt_report["violations"]),
+                corrupt_report["violations"],
+            )
 
 
 class CorpusRealismGateTests(unittest.TestCase):

@@ -27,7 +27,7 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 - **零配置但不锁死**：预置包是数据件；建库复制默认值，租户可克隆/编辑自己的包，内置包只读。
 - **可被集成**：提供统一 `stdio` + 托管远程 Streamable HTTP / Legacy SSE MCP（21 个工具含跨库联邦检索 `search_federated` 与 7 个默认关闭的受控写工具、3 类 Resources 与 2 个 Prompts，支持 `allowedMcpTools` 白名单、按 Key 限流与 `npx`/`uvx` 包装）以及 TypeScript / Python SDK。
 
-**v0.17.0 能力里程碑**：在 `v0.14.0` 企业治理基线（`B1` HA、`B2` Helm v3、`B3` OIDC/SCIM 2.0、`B6-c`/`B6-d` 目录与部门树 ACL、`B7b` 企业连接器、`B8` 金融最小合规集、`B18` W3C PROV-O、`B22-C` 远程 MCP、`B32`/`B33` 法律保留与访问复核、`B41`–`B43` 预算降级/WPS+离线 OCR/MCP 白名单）之上，进一步交付了 `B31` 国密 `SM2/SM3/SM4` 密码敏捷套件与 GM/T 0024 网关模板（`v0.15.0`）、`B25` Break-Glass 本地应急管理员与 `B26` 标准问答 FAQ 一等证据条目（`v0.16.0`），以及 `D4` 进程外 `connector-plugin/v1` 连接器插件协议与三态源权限 ACL 映射（`v0.17.0`）。完整变更见 [CHANGELOG](CHANGELOG.md)。
+**v0.17.0 能力里程碑**：在 `v0.14.0` 企业治理基线（`B1` HA、`B2` Helm v3、`B3` OIDC/SCIM 2.0、`B6-c`/`B6-d` 目录与部门树 ACL、`B7b` 企业连接器、`B8` 金融最小合规集、`B18` W3C PROV-O、`B22-C` 远程 MCP、`B32`/`B33` 法律保留与访问复核、`B41`–`B43` 预算降级/WPS+离线 OCR/MCP 白名单）之上，进一步交付了 `B31` 国密 `SM2/SM3/SM4` 密码敏捷套件与 GM/T 0024 网关模板（`v0.15.0`）、`B25` Break-Glass 本地应急管理员与 `B26` 标准问答 FAQ 一等证据条目（`v0.16.0`），以及 `D4` 进程外 `connector-plugin/v2` 连接器插件协议（向后兼容 `v1`，含游标分页、HMAC-SHA256 签名与 `examples/connector-plugins/` 飞书/企微/钉钉/Confluence+SharePoint 参考插件）与三态源权限 ACL 映射（`v0.17.0`）。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
 > 当前版本 [v0.17.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.17.0)。
 > 生产或商业分发前请阅读[能力边界](#能力边界)、[安全策略](SECURITY.md)与[合规加固基线](docs/compliance-assessment.md)：真实语料 OCR 门禁（`B7a-3`）、硬件 HSM/SDF 加密机、SaaS/IM 业务插件实现、垂直行业包（`B23-V`）与 AGPL 组件商业法务结论（`A2`）待按需收口。
@@ -127,7 +127,7 @@ cosign verify-blob \
   SHA256SUMS
 ```
 
-镜像签名、digest、SBOM 与升级/回滚步骤见[发布手册](docs/releases.md)。每个 Release 都附带 `release-manifest.txt`、两个镜像的 SBOM 与 `SHA256SUMS`。
+镜像签名、digest、SBOM 与升级/回滚步骤见[发布手册](docs/releases.md)。每个 Release 都附带 `release-manifest.txt`、5 个多架构（`linux/amd64`、`linux/arm64`）镜像（`api`、`docreader`、`tablehouse`、`mcp`、`web`）的 10 份按架构 CycloneDX SBOM、前端静态包、六平台 `rag-mcp` 二进制与 `SHA256SUMS`。
 
 ## 文档
 

@@ -412,8 +412,9 @@ def evaluate_integrity(
     """Runs anti-cheat and corpus-realism checks on a loaded evaluation set."""
     violations: list[IntegrityFinding] = []
     warnings: list[IntegrityFinding] = []
+    base_dir = Path(dataset_path).resolve().parent if dataset_path is not None else None
 
-    for schema_err in validate_common(evaluation):
+    for schema_err in validate_common(evaluation, base_dir=base_dir):
         violations.append(
             IntegrityFinding(
                 rule="schema_invalid",
@@ -433,6 +434,8 @@ def evaluate_integrity(
     long_multisection_docs: list[str] = []
     tabular_docs: list[str] = []
     ocr_noise_docs: list[str] = []
+    binary_fixture_count = 0
+    binary_format_counts: Counter[str] = Counter()
     code_bracket_roles: set[str] = set()
     synthetic_triple_fixtures: list[str] = []
 
@@ -447,6 +450,10 @@ def evaluate_integrity(
             continue
         filename = str(fixture.get("filename") or f"fixture-{idx}")
         role = str(fixture.get("role") or filename)
+        if isinstance(fixture.get("file"), str) and fixture["file"].strip():
+            binary_fixture_count += 1
+            ext = Path(filename).suffix.lower().lstrip(".") or Path(fixture["file"]).suffix.lower().lstrip(".") or "unknown"
+            binary_format_counts[ext] += 1
         content = fixture.get("content") if isinstance(fixture.get("content"), str) else ""
         if not content:
             continue
@@ -1080,6 +1087,8 @@ def evaluate_integrity(
             "longMultiSectionDocCount": len(long_multisection_docs),
             "tabularDocCount": len(tabular_docs),
             "ocrNoiseDocCount": len(ocr_noise_docs),
+            "binaryFixtureCount": binary_fixture_count,
+            "binaryFormats": dict(sorted(binary_format_counts.items())),
             "codeBracketCaseCount": len(code_bracket_cases),
             "languages": {
                 "detected": sorted(fixture_detected_langs | case_detected_langs),

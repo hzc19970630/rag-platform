@@ -1,0 +1,42 @@
+# Non-dev-auth E2E overlay (Section 6.5 Item 13).
+# Layers over docker-compose.yml (+ quickstart.compose.yml) to exercise real
+# cookie-backed local-admin authentication, session refresh/rotation, SSE
+# reconnect, cross-tenant/capability ACL denial, and the production nginx + CSP
+# frontend bundle (web/Dockerfile.prod) with DEV_AUTH_ENABLED=false.
+#
+# Usage:
+#   docker compose --env-file .env \
+#     -f deploy/docker-compose/docker-compose.yml \
+#     -f deploy/docker-compose/quickstart.compose.yml \
+#     -f deploy/docker-compose/e2e-real-auth.compose.yml \
+#     up -d --build --force-recreate --no-deps --wait api web-prod
+services:
+  api:
+    environment:
+      DEV_AUTH_ENABLED: "false"
+      LOCAL_ADMIN_LOGIN_ENABLED: "true"
+      LOCAL_ADMIN_MFA_REQUIRED: "false"
+      LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE: "60"
+      AUTH_COOKIE_SECURE: "false"
+      WEB_PUBLIC_URL: "http://127.0.0.1:5174"
+
+  web-prod:
+    restart: unless-stopped
+    build:
+      context: ../../web
+      dockerfile: Dockerfile.prod
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org/}
+        VITE_API_BASE_URL: /api/v1
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5174:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - frontend

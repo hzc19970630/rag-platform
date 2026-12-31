@@ -8,9 +8,10 @@ stock Python 3 and zero third-party packages.
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import struct
-from typing import Optional
+from typing import Iterable, Optional
 
 # --- GM/T 0004-2012 SM3 ---
 
@@ -312,8 +313,13 @@ def sm2_calculate_za(pub: tuple[int, int], uid: bytes = _DEFAULT_UID) -> bytes:
     return h.digest()
 
 
-def verify_sm2_signature(pub_raw: str, message: bytes, sig_hex: str, uid: bytes = _DEFAULT_UID) -> bool:
-    """Verify a hex-encoded ASN.1 DER GM/T 0003 SM2-with-SM3 signature."""
+def verify_sm2_stream(
+    pub_raw: str,
+    chunks: Iterable[bytes],
+    sig_hex: str,
+    uid: bytes = _DEFAULT_UID,
+) -> bool:
+    """Verify a hex-encoded ASN.1 DER GM/T 0003 SM2-with-SM3 signature in O(1) memory."""
     try:
         pub = parse_sm2_public_key(pub_raw)
         sig_bytes = bytes.fromhex(sig_hex.strip())
@@ -325,8 +331,11 @@ def verify_sm2_signature(pub_raw: str, message: bytes, sig_hex: str, uid: bytes 
     t = (r + s) % _SM2_N
     if t == 0:
         return False
-    za = sm2_calculate_za(pub, uid)
-    e = int.from_bytes(sm3_digest(za + message), "big")
+    h = SM3Hasher(sm2_calculate_za(pub, uid))
+    for chunk in chunks:
+        if chunk:
+            h.update(chunk)
+    e = int.from_bytes(h.digest(), "big")
     p1 = _jac_mul(s, (_SM2_GX, _SM2_GY))
     p2 = _jac_mul(t, pub)
     affine = _to_affine(_jac_add(p1, p2))
@@ -334,3 +343,194 @@ def verify_sm2_signature(pub_raw: str, message: bytes, sig_hex: str, uid: bytes 
         return False
     x1, _ = affine
     return (e + x1) % _SM2_N == r
+
+
+def verify_sm2_file(
+    pub_raw: str,
+    file_path: str,
+    sig_hex: str,
+    uid: bytes = _DEFAULT_UID,
+    chunk_size: int = 65536,
+) -> bool:
+    """Stream a file from disk and verify its GM/T 0003 SM2-with-SM3 signature in O(1) memory."""
+    def _chunks() -> Iterable[bytes]:
+        with open(file_path, "rb") as fh:
+            while True:
+                buf = fh.read(chunk_size)
+                if not buf:
+                    break
+                yield buf
+
+    return verify_sm2_stream(pub_raw, _chunks(), sig_hex, uid=uid)
+
+
+def verify_sm2_signature(pub_raw: str, message: bytes, sig_hex: str, uid: bytes = _DEFAULT_UID) -> bool:
+    """Verify a hex-encoded ASN.1 DER GM/T 0003 SM2-with-SM3 signature."""
+    return verify_sm2_stream(pub_raw, (message,), sig_hex, uid=uid)
+
+
+def resolve_export_sign_alg(
+    sign_alg: str,
+    digest_alg: str,
+    hmac_key: str = "",
+    sm2_public_key: str = "",
+) -> str:
+    """Resolve 'auto'/empty signature algorithm to its concrete algorithm name."""
+    resolved = (sign_alg or "").strip().lower()
+    if resolved in ("", "auto"):
+        if sm2_public_key:
+            return "sm2-sm3"
+        if hmac_key:
+            return "hmac-sm3" if digest_alg == "sm3" else "hmac-sha256"
+        return digest_alg
+    return resolved
+
+
+def _verify_chunks_for_alg(
+    alg: str,
+    chunks: Iterable[bytes],
+    expected_sig_norm: str,
+    hmac_key: str,
+    sm2_public_key: str,
+    precomputed_digest: Optional[tuple[str, bytes]] = None,
+) -> tuple[bool, str]:
+    if alg == "sm2-sm3":
+        if not verify_sm2_stream(sm2_public_key, chunks, expected_sig_norm):
+            return False, "export sm2-sm3 signature verification failed"
+        return True, ""
+    if alg == "hmac-sm3":
+        mac = hmac.new(hmac_key.encode("utf-8"), digestmod=SM3Hasher)
+        for chunk in chunks:
+            if chunk:
+                mac.update(chunk)
+        computed = mac.hexdigest()
+    elif alg == "hmac-sha256":
+        mac = hmac.new(hmac_key.encode("utf-8"), digestmod=hashlib.sha256)
+        for chunk in chunks:
+            if chunk:
+                mac.update(chunk)
+        computed = mac.hexdigest()
+    elif alg == "sm3":
+        if precomputed_digest is not None and precomputed_digest[0] == "sm3":
+            computed = precomputed_digest[1].hex()
+        else:
+            hasher = SM3Hasher()
+            for chunk in chunks:
+                if chunk:
+                    hasher.update(chunk)
+            computed = hasher.hexdigest()
+    elif alg == "sha256":
+        if precomputed_digest is not None and precomputed_digest[0] == "sha256":
+            computed = precomputed_digest[1].hex()
+        else:
+            hasher = hashlib.sha256()
+            for chunk in chunks:
+                if chunk:
+                    hasher.update(chunk)
+            computed = hasher.hexdigest()
+    else:
+        return False, f"unsupported --sign-alg {alg!r}"
+
+    if not hmac.compare_digest(computed, expected_sig_norm):
+        return False, f"export signature mismatch: got {computed}, want {expected_sig_norm}"
+    return True, ""
+
+
+def verify_export_signature(
+    *,
+    expected_sig: str,
+    sign_alg: str = "auto",
+    digest_alg: str = "sha256",
+    hmac_key: str = "",
+    sm2_public_key: str = "",
+    sig_version: str = "v2",
+    payload: Optional[bytes] = None,
+    file_path: Optional[str] = None,
+    digest_bytes: Optional[bytes] = None,
+    chunk_size: int = 65536,
+) -> tuple[bool, str, str]:
+    """Verify a compliance export signature in v2 (raw payload), v1 (legacy 32-byte digest), or auto mode.
+
+    When file_path is supplied, v2 verification streams the file in chunk_size slices
+    in O(1) memory for every algorithm including SM2-SM3.
+    Returns (valid, matched_version, error_message).
+    """
+    digest_norm = (digest_alg or "sha256").strip().lower()
+    if digest_norm not in ("sha256", "sm3"):
+        return False, "", f"unsupported --digest-alg {digest_alg!r} (expected sha256 or sm3)"
+
+    ver_norm = (sig_version or "v2").strip().lower()
+    if ver_norm not in ("auto", "v2", "v1"):
+        return False, "", f"unsupported --sig-version {sig_version!r} (expected auto, v2, or v1)"
+
+    resolved_alg = resolve_export_sign_alg(sign_alg, digest_norm, hmac_key, sm2_public_key)
+    if resolved_alg not in ("sha256", "hmac-sha256", "sm3", "hmac-sm3", "sm2-sm3"):
+        return False, "", f"unsupported --sign-alg {resolved_alg!r}"
+    if resolved_alg in ("sha256", "sm3") and (sm2_public_key or hmac_key):
+        return (
+            False,
+            "",
+            f"refusing unkeyed --sign-alg {resolved_alg!r} when verification key material is configured",
+        )
+    if resolved_alg == "sm2-sm3" and not sm2_public_key:
+        return False, "", "--sm2-public-key is required to verify sm2-sm3 export signature"
+    if resolved_alg in ("hmac-sha256", "hmac-sm3") and not hmac_key:
+        return False, "", f"--hmac-key is required to verify {resolved_alg} signature"
+
+    expected_norm = expected_sig.strip().lower()
+    if not expected_norm:
+        return False, "", "expected signature is empty"
+
+    def _payload_chunks() -> Iterable[bytes]:
+        if payload is not None:
+            yield payload
+            return
+        if file_path is not None:
+            with open(file_path, "rb") as fh:
+                while True:
+                    buf = fh.read(chunk_size)
+                    if not buf:
+                        break
+                    yield buf
+            return
+        raise ValueError("either payload or file_path must be supplied")
+
+    def _resolved_digest_bytes() -> bytes:
+        if digest_bytes is not None:
+            return digest_bytes
+        hasher = SM3Hasher() if digest_norm == "sm3" else hashlib.sha256()
+        for chunk in _payload_chunks():
+            if chunk:
+                hasher.update(chunk)
+        return hasher.digest()
+
+    precomputed = (digest_norm, digest_bytes) if digest_bytes is not None else None
+
+    err_v2 = ""
+    if ver_norm in ("v2", "auto"):
+        ok_v2, err_v2 = _verify_chunks_for_alg(
+            resolved_alg,
+            _payload_chunks(),
+            expected_norm,
+            hmac_key,
+            sm2_public_key,
+            precomputed_digest=precomputed,
+        )
+        if ok_v2:
+            return True, "v2", ""
+        if ver_norm == "v2":
+            return False, "", err_v2
+
+    d_bytes = _resolved_digest_bytes()
+    ok_v1, err_v1 = _verify_chunks_for_alg(
+        resolved_alg,
+        (d_bytes,),
+        expected_norm,
+        hmac_key,
+        sm2_public_key,
+    )
+    if ok_v1:
+        return True, "v1", ""
+    if ver_norm == "auto":
+        return False, "", f"v2 failed ({err_v2}); v1 fallback failed ({err_v1})"
+    return False, "", err_v1

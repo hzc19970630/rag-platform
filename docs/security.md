@@ -24,7 +24,7 @@
 - 配置独立 `AUDIT_HMAC_KEY` 将防篡改审计链升级为 `hmac-sha256`，并定期执行 `POST /api/v1/audit/verify` 与签章归档导出。
 - 监管审计场景下通过 `GET /api/v1/provenance/answers/{messageId}/export` 与 `GET /api/v1/provenance/snapshots` 导出签章 W3C PROV-O（JSON-LD / RDF Turtle）证据链（默认 `includeText=false`，对已进入 `metadata_only`/清除状态的文档恒强制脱敏），并可用 `scripts/verify_provo_export.py` 离线验签。
 - 启用 `MODEL_EGRESS_MODE=enforce` 与 `MODEL_EGRESS_ALLOWLIST` 约束外部模型出口并阻断 SSRF / 云元数据地址。
-- 接入外部数据源插件时，仅由运维通过只读 `CONNECTOR_PLUGIN_DIR` 或 `CONNECTOR_PLUGINS_JSON` 注册 `connector-plugin/v1` HTTP 插件，鉴权密钥仅经 `authSecretEnv` 引用以 `CONNECTOR_PLUGIN_SECRET_` 为前缀的环境变量（禁止读取任意进程密文，也禁止将密钥写入清单文件或租户配置）；对涉密源系统优先启用 `aclMode=source_item_acl` 以确保未匹配外部标识默认拒绝（Fail-Closed）且普通知识库成员无法越权绕过。
+- 接入外部数据源插件时，仅由运维通过只读 `CONNECTOR_PLUGIN_DIR` 或 `CONNECTOR_PLUGINS_JSON` 注册 `connector-plugin/v2`（向后兼容 `v1`）HTTP 插件，鉴权与 HMAC-SHA256 签名密钥仅经 `authSecretEnv` / `signingSecretEnv` 引用以 `CONNECTOR_PLUGIN_SECRET_` 为前缀的环境变量（禁止读取任意进程密文，也禁止将密钥写入清单文件或租户配置），并按需开启 `requireTls`、验证 `X-Rag-Plugin-Timestamp` / `X-Rag-Plugin-Signature` 签名与每插件熔断保护；对涉密源系统优先启用 `aclMode=source_item_acl` 以确保未匹配外部标识默认拒绝（Fail-Closed）且普通知识库成员无法越权绕过。
 - 按需在管理台「合规加固」页启用 PII/DLP 脱敏或阻断策略。
 - 启用数据库备份/PITR 与对象存储版本化。
 - 按 digest 固定发布镜像，并校验签名与 SBOM。

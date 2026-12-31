@@ -216,6 +216,9 @@ func TestAnswerProvenanceFullChainExportAndValidation(t *testing.T) {
 	if expLD.Signature != wantSig || expLD.SignAlg != "hmac-sha256" || expLD.SignKID != "kid-b18" {
 		t.Fatalf("export signature mismatch: got %q (%s/%s), want %q", expLD.Signature, expLD.SignAlg, expLD.SignKID, wantSig)
 	}
+	if !persistence.DefaultAuditChainSigner().VerifyExportBytes(expLD.Body, expLD.Signature, expLD.SignAlg, expLD.SignKID) {
+		t.Fatal("VerifyExportBytes failed on provenance JSON-LD export")
+	}
 	if !strings.Contains(string(expLD.Body), "Original AML limit is 50,000 RMB.") {
 		t.Fatal("includeText=true should embed pinned revision 1 content")
 	}

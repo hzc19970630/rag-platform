@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """One entry point for the repository evaluation suites.
 
-Runs M3 (authorized RAG) and M7 (graph versus RAG) in sequence, forwarding one
-consistent set of credentials and report options. Each suite keeps its own gate
-semantics: M3 can fail a release gate, M7 records a keep-or-drop recommendation
-without failing the command. This runner returns non-zero when any suite exits
-non-zero, so CI can gate on it.
+Defaults to the zero-cheat `realistic` enterprise multi-format suite (`--suite all`
+expands to `realistic`), while keeping legacy `--suite m3` and `--suite m7`
+explicitly callable with one consistent set of credentials and report options.
+Each suite keeps its own gate semantics: realistic/M3 can fail a release gate,
+M7 records a keep-or-drop recommendation without failing the command. This
+runner returns non-zero when any suite exits non-zero, so CI can gate on it.
 
 Usage:
-    python3 scripts/eval_suite.py [--suite all|m3|m7] [--base-url URL] \
+    python3 scripts/eval_suite.py [--suite all|realistic|m3|m7] [--base-url URL] \
         [--auth dev|api-key] [--api-key KEY] [--actor-key USER_ID=KEY] \
         [--report-dir DIR] [--redact-base-url] [--keep] [--validate-only] \
         [--dry-run] [--public]
-    python3 scripts/eval_suite.py --suite m3 --validate-only
+    python3 scripts/eval_suite.py --suite realistic --validate-only
     python3 scripts/eval_suite.py --public --dry-run
 
 --public is the reproducible-release mode: it redacts the stack URL and, unless
@@ -37,7 +38,7 @@ SUITES = {
     "realistic": SCRIPTS / "m3_eval.py",
     "m7": SCRIPTS / "m7_eval.py",
 }
-DEFAULT_ALL_SUITES = ("m3", "m7")
+DEFAULT_ALL_SUITES = ("realistic",)
 M3_FAMILY_SUITES = frozenset({"m3", "realistic"})
 REALISTIC_EVAL_SET = REPO / "tests" / "eval" / "realistic" / "eval_set.json"
 REALISTIC_REPORT_NAME = "realistic_eval_report.json"
@@ -135,7 +136,7 @@ def validate_scope(arguments: argparse.Namespace, suites: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--suite", default="all", help="comma-separated suites: all, m3, realistic, m7 (default: all)")
+    parser.add_argument("--suite", default="all", help="comma-separated suites: all (realistic), realistic, m3, m7 (default: all)")
     parser.add_argument("--base-url", default="http://localhost:8082")
     parser.add_argument("--auth", choices=AUTH_MODES, default="dev")
     parser.add_argument("--api-key", default=None, help="owner API key for --auth api-key")

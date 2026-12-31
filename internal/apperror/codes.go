@@ -9,6 +9,7 @@ const (
 	CodeUnauthenticated        = "unauthenticated"
 	CodeForbidden              = "forbidden"
 	CodePasswordChangeRequired = "password_change_required"
+	CodeMFASetupRequired       = "mfa_setup_required"
 	CodeNotFound               = "not_found"
 	CodeConflict               = "conflict"
 	CodeLegalHoldActive        = "legal_hold_active"

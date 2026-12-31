@@ -372,8 +372,52 @@ func openDatabases(startupCtx context.Context, cfg config.Config, role Role, sta
 		// neither process pins pooled connections and tenant isolation holds
 		// end-to-end across async tasks.
 		tenantdb.InstallRequestTxCallbacks(database)
+	} else {
+		warnDisabledShadowRLSTriggers(startupCtx, database, slog.Default())
 	}
 	return database, maintenance, nil
+}
+
+func countDisabledShadowRLSTriggers(ctx context.Context, db *gorm.DB) (int64, error) {
+	if db == nil || db.Dialector == nil || db.Dialector.Name() != "postgres" {
+		return 0, nil
+	}
+	var disabled int64
+	if err := db.WithContext(ctx).Raw(`
+SELECT COUNT(*)
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND t.tgname = 'rls_shadow_write'
+  AND NOT t.tgisinternal
+  AND t.tgenabled = 'D'`).Scan(&disabled).Error; err != nil {
+		return 0, err
+	}
+	return disabled, nil
+}
+
+func warnDisabledShadowRLSTriggers(ctx context.Context, db *gorm.DB, logger *slog.Logger) {
+	warnDisabledShadowRLSTriggersWithCounter(ctx, db, logger, countDisabledShadowRLSTriggers)
+}
+
+func warnDisabledShadowRLSTriggersWithCounter(ctx context.Context, db *gorm.DB, logger *slog.Logger, counter func(context.Context, *gorm.DB) (int64, error)) {
+	if tenantdb.CurrentRLSMode() != tenantdb.RLSModeShadow || counter == nil {
+		return
+	}
+	disabled, err := counter(ctx, db)
+	if err != nil || disabled <= 0 {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("rls_shadow_triggers_disabled",
+		"disabled_triggers", disabled,
+		"tenant_rls_mode", "shadow",
+		"detail", "migration 0065 disabled rls_shadow_write shadow triggers by default; shadow mode will not audit cross-tenant writes",
+		"remediation", "switch to TENANT_RLS_MODE=enforce or explicitly run ./scripts/m13_rls_mode.sh shadow",
+	)
 }
 
 func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, cryptoProfile cryptoagile.Profile, sm2Signer *cryptoagile.SM2Signer, stack *closerStack) (*infraDeps, error) {
@@ -475,6 +519,10 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	identityService, err := identity.NewService(maintenance, identityOptions(cfg.Auth))
 	if err != nil {
 		return nil, fmt.Errorf("initialize identity: %w", err)
+	}
+	identityService.SetSecretCipher(credentialCipher)
+	if pubsubClient != nil {
+		identityService.SetRedisClient(pubsubClient)
 	}
 	if database != nil {
 		identityService.SetRuntimeDB(database)
@@ -780,6 +828,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	qualityService.SetMetrics(recorder)
 	tenantConfigService.SetQualityGate(qualityService)
 	knowledgeBaseService.SetQualityGate(qualityService)
+	configPreviewService.SetQualityGate(qualityService)
 
 	toolRegistry := agenttools.NewRegistry()
 	if err := registerBuiltinTools(toolRegistry, ingestionService, retrievalService); err != nil {
@@ -862,6 +911,7 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 		},
 		CryptoProfile:            string(infra.cryptoProfile),
 		LocalAdminLoginEnabled:   cfg.Auth.LocalAdmin.Enabled,
+		LocalAdminMFARequired:    cfg.Auth.LocalAdmin.MFARequired,
 		IDPEnabled:               cfg.Auth.OIDC.Enabled || cfg.Auth.LDAP.Enabled,
 		ExternalConnectorPlugins: datasource.ExternalPluginTypes(),
 		SearchBackend:            cfg.Search.NormalizedBackend(),

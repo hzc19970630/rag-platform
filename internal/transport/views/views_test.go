@@ -183,6 +183,44 @@ func TestPrincipalAndScopeCloneSlices(t *testing.T) {
 	if !view.DevelopmentIdentity || view.Scope.ACLVersion != "3" {
 		t.Fatalf("me response = %#v", view)
 	}
+
+	mfaPrincipal := authz.Principal{
+		SubjectID: "u-mfa", TenantID: "t-1", AuthSource: models.AuthSourceLocal,
+		MustChangePassword: false, MFAEnabled: true, MFASetupRequired: false,
+	}
+	pView := Principal(mfaPrincipal)
+	if !pView.MFAEnabled || pView.MFASetupRequired {
+		t.Fatalf("Principal MFA fields = %+v", pView)
+	}
+	exp := time.Date(2026, 5, 1, 12, 5, 0, 0, time.UTC)
+	challengeView := DevLogin(identity.SessionResult{
+		ExpiresAt:             exp,
+		Principal:             authz.Principal{SubjectID: "u-mfa", TenantID: "t-1", MFAEnabled: true},
+		MFARequired:           true,
+		MFAChallengeToken:     "chal-tok",
+		MFAChallengeExpiresAt: &exp,
+	})
+	if !challengeView.MFARequired || challengeView.MFAChallengeToken != "chal-tok" || challengeView.MFAChallengeExpiresAt == nil {
+		t.Fatalf("DevLogin MFA challenge view = %+v", challengeView)
+	}
+	statusView := MFAStatus(identity.MFAStatusView{Enabled: true, EnrolledAt: &exp, RecoveryCodesRemaining: 8, Required: true})
+	if !statusView.Enabled || statusView.RecoveryCodesRemaining != 8 || !statusView.Required {
+		t.Fatalf("MFAStatus view = %+v", statusView)
+	}
+	setupView := MFASetup(identity.MFASetupView{Secret: "ABC", OtpauthURI: "otpauth://totp/x", Issuer: "RAG", AccountName: "a@b.test"})
+	if setupView.Secret != "ABC" || setupView.OtpauthURI != "otpauth://totp/x" {
+		t.Fatalf("MFASetup view = %+v", setupView)
+	}
+	srcCodes := []string{"AAAA-BBBB"}
+	confirmView := MFAConfirm(identity.MFAConfirmView{Enabled: true, EnrolledAt: &exp, RecoveryCodes: srcCodes, RecoveryCodesRemaining: 1})
+	srcCodes[0] = "MUTATED"
+	if confirmView.RecoveryCodes[0] != "AAAA-BBBB" {
+		t.Fatal("MFAConfirm must clone recovery codes")
+	}
+	regenView := MFARecoveryCodes(identity.MFARecoveryCodesView{RecoveryCodes: []string{"CCCC-DDDD"}, RecoveryCodesRemaining: 1})
+	if len(regenView.RecoveryCodes) != 1 || regenView.RecoveryCodesRemaining != 1 {
+		t.Fatalf("MFARecoveryCodes view = %+v", regenView)
+	}
 }
 
 func TestTaskInspectionKeepsOptionalSections(t *testing.T) {

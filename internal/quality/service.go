@@ -30,6 +30,10 @@ const (
 	EvalStatusFailed    = "failed"
 	EvalStatusRegressed = "regressed"
 
+	// EvalGateWindow is the lookback window within which the latest evaluation
+	// run must have passed before saving high-risk retrieval changes.
+	EvalGateWindow = 7 * 24 * time.Hour
+
 	// regressionThreshold is the allowed drop before a new eval run is marked
 	// regressed against the previous run of the same scope.
 	regressionThreshold = 0.02
@@ -168,7 +172,7 @@ func (s *Service) RecordEvalRun(ctx context.Context, tenantID string, input Eval
 // seven days. A newer failed or regressed run closes the gate even if an older
 // run in the window passed.
 func (s *Service) RequireRecentEval(ctx context.Context, tenantID, knowledgeBaseID string) error {
-	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	cutoff := time.Now().Add(-EvalGateWindow)
 	query := tenantdb.MustScoped(tenantdb.FromContext(ctx, s.db), tenantID).Model(&models.RetrievalEvalRun{})
 	if knowledgeBaseID != "" {
 		query = query.Where("knowledge_base_id = '' OR knowledge_base_id = ?", knowledgeBaseID)

@@ -6,6 +6,7 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -88,9 +89,10 @@ func (p *Publisher) recordParked(reason string) {
 }
 
 // Run drains eligible batches on each tick until the context is cancelled.
-// Whenever a batch processes at least BatchSize events, it loops immediately
-// without waiting for the next Interval tick so throughput is not capped at
-// BatchSize/Interval during bursts.
+// Whenever a batch claims a full BatchSize of events without error, it loops
+// immediately without waiting for the next Interval tick so throughput is not
+// capped at BatchSize/Interval during bursts (including batches of malformed
+// parked rows).
 func (p *Publisher) Run(ctx context.Context) {
 	ticker := time.NewTicker(p.options.Interval)
 	defer ticker.Stop()
@@ -100,18 +102,29 @@ func (p *Publisher) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			for ctx.Err() == nil {
-				n, err := p.publishBatch(ctx)
+				outcome, err := p.publishBatchOutcome(ctx)
 				if err != nil {
 					now := time.Now()
-					if err.Error() != p.lastError || now.Sub(p.lastLogAt) >= time.Minute {
-						slog.Warn("outbox_publish_failed", "label", p.options.Label, "error", err)
+					errKey := outcome.errorKey
+					if errKey == "" {
+						errKey = err.Error()
+					}
+					if errKey != p.lastError || now.Sub(p.lastLogAt) >= time.Minute {
+						slog.Warn("outbox_publish_failed",
+							"label", p.options.Label,
+							"claimed", outcome.claimed,
+							"published", outcome.published,
+							"failed", outcome.failed,
+							"parked", outcome.parked,
+							"error", err,
+						)
 						p.lastLogAt = now
-						p.lastError = err.Error()
+						p.lastError = errKey
 					}
 					break
 				}
 				p.lastError = ""
-				if n < p.options.BatchSize {
+				if outcome.claimed < p.options.BatchSize {
 					break
 				}
 			}
@@ -154,12 +167,15 @@ func (p *Publisher) PurgePublished(ctx context.Context, olderThan time.Duration,
 }
 
 // PublishPending drains everything currently eligible and returns the first
-// error. It is used by recovery and tests.
+// batch error. It is used by recovery and tests.
 func (p *Publisher) PublishPending(ctx context.Context) error {
 	for {
-		published, err := p.publishBatch(ctx)
-		if err != nil || published == 0 {
+		outcome, err := p.publishBatchOutcome(ctx)
+		if err != nil {
 			return err
+		}
+		if outcome.claimed < p.options.BatchSize {
+			return nil
 		}
 	}
 }
@@ -198,18 +214,32 @@ func (p *Publisher) claimBatch(ctx context.Context) ([]models.OutboxEvent, error
 	return events, nil
 }
 
+type batchOutcome struct {
+	claimed   int
+	published int
+	failed    int
+	parked    int
+	errorKey  string
+}
+
 // publishBatch claims a batch, publishes outside the transaction, then records
 // the outcome. At-least-once delivery is safe: ingestion/sync/projection tasks
 // carry an idempotency key that Asynq and task_inbox already deduplicate.
 func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
+	outcome, err := p.publishBatchOutcome(ctx)
+	return outcome.published, err
+}
+
+func (p *Publisher) publishBatchOutcome(ctx context.Context) (batchOutcome, error) {
 	events, err := p.claimBatch(ctx)
 	if err != nil {
-		return 0, err
+		return batchOutcome{errorKey: err.Error()}, err
 	}
 	if len(events) == 0 {
-		return 0, nil
+		return batchOutcome{}, nil
 	}
 
+	outcome := batchOutcome{claimed: len(events)}
 	publishedIDs := make([]uint64, 0, len(events))
 	flushPublished := func() error {
 		if len(publishedIDs) == 0 {
@@ -229,13 +259,22 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 		return nil
 	}
 
-	var firstPublishErr error
+	var publishErrs []error
 	for _, event := range events {
 		if ctx.Err() != nil {
+			errs := []error{ctx.Err()}
 			if flushErr := flushPublished(); flushErr != nil {
-				return len(publishedIDs), flushErr
+				errs = append(errs, flushErr)
+			} else {
+				outcome.published = len(publishedIDs)
 			}
-			return len(publishedIDs), ctx.Err()
+			if len(publishErrs) > 0 {
+				errs = append(errs, publishErrs...)
+			}
+			if outcome.errorKey == "" {
+				outcome.errorKey = ctx.Err().Error()
+			}
+			return outcome, errors.Join(errs...)
 		}
 		task, decodeErr := p.options.Decode([]byte(event.Payload))
 		if decodeErr != nil {
@@ -248,16 +287,30 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 				}).Error
 			cancel()
 			if markErr != nil {
-				_ = flushPublished()
-				return len(publishedIDs), fmt.Errorf("%s: park malformed event %d: %w", p.options.Label, event.ID, markErr)
+				errs := []error{fmt.Errorf("%s: park malformed event %d: %w", p.options.Label, event.ID, markErr)}
+				if flushErr := flushPublished(); flushErr != nil {
+					errs = append(errs, flushErr)
+				} else {
+					outcome.published = len(publishedIDs)
+				}
+				if len(publishErrs) > 0 {
+					errs = append(errs, publishErrs...)
+				}
+				if outcome.errorKey == "" {
+					outcome.errorKey = "park_malformed:" + markErr.Error()
+				}
+				return outcome, errors.Join(errs...)
 			}
 			p.recordParked("malformed")
+			outcome.parked++
 			continue
 		}
 		if publishErr := p.options.Publish(ctx, event, task); publishErr != nil {
-			if firstPublishErr == nil {
-				firstPublishErr = publishErr
+			outcome.failed++
+			if outcome.errorKey == "" {
+				outcome.errorKey = publishErr.Error()
 			}
+			publishErrs = append(publishErrs, fmt.Errorf("event %d: %w", event.ID, publishErr))
 			attempts := event.Attempts + 1
 			backoff := retryBackoff(attempts)
 			next := time.Now().Add(backoff)
@@ -270,23 +323,43 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 				}).Error
 			cancel()
 			if markErr != nil {
-				_ = flushPublished()
-				return len(publishedIDs), fmt.Errorf("%s: record failure for event %d: %w", p.options.Label, event.ID, markErr)
+				errs := []error{fmt.Errorf("%s: record failure for event %d: %w", p.options.Label, event.ID, markErr)}
+				if flushErr := flushPublished(); flushErr != nil {
+					errs = append(errs, flushErr)
+				} else {
+					outcome.published = len(publishedIDs)
+				}
+				errs = append(errs, publishErrs...)
+				return outcome, errors.Join(errs...)
 			}
 			if attempts >= p.options.MaxAttempts {
 				p.recordParked("max_attempts")
+				outcome.parked++
 			}
 			continue
 		}
 		publishedIDs = append(publishedIDs, event.ID)
 	}
-	if err := flushPublished(); err != nil {
-		return len(publishedIDs), err
+	flushErr := flushPublished()
+	if flushErr == nil {
+		outcome.published = len(publishedIDs)
 	}
-	if len(publishedIDs) == 0 && firstPublishErr != nil {
-		return 0, fmt.Errorf("%s: publish batch failed: %w", p.options.Label, firstPublishErr)
+	if len(publishErrs) > 0 {
+		batchErr := fmt.Errorf(
+			"%s: publish batch failed (published=%d failed=%d claimed=%d): %w",
+			p.options.Label, outcome.published, outcome.failed, outcome.claimed,
+			errors.Join(publishErrs...),
+		)
+		if flushErr != nil {
+			return outcome, errors.Join(flushErr, batchErr)
+		}
+		return outcome, batchErr
 	}
-	return len(publishedIDs), nil
+	if flushErr != nil {
+		outcome.errorKey = flushErr.Error()
+		return outcome, flushErr
+	}
+	return outcome, nil
 }
 
 // retryBackoff computes bounded exponential backoff (1<<min(attempts,6) seconds)

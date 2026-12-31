@@ -7,8 +7,10 @@ import { useTranslation } from "react-i18next";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiError, registerAuthExpiredHandler } from "./api/client";
 import { queryKeys, useMe } from "./api/hooks";
+import { principalMFAState } from "./api/mfa";
 import { AppShell } from "./components/AppShell";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ForceMFASetupView } from "./components/ForceMFASetupView";
 import { ForcePasswordChangeView } from "./components/ForcePasswordChangeView";
 import i18n from "./i18n";
 import { LoginPage } from "./pages/LoginPage";
@@ -65,6 +67,16 @@ function ProtectedShell() {
   if (me.data.principal.mustChangePassword) {
     return (
       <ForcePasswordChangeView
+        onCompleted={async () => {
+          await queryClient.invalidateQueries({ queryKey: queryKeys.me });
+          await me.refetch();
+        }}
+      />
+    );
+  }
+  if (principalMFAState(me.data.principal).mfaSetupRequired) {
+    return (
+      <ForceMFASetupView
         onCompleted={async () => {
           await queryClient.invalidateQueries({ queryKey: queryKeys.me });
           await me.refetch();

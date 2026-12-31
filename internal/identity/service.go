@@ -32,9 +32,35 @@ type Service struct {
 	signer            *tokenSigner
 	oidc              *OIDCClient
 	ldap              LDAPDirectory
+	secretCipher      SecretCipher
+	fallbackCipher    SecretCipher
+	mfaChallenges     *mfaChallengeStore
+	nowFunc           func() time.Time
 	onAuthzChanged    func(context.Context, string) error
 	hasUsersTable     atomic.Bool
 	hasSCIMUsersTable atomic.Bool
+}
+
+// SetClock overrides the time source for session/TOTP/challenge evaluation.
+// Intended for deterministic tests without sleeps.
+func (s *Service) SetClock(fn func() time.Time) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		fn = time.Now
+	}
+	s.nowFunc = fn
+	if s.signer != nil {
+		s.signer.now = fn
+	}
+}
+
+func (s *Service) currentTime() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
 }
 
 // SetRuntimeDB configures the tenant-scoped FORCE RLS database handle
@@ -87,10 +113,13 @@ func (s *Service) hasSCIMUsers(ctx context.Context) bool {
 }
 
 type SessionResult struct {
-	Token     string          `json:"token"`
-	ExpiresAt time.Time       `json:"expiresAt"`
-	User      models.User     `json:"user"`
-	Principal authz.Principal `json:"principal"`
+	Token                 string          `json:"token"`
+	ExpiresAt             time.Time       `json:"expiresAt"`
+	User                  models.User     `json:"user"`
+	Principal             authz.Principal `json:"principal"`
+	MFARequired           bool            `json:"mfaRequired,omitempty"`
+	MFAChallengeToken     string          `json:"mfaChallengeToken,omitempty"`
+	MFAChallengeExpiresAt *time.Time      `json:"mfaChallengeExpiresAt,omitempty"`
 }
 
 func NewService(db *gorm.DB, cfg AuthOptions) (*Service, error) {
@@ -98,7 +127,18 @@ func NewService(db *gorm.DB, cfg AuthOptions) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{db: db, cfg: cfg, signer: signer}
+	fallbackCipher, err := newFallbackMFACipher(signer.keys, signer.active)
+	if err != nil {
+		return nil, err
+	}
+	service := &Service{
+		db:             db,
+		cfg:            cfg,
+		signer:         signer,
+		fallbackCipher: fallbackCipher,
+		mfaChallenges:  newMFAChallengeStore(),
+		nowFunc:        time.Now,
+	}
 	if cfg.OIDC.Enabled {
 		service.oidc = NewOIDCClient(cfg.OIDC)
 	}
@@ -164,6 +204,9 @@ func (s *Service) CompleteOIDC(ctx context.Context, code, verifier, nonce, userA
 	user, membership, err := s.resolveOIDCUserWithMetadata(ctx, identity, userAgent, ipAddress)
 	if err != nil {
 		return SessionResult{}, err
+	}
+	if user.MFAEnabled {
+		return s.beginMFAChallenge(ctx, user, membership, userAgent, ipAddress, "login", "credential_type=session;auth_source=oidc")
 	}
 	return s.createSession(ctx, user, membership, userAgent, ipAddress)
 }
@@ -447,7 +490,7 @@ func (s *Service) createSession(ctx context.Context, user models.User, membershi
 }
 
 func (s *Service) createSessionWithAudit(ctx context.Context, user models.User, membership models.Membership, userAgent, ipAddress, auditAction, auditReason string) (SessionResult, error) {
-	now := time.Now()
+	now := s.currentTime()
 	expiresAt := now.Add(s.signer.ttl)
 	sessionID, err := newIdentityID("ses")
 	if err != nil {
@@ -483,6 +526,8 @@ func (s *Service) createSessionWithAudit(ctx context.Context, user models.User, 
 			CredentialID:       sessionID,
 			AuthSource:         authSource,
 			MustChangePassword: authSource == models.AuthSourceLocal && user.MustChangePassword,
+			MFAEnabled:         user.MFAEnabled,
+			MFASetupRequired:   s.mfaSetupRequired(authSource, user.MFAEnabled),
 		},
 	}, nil
 }
@@ -496,6 +541,7 @@ type sessionWithUser struct {
 	LastSeenAt         time.Time
 	AuthSource         string
 	MustChangePassword bool
+	MFAEnabled         bool
 }
 
 func (s *Service) loadActiveSessionWithUser(ctx context.Context, tokenID string) (sessionWithUser, error) {
@@ -515,7 +561,7 @@ func (s *Service) loadActiveSessionWithUser(ctx context.Context, tokenID string)
 	}
 	var row sessionWithUser
 	tx := s.db.WithContext(ctx).Table("auth_sessions").
-		Select("auth_sessions.id, auth_sessions.user_id, auth_sessions.tenant_id, auth_sessions.token_id, auth_sessions.expires_at, auth_sessions.last_seen_at, COALESCE(users.auth_source, 'external') AS auth_source, COALESCE(users.must_change_password, FALSE) AS must_change_password").
+		Select("auth_sessions.id, auth_sessions.user_id, auth_sessions.tenant_id, auth_sessions.token_id, auth_sessions.expires_at, auth_sessions.last_seen_at, COALESCE(users.auth_source, 'external') AS auth_source, COALESCE(users.must_change_password, FALSE) AS must_change_password, COALESCE(users.mfa_enabled, FALSE) AS mfa_enabled").
 		Joins("LEFT JOIN users ON users.id = auth_sessions.user_id").
 		Where("auth_sessions.token_id = ? AND auth_sessions.revoked_at IS NULL", tokenID).
 		Limit(1).
@@ -538,7 +584,7 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (authz.Prin
 	if err != nil {
 		return authz.Principal{}, err
 	}
-	now := time.Now()
+	now := s.currentTime()
 	if !session.ExpiresAt.After(now) || session.UserID != claims.Subject || session.TenantID != claims.TenantID {
 		return authz.Principal{}, apperror.ErrUnauthenticated
 	}
@@ -557,6 +603,8 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (authz.Prin
 		CredentialID:       session.ID,
 		AuthSource:         session.AuthSource,
 		MustChangePassword: session.AuthSource == models.AuthSourceLocal && session.MustChangePassword,
+		MFAEnabled:         session.MFAEnabled,
+		MFASetupRequired:   s.mfaSetupRequired(session.AuthSource, session.MFAEnabled),
 	}, nil
 }
 
@@ -569,7 +617,8 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (string, time.Ti
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	if !session.ExpiresAt.After(time.Now()) {
+	now := s.currentTime()
+	if !session.ExpiresAt.After(now) {
 		return "", time.Time{}, apperror.ErrUnauthenticated
 	}
 	if session.AuthSource == models.AuthSourceLocal {
@@ -579,14 +628,17 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (string, time.Ti
 		if session.MustChangePassword {
 			return "", time.Time{}, apperror.ErrPasswordChangeRequired
 		}
+		if s.mfaSetupRequired(session.AuthSource, session.MFAEnabled) {
+			return "", time.Time{}, apperror.ErrMFASetupRequired
+		}
 	}
 	// Re-sign with the currently active key while keeping the same server-side
 	// session and expiry. This is what makes key rotation observable.
-	token, err := s.signer.issue(sessionClaims{Subject: session.UserID, TenantID: session.TenantID, SessionID: session.ID, TokenID: session.TokenID, ExpiresAt: session.ExpiresAt, IssuedAt: time.Now()})
+	token, err := s.signer.issue(sessionClaims{Subject: session.UserID, TenantID: session.TenantID, SessionID: session.ID, TokenID: session.TokenID, ExpiresAt: session.ExpiresAt, IssuedAt: now})
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	if err := s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("id = ?", session.ID).Updates(map[string]any{"last_seen_at": time.Now(), "updated_at": time.Now()}).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("id = ?", session.ID).Updates(map[string]any{"last_seen_at": now, "updated_at": now}).Error; err != nil {
 		return "", time.Time{}, fmt.Errorf("refresh auth session: %w", err)
 	}
 	return token, session.ExpiresAt, nil
@@ -597,8 +649,11 @@ func (s *Service) RevokeSession(ctx context.Context, rawToken string) error {
 	if err != nil {
 		return apperror.ErrUnauthenticated
 	}
-	now := time.Now()
-	result := s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("token_id = ? AND revoked_at IS NULL", claims.TokenID).Updates(map[string]any{"revoked_at": &now, "updated_at": now})
+	ctx = tenantdb.WithTenant(ctx, claims.TenantID)
+	now := s.currentTime()
+	result := s.db.WithContext(ctx).Model(&models.AuthSession{}).
+		Where("tenant_id = ? AND token_id = ? AND revoked_at IS NULL", claims.TenantID, claims.TokenID).
+		Updates(map[string]any{"revoked_at": &now, "updated_at": now})
 	if result.Error != nil {
 		return fmt.Errorf("revoke auth session: %w", result.Error)
 	}

@@ -393,10 +393,10 @@ compose run --rm --no-deps --entrypoint migrate migrate || fail "new migrate fai
 compose run --rm --no-deps --entrypoint migrate migrate -check || fail "new migrate -check failed"
 applied_latest="$(psql_scalar "SELECT max(substring(version from '^[0-9]+')) FROM schema_migrations;")"
 assert_ok "applied_latest_migration" "$applied_latest" "$latest_migration_num"
-backfill_first="$(compose run --rm --no-deps --entrypoint embedctl api backfill-embeddings 2>&1)" \
+backfill_first="$(compose run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate backfill-embeddings 2>&1)" \
   || { printf '%s\n' "$backfill_first" >&2; fail "first backfill failed"; }
 first_inserted="$(printf '%s' "$backfill_first" | grep -oE '("inserted":[0-9]+|inserted=[0-9]+)' | tail -1 | sed -E 's/.*[=:]//')"
-backfill_second="$(compose run --rm --no-deps --entrypoint embedctl api backfill-embeddings 2>&1)" \
+backfill_second="$(compose run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate backfill-embeddings 2>&1)" \
   || { printf '%s\n' "$backfill_second" >&2; fail "second backfill failed"; }
 second_inserted="$(printf '%s' "$backfill_second" | grep -oE '("inserted":[0-9]+|inserted=[0-9]+)' | tail -1 | sed -E 's/.*[=:]//')"
 [[ -n "$first_inserted" && -n "$second_inserted" ]] || fail "backfill did not report inserted counts"

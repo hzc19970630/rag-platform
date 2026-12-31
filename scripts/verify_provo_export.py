@@ -25,7 +25,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from gm_verify import hmac_sm3_hexdigest, sm3_hexdigest, verify_sm2_signature  # noqa: E402
+from gm_verify import sm3_digest, verify_export_signature  # noqa: E402
 
 PROV_NS = "http://www.w3.org/ns/prov#"
 XSD_NS = "http://www.w3.org/2001/XMLSchema#"
@@ -138,6 +138,12 @@ def main() -> None:
         choices=["auto", "sha256", "hmac-sha256", "sm3", "hmac-sm3", "sm2-sm3"],
         default="auto",
     )
+    parser.add_argument(
+        "--sig-version",
+        choices=["auto", "v2", "v1"],
+        default="v2",
+        help="Signature input format: v2 (raw payload, default), v1 (legacy digest), or auto",
+    )
     parser.add_argument("--hmac-key", default="")
     parser.add_argument("--sm2-public-key", default="")
     args = parser.parse_args()
@@ -145,46 +151,26 @@ def main() -> None:
     with open(args.file, "rb") as fh:
         raw = fh.read()
 
-    actual_digest = sm3_hexdigest(raw) if args.digest_alg == "sm3" else hashlib.sha256(raw).hexdigest()
+    actual_digest_bytes = sm3_digest(raw) if args.digest_alg == "sm3" else hashlib.sha256(raw).digest()
+    actual_digest = actual_digest_bytes.hex()
     want_digest = (args.expected_digest or args.expected_sha256).strip().lower()
     if want_digest and not hmac.compare_digest(actual_digest, want_digest):
         fail(f"{args.digest_alg.upper()} mismatch: got {actual_digest}, expected {want_digest}")
 
+    matched_sig_version = ""
     if args.expected_signature:
-        sign_alg = args.sign_alg
-        if sign_alg == "auto":
-            if args.sm2_public_key:
-                sign_alg = "sm2-sm3"
-            elif args.hmac_key:
-                sign_alg = "hmac-sm3" if args.digest_alg == "sm3" else "hmac-sha256"
-            else:
-                sign_alg = args.digest_alg
-
-        if sign_alg == "sm2-sm3":
-            if not args.sm2_public_key:
-                fail("--sm2-public-key is required for sm2-sm3 verification")
-            if not verify_sm2_signature(args.sm2_public_key, raw, args.expected_signature):
-                fail("SM2-SM3 signature verification failed")
-        elif sign_alg == "hmac-sm3":
-            if not args.hmac_key:
-                fail("--hmac-key is required for hmac-sm3 verification")
-            actual_sig = hmac_sm3_hexdigest(args.hmac_key.encode("utf-8"), raw)
-            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
-                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
-        elif sign_alg == "sm3":
-            actual_sig = sm3_hexdigest(raw)
-            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
-                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
-        elif sign_alg == "hmac-sha256":
-            if not args.hmac_key:
-                fail("--hmac-key is required for hmac-sha256 verification")
-            actual_sig = hmac.new(args.hmac_key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
-                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
-        else:
-            actual_sig = hashlib.sha256(raw).hexdigest()
-            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
-                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
+        sig_ok, matched_sig_version, sig_err = verify_export_signature(
+            expected_sig=args.expected_signature,
+            sign_alg=args.sign_alg,
+            digest_alg=args.digest_alg,
+            hmac_key=args.hmac_key,
+            sm2_public_key=args.sm2_public_key,
+            sig_version=args.sig_version,
+            payload=raw,
+            digest_bytes=actual_digest_bytes,
+        )
+        if not sig_ok:
+            fail(sig_err)
 
     fmt = args.format
     if fmt == "auto":
@@ -195,9 +181,10 @@ def main() -> None:
     else:
         nodes, edges = verify_turtle(raw)
 
+    sig_suffix = f" sigVersion={matched_sig_version}" if matched_sig_version else ""
     print(
         f"OK: format={fmt} nodes={nodes} edges={edges} "
-        f"{args.digest_alg}={actual_digest[:16]}..."
+        f"{args.digest_alg}={actual_digest[:16]}...{sig_suffix}"
     )
 
 

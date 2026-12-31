@@ -15,9 +15,100 @@ from pathlib import Path
 
 MAX_FILENAME_LENGTH = 255
 
+BINARY_MAGIC_BY_EXT: dict[str, tuple[bytes, ...]] = {
+    ".pdf": (b"%PDF-",),
+    ".docx": (b"PK\x03\x04",),
+    ".xlsx": (b"PK\x03\x04",),
+    ".pptx": (b"PK\x03\x04",),
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+}
+
 
 class DatasetError(Exception):
     """Raised when a dataset cannot be read as UTF-8 JSON."""
+
+
+def _validate_fixture_file_ref(file_ref: object) -> str | None:
+    """Validate syntax of an optional relative fixture 'file' path (no absolute or '..')."""
+    if not isinstance(file_ref, str) or not file_ref.strip():
+        return "fixture file must be a non-empty relative path string"
+    if file_ref != file_ref.strip():
+        return f"fixture file {file_ref!r} has leading or trailing whitespace"
+    if "\x00" in file_ref:
+        return f"fixture file {file_ref!r} contains NUL byte"
+    if file_ref.startswith(("/", "\\")):
+        return f"fixture file {file_ref!r} must be a relative path, not absolute"
+    # Reject Windows drive letters like C:... or pure absolute Path forms.
+    if len(file_ref) >= 2 and file_ref[1] == ":":
+        return f"fixture file {file_ref!r} must be a relative path without drive letters"
+    norm = file_ref.replace("\\", "/")
+    parts = [part for part in norm.split("/") if part != ""]
+    if not parts or any(part in {".", ".."} for part in parts):
+        return f"fixture file {file_ref!r} must not contain '.' or '..' traversal segments"
+    if Path(file_ref).is_absolute():
+        return f"fixture file {file_ref!r} must be a relative path, not absolute"
+    return None
+
+
+def resolve_fixture_path(file_ref: str, base_dir: Path | str) -> Path:
+    """Resolve a fixture 'file' path safely inside base_dir, rejecting traversal escapes."""
+    syntax_err = _validate_fixture_file_ref(file_ref)
+    if syntax_err:
+        raise DatasetError(syntax_err)
+    base_resolved = Path(base_dir).resolve()
+    candidate = (base_resolved / Path(*file_ref.replace("\\", "/").split("/"))).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError:
+        raise DatasetError(
+            f"fixture file {file_ref!r} escapes dataset directory {base_resolved}"
+        ) from None
+    return candidate
+
+
+def validate_binary_magic(filename: str, data: bytes) -> str | None:
+    """Verify leading magic bytes for known binary fixture extensions."""
+    suffix = Path(filename).suffix.lower()
+    expected = BINARY_MAGIC_BY_EXT.get(suffix)
+    if not expected:
+        return None
+    if not any(data.startswith(sig) for sig in expected):
+        return (
+            f"binary fixture {filename!r} has invalid magic bytes for {suffix} "
+            f"(got {data[:8]!r})"
+        )
+    return None
+
+
+def load_fixture_bytes(fixture: dict, base_dir: Path | str | None = None) -> bytes:
+    """Return raw bytes for a fixture ('file' binary on disk, or UTF-8 encoded 'content')."""
+    file_ref = fixture.get("file")
+    if file_ref is not None:
+        if base_dir is None:
+            raise DatasetError(
+                f"fixture {fixture.get('filename')!r} declares file={file_ref!r} "
+                "but no base_dir was provided"
+            )
+        path = resolve_fixture_path(file_ref, base_dir)
+        if not path.is_file():
+            raise DatasetError(f"fixture file not found: {path}")
+        data = path.read_bytes()
+        if not data:
+            raise DatasetError(f"fixture file is empty: {path}")
+        filename = str(fixture.get("filename") or path.name)
+        magic_err = validate_binary_magic(filename, data)
+        if magic_err:
+            raise DatasetError(magic_err)
+        path_magic_err = validate_binary_magic(path.name, data)
+        if path_magic_err:
+            raise DatasetError(path_magic_err)
+        return data
+    content = fixture.get("content")
+    if not isinstance(content, str):
+        raise DatasetError(f"fixture {fixture.get('filename')!r} content must be a string")
+    return content.encode("utf-8")
 
 
 def _parse_pipe_cells(line: str) -> list[str]:
@@ -107,7 +198,12 @@ def load_set(path: Path | str) -> dict:
     return evaluation
 
 
-def validate_common(evaluation: dict, *, schema_version: str | None = None) -> list[str]:
+def validate_common(
+    evaluation: dict,
+    *,
+    schema_version: str | None = None,
+    base_dir: Path | str | None = None,
+) -> list[str]:
     errors: list[str] = []
     if not isinstance(evaluation, dict):
         return ["the dataset root must be a JSON object"]
@@ -167,6 +263,28 @@ def validate_common(evaluation: dict, *, schema_version: str | None = None) -> l
         content = fixture.get("content")
         if not isinstance(content, str) or not content.strip():
             errors.append(f"{filename or label}: fixture content is empty")
+        if "file" in fixture and fixture["file"] is not None:
+            file_ref = fixture["file"]
+            syntax_err = _validate_fixture_file_ref(file_ref)
+            if syntax_err:
+                errors.append(f"{filename or label}: {syntax_err}")
+            elif base_dir is not None:
+                try:
+                    resolved = resolve_fixture_path(file_ref, base_dir)
+                except DatasetError as exc:
+                    errors.append(f"{filename or label}: {exc}")
+                else:
+                    if not resolved.is_file():
+                        errors.append(f"{filename or label}: binary fixture file not found: {file_ref}")
+                    else:
+                        data = resolved.read_bytes()
+                        if not data:
+                            errors.append(f"{filename or label}: binary fixture file is empty: {file_ref}")
+                        else:
+                            magic_name = filename if isinstance(filename, str) and filename.strip() else resolved.name
+                            magic_err = validate_binary_magic(magic_name, data) or validate_binary_magic(resolved.name, data)
+                            if magic_err:
+                                errors.append(f"{filename or label}: {magic_err}")
 
     case_ids: set[str] = set()
     for index, case in enumerate(cases, start=1):

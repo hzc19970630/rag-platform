@@ -4,11 +4,34 @@
 # the environment (or .env): RAG_APP_DB_PASSWORD / RAG_MAINTENANCE_DB_PASSWORD.
 set -euo pipefail
 
-if [[ -f .env ]]; then
+caller_rag_app_db_password="${RAG_APP_DB_PASSWORD:-}"
+caller_rag_maintenance_db_password="${RAG_MAINTENANCE_DB_PASSWORD:-}"
+caller_postgres_user="${POSTGRES_USER:-}"
+caller_postgres_db="${POSTGRES_DB:-}"
+
+env_file="${ENV_FILE:-.env}"
+case "$env_file" in
+  /*|./*) ;;
+  *) env_file="./$env_file" ;;
+esac
+if [[ -f "$env_file" ]]; then
   set -a
-  # shellcheck disable=SC1091
-  . ./.env
+  # shellcheck disable=SC1090
+  . "$env_file"
   set +a
+fi
+
+if [[ -n "$caller_rag_app_db_password" ]]; then
+  RAG_APP_DB_PASSWORD="$caller_rag_app_db_password"
+fi
+if [[ -n "$caller_rag_maintenance_db_password" ]]; then
+  RAG_MAINTENANCE_DB_PASSWORD="$caller_rag_maintenance_db_password"
+fi
+if [[ -n "$caller_postgres_user" ]]; then
+  POSTGRES_USER="$caller_postgres_user"
+fi
+if [[ -n "$caller_postgres_db" ]]; then
+  POSTGRES_DB="$caller_postgres_db"
 fi
 
 if [[ -z "${RAG_APP_DB_PASSWORD:-}" ]]; then
@@ -20,7 +43,10 @@ if [[ -z "${RAG_MAINTENANCE_DB_PASSWORD:-}" ]]; then
   exit 1
 fi
 
-compose=(docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml)
+compose=(docker compose -f deploy/docker-compose/docker-compose.yml)
+if [[ -f "$env_file" ]]; then
+  compose=(docker compose --env-file "$env_file" -f deploy/docker-compose/docker-compose.yml)
+fi
 
 "${compose[@]}" exec -T postgres psql \
   -U "${POSTGRES_USER:-rag_platform}" \

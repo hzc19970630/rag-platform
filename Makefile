@@ -90,9 +90,11 @@ quickstart-down:
 
 dev-up:
 	@test -f .env || cp .env.example .env
-	docker compose --profile oidc --env-file .env -f deploy/docker-compose/docker-compose.yml up --build -d
+	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml up --build -d --wait postgres redis minio docreader tablehouse
 	$(MAKE) migrate
+	RAG_APP_DB_PASSWORD="$${RAG_APP_DB_PASSWORD:-change-me-app}" RAG_MAINTENANCE_DB_PASSWORD="$${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}" ./scripts/m13_setup_rls_roles.sh
 	$(MAKE) seed
+	docker compose --profile oidc --env-file .env -f deploy/docker-compose/docker-compose.yml up --build -d api worker web keycloak
 	$(MAKE) embed-index
 
 dev-down:
@@ -464,18 +466,25 @@ eval-public: eval-validate
 # name and only drops the old index after the replacement is valid. The prompt
 # requires --confirm (or EMBED_INDEX_CONFIRM=1) so automation stays explicit.
 embed-index:
-	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl api create-index --confirm
+	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate create-index --confirm
 
 # Read-only index diagnostics: pgvector version, valid/invalid indexes,
 # per-dimension chunk counts and space use.
 embed-check:
-	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl api check
+	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate check
 
 embed-rebuild:
-	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl api reembed
+	@set -eu; \
+	caller_admin="$${ADMIN_DATABASE_URL:-}"; caller_user="$${POSTGRES_USER:-}"; caller_pass="$${POSTGRES_PASSWORD:-}"; caller_db="$${POSTGRES_DB:-}"; \
+	if [ -f .env ]; then set -a; . ./.env; set +a; fi; \
+	if [ -n "$$caller_admin" ]; then ADMIN_DATABASE_URL="$$caller_admin"; fi; \
+	if [ -n "$$caller_user" ]; then POSTGRES_USER="$$caller_user"; fi; \
+	if [ -n "$$caller_pass" ]; then POSTGRES_PASSWORD="$$caller_pass"; fi; \
+	if [ -n "$$caller_db" ]; then POSTGRES_DB="$$caller_db"; fi; \
+	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps -e ADMIN_DATABASE_URL="$${ADMIN_DATABASE_URL:-postgres://$${POSTGRES_USER:-rag_platform}:$${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/$${POSTGRES_DB:-rag_platform}?sslmode=disable}" --entrypoint /usr/local/bin/embedctl api reembed
 
 embed-verify:
-	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl api verify
+	docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate verify
 
 embed-acceptance:
 	./scripts/embed_rebuild_acceptance.sh

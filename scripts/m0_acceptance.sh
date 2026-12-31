@@ -19,9 +19,14 @@ fi
 compose="docker compose --env-file $env_file -f deploy/docker-compose/docker-compose.yml"
 
 $compose config --quiet
-$compose up --build -d
-make migrate
-make seed
+$compose up --build -d --wait postgres redis minio docreader tablehouse
+$compose run --rm --no-deps --build migrate
+ENV_FILE="$env_file" \
+  RAG_APP_DB_PASSWORD="${RAG_APP_DB_PASSWORD:-change-me-app}" \
+  RAG_MAINTENANCE_DB_PASSWORD="${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}" \
+  ./scripts/m13_setup_rls_roles.sh
+$compose run --rm --no-deps --build seed
+$compose up --build -d --no-deps --wait api worker
 
 curl -fsS http://localhost:"${API_PORT:-8082}"/healthz >/dev/null
 curl -fsS http://localhost:"${API_PORT:-8082}"/readyz | grep -q '"status":"ok"'

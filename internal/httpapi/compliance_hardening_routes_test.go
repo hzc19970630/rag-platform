@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,8 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/identity"
+	"github.com/hzc19970630/rag-platform/internal/legalhold"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
@@ -165,6 +169,17 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 	if rec.Header().Get("X-Audit-Export-SHA256") == "" || rec.Header().Get("X-Audit-Export-Signature") == "" {
 		t.Fatalf("missing audit export integrity headers")
 	}
+	if got := rec.Header().Get("X-Audit-Export-Signature-Version"); got != persistence.ExportSignatureVersion {
+		t.Fatalf("X-Audit-Export-Signature-Version = %q, want %q", got, persistence.ExportSignatureVersion)
+	}
+	if !persistence.DefaultAuditChainSigner().VerifyExportBytes(
+		rec.Body.Bytes(),
+		rec.Header().Get("X-Audit-Export-Signature"),
+		rec.Header().Get("X-Audit-Export-Algorithm"),
+		rec.Header().Get("X-Audit-Export-Key-ID"),
+	) {
+		t.Fatalf("audit export HTTP signature did not verify over raw response body")
+	}
 	// CSV export & date filters
 	rec = doReq(http.MethodGet, "/api/v1/audit/export?format=csv&from=2020-01-01&to=2030-01-01", "u-owner", nil)
 	if rec.Code != http.StatusOK {
@@ -298,5 +313,134 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 	}
 	if len(savedPol.CustomRules) != 0 {
 		t.Fatalf("explicit empty customRules must clear custom rules, got %+v", savedPol.CustomRules)
+	}
+}
+
+type memBundleObjects map[string][]byte
+
+func (m memBundleObjects) Put(_ context.Context, key string, content []byte, _ string) error {
+	m[key] = append([]byte(nil), content...)
+	return nil
+}
+func (m memBundleObjects) Get(_ context.Context, key string) ([]byte, error) {
+	return append([]byte(nil), m[key]...), nil
+}
+func (m memBundleObjects) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(m[key])), nil
+}
+func (m memBundleObjects) Delete(_ context.Context, key string) error {
+	delete(m, key)
+	return nil
+}
+
+func TestEDiscoveryDownloadHeadersStandardAndSM(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() {
+		cryptoagile.SetDefaultProfile(cryptoagile.ProfileStandard)
+		persistence.ConfigureAuditChainSigner("", "")
+	})
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
+		&models.Folder{}, &models.FolderACLEntry{}, &models.Document{}, &models.DocumentVersion{},
+		&models.Chunk{}, &models.MessageCitation{}, &models.APIKey{}, &models.AuthSession{},
+		&models.AuditLog{}, &models.LegalHold{}, &models.RetentionPolicy{}, &models.EDiscoveryExport{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-ed", Name: "ED", CreatedAt: now})
+	db.Create(&models.User{ID: "u-owner", Email: "o@ed.test", DisplayName: "O", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-ed", UserID: "u-owner", Role: "owner", CreatedAt: now})
+	db.Create(&models.KnowledgeBase{ID: "kb-ed", TenantID: "t-ed", OwnerID: "u-owner", Name: "KB", ACLVersion: 1, CreatedAt: now})
+	db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-ed", UserID: "u-owner", Role: "admin", CreatedAt: now})
+
+	idSvc, err := identity.NewService(db, identity.AuthOptions{
+		DevAuthEnabled: true, SigningKeys: []string{"k1:test-signing-key-32-bytes-minimum"},
+		ActiveKeyID: "k1", SessionTTLSeconds: 3600, APIKeyPepper: "pepper",
+	})
+	if err != nil {
+		t.Fatalf("identity: %v", err)
+	}
+	authSvc, err := authz.NewService(authz.NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("authz: %v", err)
+	}
+	lhSvc := legalhold.NewService(db, authSvc, memBundleObjects{}, nil, legalhold.Options{
+		DownloadSigningKey: "ed-http-test-signing-key-32bytes",
+	})
+	cfg := config.Config{AppEnv: "test", Auth: config.AuthConfig{DevAuthEnabled: true}}
+	router := NewRouter(cfg)
+	RegisterRoutes(router, cfg, RouteDeps{
+		Identity: idSvc, Authorization: authSvc, LegalHold: lhSvc, Limiter: ratelimit.New(0),
+	}, slog.Default())
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Dev-Tenant-ID", "t-ed")
+		req.Header.Set("X-Dev-User-ID", "u-owner")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, tc := range []struct {
+		name    string
+		profile cryptoagile.Profile
+		wantAlg string
+		wantSHA bool
+	}{
+		{"standard", cryptoagile.ProfileStandard, cryptoagile.DigestAlgSHA256, true},
+		{"sm", cryptoagile.ProfileSM, cryptoagile.DigestAlgSM3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cryptoagile.SetDefaultProfile(tc.profile)
+			expRec := doReq(http.MethodPost, "/api/v1/ediscovery/exports", contract.EDiscoveryExportCreateRequest{
+				KnowledgeBaseID: "kb-ed",
+			})
+			if expRec.Code != http.StatusAccepted {
+				t.Fatalf("create export = %d: %s", expRec.Code, expRec.Body.String())
+			}
+			var exp contract.EDiscoveryExport
+			_ = json.Unmarshal(expRec.Body.Bytes(), &exp)
+			if err := lhSvc.ProcessExport(context.Background(), "t-ed", exp.ID); err != nil {
+				t.Fatalf("ProcessExport: %v", err)
+			}
+			linkRec := doReq(http.MethodPost, "/api/v1/ediscovery/exports/"+exp.ID+"/download-link", nil)
+			if linkRec.Code != http.StatusOK {
+				t.Fatalf("download-link = %d: %s", linkRec.Code, linkRec.Body.String())
+			}
+			var link contract.EDiscoveryDownloadLink
+			_ = json.Unmarshal(linkRec.Body.Bytes(), &link)
+			dlRec := doReq(http.MethodGet, link.DownloadURL, nil)
+			if dlRec.Code != http.StatusOK {
+				t.Fatalf("download = %d", dlRec.Code)
+			}
+			if got := dlRec.Header().Get("X-Bundle-Digest-Alg"); got != tc.wantAlg {
+				t.Fatalf("X-Bundle-Digest-Alg = %q, want %q", got, tc.wantAlg)
+			}
+			if got := dlRec.Header().Get("X-Bundle-Digest"); got != link.BundleSHA256 || got == "" {
+				t.Fatalf("X-Bundle-Digest = %q, want %q", got, link.BundleSHA256)
+			}
+			gotSHA := dlRec.Header().Get("X-Bundle-SHA256")
+			if tc.wantSHA && gotSHA != link.BundleSHA256 {
+				t.Fatalf("X-Bundle-SHA256 = %q, want %q", gotSHA, link.BundleSHA256)
+			}
+			if !tc.wantSHA && gotSHA != "" {
+				t.Fatalf("SM profile must omit X-Bundle-SHA256, got %q", gotSHA)
+			}
+		})
 	}
 }

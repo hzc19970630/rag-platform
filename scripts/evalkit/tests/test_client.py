@@ -17,7 +17,13 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
-from evalkit import Client, dev_headers, parse_sse  # noqa: E402
+from evalkit import (  # noqa: E402
+    Client,
+    content_type_for_filename,
+    dev_headers,
+    multipart_body,
+    parse_sse,
+)
 
 
 class FakeResponse:
@@ -88,6 +94,44 @@ class ClientTests(unittest.TestCase):
         txt_req = urlopen.call_args_list[1].args[0]
         self.assertIn(b"Content-Type: text/csv", csv_req.data)
         self.assertIn(b"Content-Type: text/plain", txt_req.data)
+
+    def test_content_type_for_binary_document_and_image_extensions(self) -> None:
+        expected = {
+            "report.pdf": "application/pdf",
+            "policy.DOCX": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "ledger.xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "deck.pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "scan.png": "image/png",
+            "page.jpg": "image/jpeg",
+            "page.jpeg": "image/jpeg",
+        }
+        for filename, mime in expected.items():
+            self.assertEqual(content_type_for_filename(filename), mime)
+
+    @mock.patch("evalkit.client.urllib.request.urlopen")
+    def test_upload_accepts_raw_binary_bytes_without_utf8_encoding(self, urlopen) -> None:
+        pdf_bytes = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n\x00\xff\xfe%%EOF\n"
+        docx_bytes = b"PK\x03\x04\x14\x00\x00\x00\x80\xffbinary-payload"
+        urlopen.side_effect = [
+            FakeResponse(202, json.dumps({"document": {"id": "doc-pdf"}, "version": {"id": "v1"}}).encode()),
+            FakeResponse(202, json.dumps({"document": {"id": "doc-docx"}, "version": {"id": "v2"}}).encode()),
+        ]
+        client = Client("http://api")
+        client.upload("kb-1", "attestation.pdf", pdf_bytes)
+        client.upload("kb-1", "runbook.docx", docx_bytes)
+
+        pdf_req = urlopen.call_args_list[0].args[0]
+        docx_req = urlopen.call_args_list[1].args[0]
+        self.assertIn(b"Content-Type: application/pdf\r\n\r\n" + pdf_bytes, pdf_req.data)
+        self.assertIn(
+            b"Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document\r\n\r\n"
+            + docx_bytes,
+            docx_req.data,
+        )
+
+        raw_body, ctype = multipart_body("scan.png", b"\x89PNG\r\n\x1a\n\x00\x01", content_type="image/png")
+        self.assertTrue(ctype.startswith("multipart/form-data; boundary="))
+        self.assertIn(b"\x89PNG\r\n\x1a\n\x00\x01", raw_body)
 
     @mock.patch("evalkit.client.urllib.request.urlopen")
     def test_connection_failure_raises_instead_of_returning_a_status(self, urlopen) -> None:

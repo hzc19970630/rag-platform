@@ -1,0 +1,88 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 1719 >>
+stream
+BT
+/F1 14 Tf
+1 0 0 1 54 742 Tm
+(AetherCloud Security and Compliance Attestation 2025) Tj
+/F1 10 Tf
+1 0 0 1 54 714 Tm
+(Independent Auditor: Vanguard Assurance LLP \(Audit ID: SOC2-2025-AC-091\)) Tj
+/F1 10 Tf
+1 0 0 1 54 696 Tm
+(Observation Period: 2024-10-01 through 2025-09-30 \(Zero Qualified Exceptions\)) Tj
+/F1 12 Tf
+1 0 0 1 54 668 Tm
+(1. Certification and Control Attestation Summary) Tj
+/F1 10 Tf
+1 0 0 1 54 646 Tm
+(AetherCloud Technologies Inc. completed annual independent examinations covering) Tj
+/F1 10 Tf
+1 0 0 1 54 632 Tm
+(SOC 2 Type II Trust Services Criteria, ISO/IEC 27001:2022, and KMS encryption) Tj
+/F1 10 Tf
+1 0 0 1 54 618 Tm
+(controls across cn-east-1, cn-north-1, ap-southeast-1, and eu-central-1.) Tj
+/F2 10 Tf
+1 0 0 1 54 574 Tm
+(Framework      CertificateID          ValidUntil    Findings) Tj
+/F2 10 Tf
+1 0 0 1 54 558 Tm
+(SOC2-Type-II   SOC2-2025-AC-091       2026-09-30    0-Qualified) Tj
+/F2 10 Tf
+1 0 0 1 54 542 Tm
+(ISO-27001      ISO27001-2025-8824     2028-06-15    0-Major) Tj
+/F2 10 Tf
+1 0 0 1 54 526 Tm
+(ISO-27701      ISO27701-2025-4410     2028-06-15    0-Major) Tj
+/F2 10 Tf
+1 0 0 1 54 510 Tm
+(CSA-STAR-L2    CSASTAR-2025-773       2027-09-30    0-Open) Tj
+/F1 12 Tf
+1 0 0 1 54 464 Tm
+(2. Cryptographic Key Rotation Verification) Tj
+/F1 10 Tf
+1 0 0 1 54 442 Tm
+(Auditors sampled 48 production key rotation events inside svc-kms-gateway and) Tj
+/F1 10 Tf
+1 0 0 1 54 428 Tm
+(confirmed 100% adherence to the 90-day automated KEK rotation policy, 365-day) Tj
+/F1 10 Tf
+1 0 0 1 54 414 Tm
+(DECRYPT_ONLY retention window, and FIPS 140-3 Level 3 HSM boundary isolation.) Tj
+/F1 10 Tf
+1 0 0 1 54 386 Tm
+(Signed: Elena Rostova, Lead Audit Partner, Vanguard Assurance LLP \(2025-10-12\).) Tj
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000185 00000 n 
+0000000253 00000 n 
+0000000389 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+2159
+%%EOF

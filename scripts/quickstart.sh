@@ -50,15 +50,22 @@ fi
 echo "starting dependencies..."
 "${compose[@]}" up -d --build --wait postgres redis minio docreader tablehouse
 
-echo "running migrations and seed..."
+echo "running migrations..."
 "${compose[@]}" run --rm --no-deps --build migrate
+
+echo "configuring RLS runtime roles..."
+RAG_APP_DB_PASSWORD="${RAG_APP_DB_PASSWORD:-change-me-app}" \
+  RAG_MAINTENANCE_DB_PASSWORD="${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}" \
+  ./scripts/m13_setup_rls_roles.sh
+
+echo "running seed..."
 "${compose[@]}" run --rm --no-deps --build seed
 
 echo "starting api, worker, and web..."
 "${compose[@]}" up -d --build api worker web
 
 echo "building the vector index..."
-"${compose[@]}" run --rm --no-deps --entrypoint embedctl api create-index --confirm
+"${compose[@]}" run --rm --no-deps --entrypoint /usr/local/bin/embedctl migrate create-index --confirm
 
 api_port="$("${compose[@]}" port api 8080 | awk -F: '{print $NF}')"
 if [[ -z "$api_port" ]]; then

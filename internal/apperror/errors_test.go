@@ -75,6 +75,8 @@ func TestSentinelErrorsAreDistinctAndWrappable(t *testing.T) {
 	sentinels := []error{
 		ErrUnauthenticated,
 		ErrForbidden,
+		ErrPasswordChangeRequired,
+		ErrMFASetupRequired,
 		ErrNotFound,
 		ErrConflict,
 		ErrNotReady,
@@ -106,6 +108,8 @@ func TestErrorCodesAreStableAndDistinct(t *testing.T) {
 		CodeInvalidRequest,
 		CodeUnauthenticated,
 		CodeForbidden,
+		CodePasswordChangeRequired,
+		CodeMFASetupRequired,
 		CodeNotFound,
 		CodeConflict,
 		CodeNotReady,

@@ -4,11 +4,13 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
 
@@ -234,7 +236,17 @@ func RegisterLegalHoldRoutes(protected *gin.RouterGroup, deps LegalHoldDeps, mw 
 		c.Header("Cache-Control", "no-store")
 		c.Header("Content-Type", "application/zip")
 		c.Header("Content-Disposition", contentDisposition("attachment", dl.Filename))
-		c.Header("X-Bundle-SHA256", dl.BundleSHA256)
+		digestAlg := strings.ToLower(strings.TrimSpace(dl.DigestAlg))
+		if digestAlg == "" {
+			digestAlg = cryptoagile.DigestAlgorithm(cryptoagile.DefaultProfile())
+		}
+		c.Header("X-Bundle-Digest-Alg", digestAlg)
+		if dl.BundleSHA256 != "" {
+			c.Header("X-Bundle-Digest", dl.BundleSHA256)
+			if digestAlg == cryptoagile.DigestAlgSHA256 {
+				c.Header("X-Bundle-SHA256", dl.BundleSHA256)
+			}
+		}
 		if dl.SizeBytes > 0 {
 			c.Header("Content-Length", strconv.FormatInt(dl.SizeBytes, 10))
 		}

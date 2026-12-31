@@ -1,12 +1,13 @@
-# Overlay that runs published release images instead of local builds.
+# Overlay that runs published multi-arch release images instead of local builds.
 #
-#   RAG_VERSION=v0.1.0 docker compose --env-file .env \
+#   RAG_VERSION=v0.17.0 docker compose --env-file .env \
 #     -f deploy/docker-compose/docker-compose.yml \
 #     -f deploy/docker-compose/release.compose.yml \
-#     up -d --no-build postgres redis minio docreader tablehouse worker api
+#     up -d --no-build postgres redis minio docreader tablehouse worker api web
 #
-# The web frontend ships as a static dist tarball, not an image, so the `web`
-# service from the base file stays development-only. See docs/releases.md.
+# The `web` service uses the published nginx-unprivileged release image (port 8080,
+# `/healthz`, reverse-proxying `/api/` to `api:8080`). For external Nginx/CDN hosting,
+# use the static `rag-platform-web-<version>.tar.gz` tarball instead. See docs/releases.md.
 services:
   docreader:
     image: ${RAG_DOCREADER_IMAGE:-ghcr.io/hzc19970630/rag-platform/docreader:${RAG_VERSION:?set RAG_VERSION or RAG_DOCREADER_IMAGE}}
@@ -31,3 +32,15 @@ services:
   worker:
     image: ${RAG_API_IMAGE:-ghcr.io/hzc19970630/rag-platform/api:${RAG_VERSION:?set RAG_VERSION or RAG_API_IMAGE}}
     build: !reset null
+
+  web:
+    image: ${RAG_WEB_IMAGE:-ghcr.io/hzc19970630/rag-platform/web:${RAG_VERSION:?set RAG_VERSION or RAG_WEB_IMAGE}}
+    build: !reset null
+    ports: !override
+      - "${APP_BIND_ADDR:-127.0.0.1}:${WEB_PORT:-5173}:8080"
+    environment: !reset {}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20

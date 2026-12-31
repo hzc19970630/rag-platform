@@ -127,4 +127,109 @@ func TestAuditChainSignerSM3HMACSM3AndMixedHistory(t *testing.T) {
 	if fullSM.VerifyChainHead("tenant-gm", 4, entry3.EntryHash, headSig, headKID) {
 		t.Fatalf("VerifyChainHead accepted mismatched sequence")
 	}
+
+	// Unified v2 SignExportBytes / VerifyExportBytes across SM3, HMAC-SM3, and SM2-SM3.
+	rawExport := []byte("{\"tenantId\":\"tenant-gm\",\"chainSeq\":1}\n")
+	wantSM3 := cryptoagile.DigestHex(cryptoagile.ProfileSM, rawExport)
+
+	sm3Exp, err := sm3Signer.SignExportBytes(rawExport)
+	if err != nil {
+		t.Fatalf("SignExportBytes(sm3): %v", err)
+	}
+	if sm3Exp.DigestAlg != AuditHashAlgSM3 || sm3Exp.Digest != wantSM3 || sm3Exp.SHA256 != "" ||
+		sm3Exp.Signature != wantSM3 || sm3Exp.SignAlg != AuditHashAlgSM3 || sm3Exp.SignatureVersion != ExportSignatureVersion {
+		t.Fatalf("unexpected sm3 SignExportBytes: %+v", sm3Exp)
+	}
+	if !sm3Signer.VerifyExportBytes(rawExport, sm3Exp.Signature, sm3Exp.SignAlg, sm3Exp.SignKID) {
+		t.Fatal("VerifyExportBytes failed for unkeyed sm3")
+	}
+
+	hmacSM := NewAuditChainSignerWithOptions(AuditChainSignerOptions{
+		Profile: cryptoagile.ProfileSM,
+		HMACKey: "gm-hmac-secret-key",
+		HMACKID: "hmac-sm3-v1",
+	})
+	hmacSMExp, err := hmacSM.SignExportBytes(rawExport)
+	if err != nil {
+		t.Fatalf("SignExportBytes(hmac-sm3): %v", err)
+	}
+	wantHMACSM3 := cryptoagile.MACHex(cryptoagile.ProfileSM, []byte("gm-hmac-secret-key"), rawExport)
+	if hmacSMExp.Signature != wantHMACSM3 || hmacSMExp.SignAlg != AuditHashAlgHMACSM3 ||
+		hmacSMExp.SignKID != "hmac-sm3-v1" || hmacSMExp.SHA256 != "" || hmacSMExp.SignatureVersion != ExportSignatureVersion {
+		t.Fatalf("unexpected hmac-sm3 SignExportBytes: %+v", hmacSMExp)
+	}
+	if !hmacSM.VerifyExportBytes(rawExport, hmacSMExp.Signature, hmacSMExp.SignAlg, hmacSMExp.SignKID) {
+		t.Fatal("VerifyExportBytes failed for hmac-sm3")
+	}
+
+	sm2Exp, err := fullSM.SignExportBytes(rawExport)
+	if err != nil {
+		t.Fatalf("SignExportBytes(sm2-sm3): %v", err)
+	}
+	if sm2Exp.DigestAlg != AuditHashAlgSM3 || sm2Exp.Digest != wantSM3 || sm2Exp.SHA256 != "" ||
+		sm2Exp.SignAlg != AuditSignAlgSM2SM3 || sm2Exp.SignKID != "sm2-audit-v1" || sm2Exp.SignatureVersion != ExportSignatureVersion {
+		t.Fatalf("unexpected sm2-sm3 SignExportBytes: %+v", sm2Exp)
+	}
+	if !fullSM.VerifyExportBytes(rawExport, sm2Exp.Signature, sm2Exp.SignAlg, sm2Exp.SignKID) {
+		t.Fatal("VerifyExportBytes failed for sm2-sm3")
+	}
+	if fullSM.VerifyExportBytes([]byte("tampered"), sm2Exp.Signature, sm2Exp.SignAlg, sm2Exp.SignKID) {
+		t.Fatal("VerifyExportBytes accepted tampered payload for sm2-sm3")
+	}
+
+	// Algorithm-downgrade defense under SM2:
+	// 1. SM2-only signer rejects unkeyed sha256/sm3 AND HMAC algorithms (even if historical verify keys exist).
+	sm2Only := NewAuditChainSignerWithOptions(AuditChainSignerOptions{
+		Profile:   cryptoagile.ProfileSM,
+		SM2Signer: sm2Signer,
+		HMACVerifyKeys: map[string][]byte{
+			"hmac-sm3-v1": []byte("gm-hmac-secret-key"),
+		},
+	})
+	wantSHA := cryptoagile.DigestHex(cryptoagile.ProfileStandard, rawExport)
+	if !sm2Only.VerifyExportBytes(rawExport, sm2Exp.Signature, sm2Exp.SignAlg, sm2Exp.SignKID) {
+		t.Fatal("sm2-only signer failed to verify valid sm2-sm3 signature")
+	}
+	if sm2Only.VerifyExportBytes(rawExport, wantSM3, AuditHashAlgSM3, "") {
+		t.Fatal("sm2-only signer must reject unkeyed sm3 downgrade by default")
+	}
+	if sm2Only.VerifyExportBytes(rawExport, wantSHA, AuditHashAlgSHA256, "") {
+		t.Fatal("sm2-only signer must reject unkeyed sha256 downgrade by default")
+	}
+	if sm2Only.VerifyExportBytes(rawExport, hmacSMExp.Signature, AuditHashAlgHMACSM3, hmacSMExp.SignKID) {
+		t.Fatal("sm2-only signer without active HMAC must reject hmac-sm3 downgrade")
+	}
+	wantHMACSHA := cryptoagile.MACHex(cryptoagile.ProfileStandard, []byte("gm-hmac-secret-key"), rawExport)
+	if sm2Only.VerifyExportBytes(rawExport, wantHMACSHA, AuditHashAlgHMACSHA256, "hmac-sm3-v1") {
+		t.Fatal("sm2-only signer without active HMAC must reject hmac-sha256 downgrade")
+	}
+
+	// 2. Public-key-only SM2 verifier also rejects unkeyed and HMAC downgrades.
+	sm2PubOnly, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{
+		KeyID:     "sm2-audit-v1",
+		PublicKey: sm2Signer.PublicKeyHex(),
+	})
+	if err != nil {
+		t.Fatalf("NewSM2Signer(pubOnly): %v", err)
+	}
+	sm2Verifier := NewAuditChainSignerWithOptions(AuditChainSignerOptions{
+		Profile:   cryptoagile.ProfileSM,
+		SM2Signer: sm2PubOnly,
+	})
+	if !sm2Verifier.VerifyExportBytes(rawExport, sm2Exp.Signature, sm2Exp.SignAlg, sm2Exp.SignKID) {
+		t.Fatal("public-key-only SM2 verifier failed to verify valid sm2-sm3 signature")
+	}
+	if sm2Verifier.VerifyExportBytes(rawExport, wantSM3, AuditHashAlgSM3, "") ||
+		sm2Verifier.VerifyExportBytes(rawExport, wantSHA, AuditHashAlgSHA256, "") {
+		t.Fatal("public-key-only SM2 verifier must reject unkeyed digest downgrade")
+	}
+
+	// 3. SM2 + HMAC signer rejects unkeyed sha256/sm3 by default, allows them only with AllowUnkeyedLegacy=true.
+	if fullSM.VerifyExportBytes(rawExport, wantSM3, AuditHashAlgSM3, "") ||
+		fullSM.VerifyExportBytes(rawExport, wantSHA, AuditHashAlgSHA256, "") {
+		t.Fatal("SM2+HMAC signer must reject unkeyed digest downgrade by default")
+	}
+	if !fullSMLegacy.VerifyExportBytes(rawExport, wantSM3, AuditHashAlgSM3, "") {
+		t.Fatal("SM2+HMAC signer with AllowUnkeyedLegacy=true should accept legacy unkeyed sm3")
+	}
 }

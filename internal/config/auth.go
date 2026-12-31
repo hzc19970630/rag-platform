@@ -25,10 +25,17 @@ type AuthConfig struct {
 	CookieSecure        bool
 	DevAuthEnabled      bool
 	APIKeyPepper        string
+	MFA                 MFAConfig
 	OIDC                OIDCConfig
 	LDAP                LDAPConfig
 	SCIM                SCIMConfig
 	LocalAdmin          LocalAdminConfig
+}
+
+// MFAConfig controls RFC 6238 TOTP multi-factor authentication parameters.
+type MFAConfig struct {
+	Issuer              string
+	ChallengeTTLSeconds int
 }
 
 // LocalAdminConfig controls the B25 break-glass local bootstrap administrator
@@ -36,6 +43,7 @@ type AuthConfig struct {
 // authentication boundary unless a customer explicitly opts in.
 type LocalAdminConfig struct {
 	Enabled            bool
+	MFARequired        bool
 	RateLimitPerMinute int
 	PasswordMinLength  int
 }
@@ -113,6 +121,9 @@ func (a AuthConfig) Validate(appEnv string) error {
 		return err
 	}
 	if err := a.validateLocalAdmin(); err != nil {
+		return err
+	}
+	if err := a.validateMFA(); err != nil {
 		return err
 	}
 	if appEnv == "production" {
@@ -222,6 +233,13 @@ func (a AuthConfig) validateLocalAdmin() error {
 	}
 	if a.LocalAdmin.PasswordMinLength != 0 && (a.LocalAdmin.PasswordMinLength < 12 || a.LocalAdmin.PasswordMinLength > 128) {
 		return fmt.Errorf("LOCAL_ADMIN_PASSWORD_MIN_LENGTH must be between 12 and 128")
+	}
+	return nil
+}
+
+func (a AuthConfig) validateMFA() error {
+	if a.MFA.ChallengeTTLSeconds != 0 && (a.MFA.ChallengeTTLSeconds < 60 || a.MFA.ChallengeTTLSeconds > 600) {
+		return fmt.Errorf("AUTH_MFA_CHALLENGE_TTL_SECONDS must be between 60 and 600")
 	}
 	return nil
 }

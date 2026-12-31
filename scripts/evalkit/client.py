@@ -32,6 +32,13 @@ CONTENT_TYPES_BY_EXT = {
     ".csv": "text/csv",
     ".html": "text/html",
     ".htm": "text/html",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
 }
 
 
@@ -45,16 +52,21 @@ def content_type_for_filename(filename: str) -> str:
 
 def multipart_body(
     filename: str,
-    content: str,
+    content: str | bytes,
     content_type: str = "text/markdown",
     boundary_prefix: str = "evalkit",
 ) -> tuple[bytes, str]:
     boundary = f"----{boundary_prefix}{uuid.uuid4().hex}"
-    body = (
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        payload = bytes(content)
+    else:
+        payload = content.encode("utf-8")
+    header = (
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
-        f"Content-Type: {content_type}\r\n\r\n{content}\r\n--{boundary}--\r\n"
-    ).encode()
-    return body, f"multipart/form-data; boundary={boundary}"
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode("utf-8")
+    footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return header + payload + footer, f"multipart/form-data; boundary={boundary}"
 
 
 def parse_sse(raw: str) -> list[dict]:
@@ -129,7 +141,7 @@ class Client:
         self.token = payload["token"]
         self.headers["Authorization"] = f"Bearer {self.token}"
 
-    def upload(self, knowledge_base_id: str, filename: str, content: str) -> dict:
+    def upload(self, knowledge_base_id: str, filename: str, content: str | bytes) -> dict:
         body, content_type = multipart_body(
             filename,
             content,

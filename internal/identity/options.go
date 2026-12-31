@@ -11,14 +11,21 @@ type AuthOptions struct {
 	ActiveKeyID       string
 	DevAuthEnabled    bool
 	APIKeyPepper      string
+	MFA               MFAOptions
 	OIDC              OIDCOptions
 	LDAP              LDAPOptions
 	SCIM              SCIMOptions
 	LocalAdmin        LocalAdminOptions
 }
 
+type MFAOptions struct {
+	Issuer              string
+	ChallengeTTLSeconds int
+}
+
 type LocalAdminOptions struct {
 	Enabled            bool
+	MFARequired        bool
 	RateLimitPerMinute int
 	PasswordMinLength  int
 }

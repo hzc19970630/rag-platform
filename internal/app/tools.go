@@ -160,14 +160,33 @@ func tableQueryTool(tables *ingestion.Service) func(context.Context, agenttools.
 
 func tableAgentResult(answer *ingestion.TableAskResult, knowledgeBaseID string) (string, []agenttools.Evidence) {
 	lines := make([]string, 0, len(answer.Rows)+2)
-	lines = append(lines, fmt.Sprintf("operation=%s matchedRows=%d", answer.Operation, answer.MatchedRows))
+	headerLine := fmt.Sprintf("operation=%s matchedRows=%d", answer.Operation, answer.MatchedRows)
+	if answer.Offset > 0 {
+		headerLine += fmt.Sprintf(" offset=%d", answer.Offset)
+	}
+	lines = append(lines, headerLine)
 	if answer.Value != nil {
 		lines = append(lines, fmt.Sprintf("value=%v", *answer.Value))
 	}
 	isGrouped := len(answer.GroupBy) > 0
 	evidence := make([]agenttools.Evidence, 0, minInt(len(answer.Rows), 20))
 	for index, row := range answer.Rows {
-		line := rowLine(row)
+		var (
+			line string
+			rank int
+		)
+		if isGrouped {
+			if answer.Offset > 0 {
+				rank = answer.Offset + index + 1
+			} else if row.RowNumber > 0 {
+				rank = row.RowNumber
+			} else {
+				rank = index + 1
+			}
+			line = groupLine(rank, row)
+		} else {
+			line = rowLine(row)
+		}
 		lines = append(lines, line)
 		if index >= 20 {
 			continue
@@ -178,7 +197,7 @@ func tableAgentResult(answer *ingestion.TableAskResult, knowledgeBaseID string) 
 		}
 		if isGrouped {
 			// Grouped aggregate rows carry display rank, not a physical spreadsheet row number.
-			ev.SourcePath = fmt.Sprintf("sheet:%s!group:%d", answer.Sheet, index+1)
+			ev.SourcePath = fmt.Sprintf("sheet:%s!group:%d", answer.Sheet, rank)
 		} else if row.RowNumber > 0 {
 			ev.RowStart = row.RowNumber
 			ev.RowEnd = row.RowNumber
@@ -249,17 +268,25 @@ func decodeStrings(encoded string) []string {
 	return values
 }
 
-func rowLine(row ingestion.TableRowView) string {
-	keys := make([]string, 0, len(row.Cells))
-	for key := range row.Cells {
+func formatCells(cells map[string]string) string {
+	keys := make([]string, 0, len(cells))
+	for key := range cells {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, key+"="+row.Cells[key])
+		parts = append(parts, key+"="+cells[key])
 	}
-	return fmt.Sprintf("row %d: %s", row.RowNumber, strings.Join(parts, ", "))
+	return strings.Join(parts, ", ")
+}
+
+func rowLine(row ingestion.TableRowView) string {
+	return fmt.Sprintf("row %d: %s", row.RowNumber, formatCells(row.Cells))
+}
+
+func groupLine(rank int, row ingestion.TableRowView) string {
+	return fmt.Sprintf("group %d: %s", rank, formatCells(row.Cells))
 }
 
 func boundedInt(value any, fallback, maximum int) int {

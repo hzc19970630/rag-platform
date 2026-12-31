@@ -43,8 +43,13 @@ def namespace(**overrides) -> argparse.Namespace:
 
 
 class SuiteParsingTests(unittest.TestCase):
-    def test_all_expands_to_both_suites_in_order(self) -> None:
-        self.assertEqual(eval_suite.parse_suites("all"), ["m3", "m7"])
+    def test_all_expands_to_realistic_suite_by_default(self) -> None:
+        self.assertEqual(eval_suite.parse_suites("all"), ["realistic"])
+
+    def test_legacy_m3_and_m7_suites_remain_explicitly_callable(self) -> None:
+        self.assertEqual(eval_suite.parse_suites("m3"), ["m3"])
+        self.assertEqual(eval_suite.parse_suites("m7"), ["m7"])
+        self.assertEqual(eval_suite.parse_suites("m3,m7"), ["m3", "m7"])
 
     def test_explicit_suites_keep_their_order(self) -> None:
         self.assertEqual(eval_suite.parse_suites("m7, m3"), ["m7", "m3"])

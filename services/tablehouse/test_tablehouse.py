@@ -1466,6 +1466,128 @@ class TablehouseStatelessTests(unittest.TestCase):
         self.assertEqual(col_names, ["dept", "amount", "__row_number"])
         self.assertEqual(excl_res["rows"], [["Eng", "100", 2]])
 
+    def test_s3_kwargs_native_aws_empty_endpoint_region_and_force_path_style(self):
+        worker = load_tablehouse(self.tmp.name)
+
+        # 1. Production with unset or empty S3_ENDPOINT omits endpoint_override so
+        #    pyarrow.fs.S3FileSystem uses native regional AWS S3 virtual-hosted HTTPS.
+        for prod_env in (
+            {"APP_ENV": "production", "S3_REGION": "ap-southeast-1"},
+            {"APP_ENV": "production", "S3_ENDPOINT": "", "S3_REGION": "ap-southeast-1"},
+            {"APP_ENV": "staging", "S3_ENDPOINT": "   ", "AWS_REGION": "eu-central-1"},
+        ):
+            kw = worker._build_s3_kwargs(prod_env)
+            self.assertNotIn("endpoint_override", kw, prod_env)
+            self.assertNotIn("access_key", kw, prod_env)
+            self.assertNotIn("secret_key", kw, prod_env)
+            self.assertNotIn("force_virtual_addressing", kw, prod_env)
+
+        # 2. All AWS workload identity / SDK credential signals suppress minio:9000 and rag-local fallback.
+        wi_envs = [
+            {"APP_ENV": "development", "S3_USE_WORKLOAD_IDENTITY": "true"},
+            {"APP_ENV": "development", "AWS_WEB_IDENTITY_TOKEN_FILE": "/var/run/secrets/eks/token"},
+            {"APP_ENV": "development", "AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/tablehouse"},
+            {"APP_ENV": "development", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://169.254.170.2/v2/creds"},
+            {"APP_ENV": "development", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/abc"},
+            {"APP_ENV": "development", "AWS_ACCESS_KEY_ID": "AKIAEXAMPLE", "AWS_SECRET_ACCESS_KEY": "secret"},
+        ]
+        for wi_env in wi_envs:
+            kw = worker._build_s3_kwargs(wi_env)
+            self.assertNotIn("endpoint_override", kw, wi_env)
+            self.assertNotIn("access_key", kw, wi_env)
+            self.assertNotIn("secret_key", kw, wi_env)
+
+        # Partial AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY does not count as workload identity.
+        partial_aws = worker._build_s3_kwargs({"APP_ENV": "development", "AWS_ACCESS_KEY_ID": "ONLY_KEY"})
+        self.assertEqual(partial_aws["endpoint_override"], "http://minio:9000")
+        self.assertEqual(partial_aws["access_key"], "rag-local")
+
+        # 3. Explicit S3_ENDPOINT="" in development omits endpoint_override instead of falling back to minio:9000.
+        dev_empty_ep = worker._build_s3_kwargs({"APP_ENV": "development", "S3_ENDPOINT": ""})
+        self.assertNotIn("endpoint_override", dev_empty_ep)
+        self.assertEqual(dev_empty_ep["region"], "us-east-1")
+
+        # 4. Omitted S3_ENDPOINT in development without workload identity keeps minio:9000 default.
+        dev_default = worker._build_s3_kwargs({"APP_ENV": "development"})
+        self.assertEqual(dev_default["endpoint_override"], "http://minio:9000")
+        self.assertEqual(dev_default["access_key"], "rag-local")
+        self.assertEqual(dev_default["secret_key"], "change-me-local-only")
+        self.assertNotIn("force_virtual_addressing", dev_default)
+
+        # 5. Region resolution order: S3_REGION -> AWS_REGION -> AWS_DEFAULT_REGION -> us-east-1.
+        self.assertEqual(
+            worker._build_s3_kwargs({"APP_ENV": "production", "S3_REGION": "cn-north-1", "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "eu-west-1"})["region"],
+            "cn-north-1",
+        )
+        self.assertEqual(
+            worker._build_s3_kwargs({"APP_ENV": "production", "AWS_REGION": "us-west-2", "AWS_DEFAULT_REGION": "eu-west-1"})["region"],
+            "us-west-2",
+        )
+        self.assertEqual(
+            worker._build_s3_kwargs({"APP_ENV": "production", "AWS_DEFAULT_REGION": "eu-west-1"})["region"],
+            "eu-west-1",
+        )
+        self.assertEqual(worker._build_s3_kwargs({"APP_ENV": "production"})["region"], "us-east-1")
+
+        # 6. Non-empty S3_ENDPOINT with S3_FORCE_PATH_STYLE=false enables force_virtual_addressing=True.
+        for false_val in ("0", "false", "False", "no", "off"):
+            kw = worker._build_s3_kwargs({
+                "APP_ENV": "production",
+                "S3_ENDPOINT": "oss-cn-hangzhou.aliyuncs.com",
+                "S3_USE_TLS": "true",
+                "S3_FORCE_PATH_STYLE": false_val,
+            })
+            self.assertEqual(kw["endpoint_override"], "https://oss-cn-hangzhou.aliyuncs.com")
+            self.assertTrue(kw.get("force_virtual_addressing"), false_val)
+
+        # S3_FORCE_PATH_STYLE=true (or unset) keeps default path-style for custom endpoints.
+        kw_path = worker._build_s3_kwargs({
+            "APP_ENV": "production",
+            "S3_ENDPOINT": "minio.internal:9000",
+            "S3_USE_TLS": "false",
+            "S3_FORCE_PATH_STYLE": "true",
+        })
+        self.assertEqual(kw_path["endpoint_override"], "http://minio.internal:9000")
+        self.assertNotIn("force_virtual_addressing", kw_path)
+
+        # Verify constructed kwargs are accepted by pyarrow.fs.S3FileSystem itself.
+        fs_native = worker.S3FileSystem(**worker._build_s3_kwargs({"APP_ENV": "production", "AWS_REGION": "us-west-2"}))
+        self.assertEqual(fs_native.region, "us-west-2")
+        fs_virtual = worker.S3FileSystem(**worker._build_s3_kwargs({
+            "APP_ENV": "production",
+            "S3_ENDPOINT": "https://s3.us-west-2.amazonaws.com",
+            "S3_REGION": "us-west-2",
+            "S3_FORCE_PATH_STYLE": "false",
+        }))
+        self.assertEqual(fs_virtual.region, "us-west-2")
+
+        # 7. Explicit S3_USE_WORKLOAD_IDENTITY=true suppresses static S3_ACCESS_KEY/S3_SECRET_KEY
+        #    and MINIO_ROOT_USER/MINIO_ROOT_PASSWORD (matching Go storage/s3.go).
+        for truthy in ("1", "true", "TRUE", "yes", "on"):
+            kw_wi = worker._build_s3_kwargs({
+                "APP_ENV": "production",
+                "S3_USE_WORKLOAD_IDENTITY": truthy,
+                "S3_ACCESS_KEY": "stale-static-key",
+                "S3_SECRET_KEY": "stale-static-secret",
+                "MINIO_ROOT_USER": "minio-root",
+                "MINIO_ROOT_PASSWORD": "minio-password",
+                "S3_REGION": "us-east-1",
+            })
+            self.assertNotIn("access_key", kw_wi, truthy)
+            self.assertNotIn("secret_key", kw_wi, truthy)
+            self.assertNotIn("endpoint_override", kw_wi, truthy)
+
+        # When S3_USE_WORKLOAD_IDENTITY is false/unset, static keys continue to be passed through.
+        kw_static = worker._build_s3_kwargs({
+            "APP_ENV": "production",
+            "S3_USE_WORKLOAD_IDENTITY": "false",
+            "S3_ACCESS_KEY": "explicit-key",
+            "S3_SECRET_KEY": "explicit-secret",
+            "S3_ENDPOINT": "minio.internal:9000",
+        })
+        self.assertEqual(kw_static["access_key"], "explicit-key")
+        self.assertEqual(kw_static["secret_key"], "explicit-secret")
+
 
 if __name__ == "__main__":
     unittest.main()

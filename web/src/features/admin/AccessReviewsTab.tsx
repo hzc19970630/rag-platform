@@ -421,7 +421,7 @@ export function AccessReviewsTab({ active }: { active: boolean }) {
   ];
 
   return (
-    <div className="admin-stack">
+    <div className="admin-stack" data-testid="admin-tab-access-reviews">
       <Card
         title={(
           <Space>

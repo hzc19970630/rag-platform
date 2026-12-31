@@ -16,11 +16,11 @@
 | Grafana（本地可观测性叠加层） | `grafana/grafana:12.0.0@sha256:263cbefd5d9b179893c47c415daab4da5c1f3d6770154741eca4f45c81119884`（`deploy/docker-compose/observability.compose.yml`；同叠加层另含 Apache-2.0 的 `prom/prometheus:v3.5.0` 与 `prom/alertmanager:v0.28.1`） | AGPL-3.0 | 仅用于本地/POC 监控叠加层；若随商业交付打包分发或修改对外服务将触发 AGPL-3.0 评估 | 生产与 Helm Chart（`ServiceMonitor`/`PrometheusRule`）默认不部署 Grafana，直接对接客户现网监控体系；商业分发切勿将本地 `observability.compose.yml` 视为生产交付包 |
 | OpenLDAP（`osixia/openldap`，本地 LDAP fixture） | `osixia/openldap:1.5.0@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28`（`deploy/docker-compose/ldap.compose.yml`） | MIT（镜像脚本）+ OpenLDAP Public License（`slapd`） | 仅限本地 LDAP 验收测试使用；上游 `osixia/docker-openldap` 镜像长期未维护，严禁用于生产或随商业交付打包 | 生产环境直接对接客户现网 AD / OpenLDAP / FreeIPA 目录服务 |
 | Tesseract OCR（内嵌于 `docreader`） | `tesseract-ocr` `5.5.0`（含 `eng` / `chi-sim` 离线训练数据） | Apache-2.0 | 低（B42 纯内网离线 CPU OCR 默认引擎，静态打包于 `docreader` 镜像内，无外网模型下载） | 保留；若在镜像构建时开启可选参数 `INSTALL_RAPIDOCR=1` 打包 `rapidocr-onnxruntime==1.4.4`，交付前须把该镜像对应 SBOM 纳入版本盘点 |
-| Nginx Unprivileged（Helm 可选 `web` 镜像） | `nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0`（`web/Dockerfile.prod`） | BSD-2-Clause（Nginx）+ Alpine 基础包 | 低（`values-prod.yaml` 与 `values-airgap.yaml` 默认 `web.enabled=false`；仅在 K8s 显式自建启用 `web.enabled=true` 时引入，默认通过 `rag-platform-web-<version>.tar.gz` 外部托管） | 保留；当前 `.github/workflows/release.yml` 尚未为该镜像生成独立 SBOM，商业交付启用时需补齐镜像构建扫描与 SBOM |
+| Nginx Unprivileged（`web` 容器镜像） | `nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0`（`web/Dockerfile.prod`，监听 `8080`） | BSD-2-Clause（Nginx）+ Alpine 基础包 | 低（每次 Release 均作为多架构镜像 `ghcr.io/hzc19970630/rag-platform/web:<version>` 与静态包 `rag-platform-web-<version>.tar.gz` 同步发布；Helm `values-prod.yaml` 与 `values-airgap.yaml` 默认 `web.enabled=false` 供按需选用） | 保留；`.github/workflows/release.yml` 已自动执行双架构 Trivy 漏洞扫描、按架构 CycloneDX SBOM 与 cosign 签名 |
 | Keycloak | `keycloak/keycloak:26.0@sha256:09a381c715ab0b111835b70f2905955274843a219c6f27efb348e4d9f4086858` | Apache-2.0 | 低（开发/POC 测试 fixture，生产一般对接客户现有企业 IdP） | 保留 |
 | PostgreSQL / pgvector | ParadeDB 镜像内置 PostgreSQL `17.9` 与 `pgvector` | PostgreSQL License（宽松） | 低 | 保留 |
 | Tengine + Tongsuo（可选国密 TLS 网关） | `ghcr.io/alibaba/tengine:latest`（按需选用，用于 `deploy/tls/gm/gm-tls.compose.example.yml` 终止 GM/T 0024 TLCP 双证书） | Apache-2.0（Tongsuo）/ BSD-2-Clause（Tengine） | 低（可选边缘网关模板，不打包进应用镜像；生产须固定 `@sha256:` digest 并使用持牌 CA 签发的国密双证书） | 保留，或直接由客户现网商密负载均衡/硬件网关终止 GM/T 0024 |
-| 运行时基础镜像 | `alpine:3.22`（`api`/`mcp`）、`python:3.12-slim`（`docreader`/`tablehouse`）；构建期另用 `golang:1.26-alpine`、`node:24-alpine` | Alpine/Debian 系统包与各语言运行库（见镜像 SBOM） | 中低（随 Release 镜像分发并受 `release.yml` Trivy `HIGH/CRITICAL` 扫描约束） | 保留，以每次 Release 的 CycloneDX SBOM 为准 |
+| 运行时基础镜像 | `alpine:3.22`（`api`/`mcp`）、`python:3.12-slim`（`docreader`/`tablehouse`）、`nginxinc/nginx-unprivileged:1.27-alpine`（`web`）；构建期另用 `golang:1.26-alpine`、`node:24-alpine` | Alpine/Debian 系统包与各语言运行库（见镜像 SBOM） | 中低（随 Release 镜像分发并受 `release.yml` Trivy `HIGH/CRITICAL` 扫描约束） | 保留，以每次 Release 的 CycloneDX SBOM 为准 |
 
 ## 2. 应用依赖（直接依赖抽样）
 
@@ -64,7 +64,7 @@ grep -rn "image:" deploy/docker-compose/ deploy/helm/rag-platform/values.yaml Do
 可追溯证据：
 
 - 镜像 digest：见第 1 节；Base Compose、HA Compose、Dockerfile 与 Helm `values.yaml` 中的 `image:` 均固定到 `@sha256:` digest，并由 `scripts/check_image_pins.sh` 在 CI 强制门禁。
-- SBOM：每次 GitHub Release（`.github/workflows/release.yml`）均对 **`api`、`docreader`、`tablehouse`、`mcp`** 四个镜像执行 Trivy `HIGH/CRITICAL` 漏洞扫描、生成 CycloneDX SBOM（`*.cdx.json`）并以 cosign 无密钥签名；同步产出 `rag-platform-web-<version>.tar.gz` 与六平台 `rag-mcp` 二进制。若商业交付选择打包 `web/Dockerfile.prod` 镜像，需在发布流程中补入该镜像的扫描与 SBOM。
+- SBOM：每次 GitHub Release（`.github/workflows/release.yml`）均对 **`api`、`docreader`、`tablehouse`、`mcp`、`web`** 五个多架构（`linux/amd64`、`linux/arm64`）镜像按架构执行 Trivy `HIGH/CRITICAL` 漏洞扫描、生成 **10 份按架构 CycloneDX SBOM**（`rag-platform-{api,docreader,tablehouse,mcp,web}-<version>-{amd64,arm64}.cdx.json`）并以 cosign 无密钥递归签名；同步产出前端静态包 `rag-platform-web-<version>.tar.gz` 与六平台 `rag-mcp` 二进制。
 - 项目自研代码：MIT（`LICENSE`）；第三方组件保留各自许可证，MIT 不改变其义务。
 
 ## 4. 自用豁免记录（模板，需 owner 确认）
@@ -94,5 +94,5 @@ grep -rn "image:" deploy/docker-compose/ deploy/helm/rag-platform/values.yaml Do
 2. **商业分发与合规工程待办**：
    - 法务书面确认 **ParadeDB** 的 AGPL-3.0 合规路线或替代方案（见第 1 节）；
    - **对象存储去 AGPL 路径**：如企业安全/供应链评审或商业交付不采用 MinIO，优先通过 `values-prod.yaml`（`bundledDependencies.enabled=false`）及 `S3_*` 外接托管/现网对象存储，或在无现网存储时按 [对象存储迁移指南](object-storage-migration.md) 替换为 **SeaweedFS（Apache-2.0）**；当前阶段暂保留 `pgsty/minio` 用于本地开发与 CI，以产品打磨为先；
-   - 若商业交付启用 Helm 自建前端容器 `web/Dockerfile.prod`，须在 `.github/workflows/release.yml` 补齐该镜像的 Trivy 扫描、CycloneDX SBOM 与 cosign 签名；
+   - 若商业交付启用 Helm 前端容器（`web.enabled=true`），请按 `release-manifest.txt` 固定 `ghcr.io/hzc19970630/rag-platform/web@sha256:...` digest 并随附其 `amd64`/`arm64` CycloneDX SBOM（`.github/workflows/release.yml` 已自动完成 `web` 镜像的 Trivy 扫描、SBOM 与 cosign 签名）；
    - 任何镜像/依赖升级都要更新本表并重新盘点；AGPL 组件的修改、分发方式和是否对外提供网络服务都要重新判断。

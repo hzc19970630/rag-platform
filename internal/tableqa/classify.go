@@ -295,27 +295,39 @@ func firstIndex(text string, table *regexp.Regexp) int {
 	return location[0]
 }
 
-// Tokens extracts lookup terms from a question. Han runs are split on common
-// particles and expanded into 2-4 rune grams; ASCII words are kept whole.
+// Tokens extracts lookup terms from a question. Hyphenated/underscored
+// alphanumeric identifiers (e.g. 2025-Q3, CN-East, APAC-SG, EU-Central) are
+// preserved as whole tokens alongside component parts; Han runs are split on
+// common particles and expanded into 2-4 rune grams. Alphanumeric/code tokens
+// are ordered before CJK n-grams so bounded keyword budgets do not silently
+// drop structured identifiers.
 func Tokens(question string) []string {
 	text := strings.ToLower(strings.TrimSpace(question))
-	seen := map[string]bool{}
-	tokens := make([]string, 0, 16)
-	add := func(token string) {
-		token = strings.TrimSpace(token)
-		if token == "" || seen[token] || stopToken(token) {
-			return
-		}
-		seen[token] = true
-		tokens = append(tokens, token)
+	var (
+		codeTokens []string
+		wordTokens []string
+		partTokens []string
+		hanTokens  []string
+	)
+	isAlnum := func(r rune) bool {
+		return (unicode.IsLetter(r) && !unicode.Is(unicode.Han, r)) || unicode.IsDigit(r)
 	}
+	hasDigit := func(rs []rune) bool {
+		for _, r := range rs {
+			if unicode.IsDigit(r) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var han []rune
 	var word []rune
 	flushHan := func() {
 		if len(han) >= 2 {
 			for size := 2; size <= 4; size++ {
 				for start := 0; start+size <= len(han); start++ {
-					add(string(han[start : start+size]))
+					hanTokens = append(hanTokens, string(han[start:start+size]))
 				}
 			}
 		}
@@ -323,11 +335,25 @@ func Tokens(question string) []string {
 	}
 	flushWord := func() {
 		if len(word) >= 2 {
-			add(string(word))
+			w := string(word)
+			if strings.ContainsAny(w, "-_") {
+				codeTokens = append(codeTokens, w)
+				for _, part := range strings.FieldsFunc(w, func(r rune) bool { return r == '-' || r == '_' }) {
+					if len([]rune(part)) >= 2 {
+						partTokens = append(partTokens, part)
+					}
+				}
+			} else if hasDigit(word) {
+				codeTokens = append(codeTokens, w)
+			} else {
+				wordTokens = append(wordTokens, w)
+			}
 		}
 		word = word[:0]
 	}
-	for _, r := range text {
+
+	runes := []rune(text)
+	for i, r := range runes {
 		switch {
 		case unicode.Is(unicode.Han, r):
 			flushWord()
@@ -336,8 +362,10 @@ func Tokens(question string) []string {
 				continue
 			}
 			han = append(han, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
+		case isAlnum(r):
 			flushHan()
+			word = append(word, r)
+		case (r == '-' || r == '_') && len(word) > 0 && i+1 < len(runes) && isAlnum(runes[i+1]):
 			word = append(word, r)
 		default:
 			flushHan()
@@ -346,7 +374,28 @@ func Tokens(question string) []string {
 	}
 	flushHan()
 	flushWord()
-	sort.Strings(tokens)
+
+	sort.Strings(codeTokens)
+	sort.Strings(wordTokens)
+	sort.Strings(partTokens)
+	sort.Strings(hanTokens)
+
+	seen := make(map[string]bool, len(codeTokens)+len(wordTokens)+len(partTokens)+len(hanTokens))
+	tokens := make([]string, 0, len(codeTokens)+len(wordTokens)+len(partTokens)+len(hanTokens))
+	addAll := func(list []string) {
+		for _, tok := range list {
+			tok = strings.TrimSpace(tok)
+			if tok == "" || seen[tok] || stopToken(tok) {
+				continue
+			}
+			seen[tok] = true
+			tokens = append(tokens, tok)
+		}
+	}
+	addAll(codeTokens)
+	addAll(wordTokens)
+	addAll(partTokens)
+	addAll(hanTokens)
 	return tokens
 }
 

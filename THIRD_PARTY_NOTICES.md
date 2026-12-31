@@ -12,7 +12,7 @@ license and copyright.
 - Tablehouse columnar service: `services/tablehouse/requirements.txt` and `services/tablehouse/Dockerfile`.
 - SDKs: `sdk/typescript/package.json` and `sdk/python/pyproject.toml`.
 - Container images and pinned digests: `deploy/docker-compose/*.yml`, `deploy/helm/rag-platform/values.yaml`, `Dockerfile`, `Dockerfile.mcp`, `services/*/Dockerfile`, and `web/Dockerfile.prod`.
-- Release SBOMs: every GitHub Release includes CycloneDX SBOMs for the `api`, `docreader`, `tablehouse`, and `mcp` images. The SBOM is the authoritative component inventory for a released artifact and records the image digest it describes (if deploying optional `web/Dockerfile.prod`, generate an image SBOM for it separately).
+- Release SBOMs: every GitHub Release includes 10 per-architecture CycloneDX SBOMs (`rag-platform-{api,docreader,tablehouse,mcp,web}-<version>-{amd64,arm64}.cdx.json`) covering all 5 multi-arch (`linux/amd64`, `linux/arm64`) images (`api`, `docreader`, `tablehouse`, `mcp`, and `web`). Each SBOM is the authoritative component inventory for a released artifact and records the image digest it describes.
 
 ## High-attention components
 
@@ -24,7 +24,7 @@ distribution. This table is an inventory, not a legal conclusion.
 | ParadeDB (PostgreSQL image) | AGPL-3.0 | `paradedb/paradedb:v0.22.6-pg17` (PG `17.9`), digest pinned; review AGPL obligations for your distribution model |
 | MinIO (`pgsty/minio` fork) | AGPL-3.0 | `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` built on `ubi9/ubi-micro` (`commit-id=d88f46cc...`, `/licenses/LICENSE` verified as `GNU AGPLv3`); external S3/OSS/OBS or non-AGPL S3 storage is selectable in production (`bundledDependencies.enabled=false`) |
 | Valkey | BSD-3-Clause | `valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1` (Valkey `8.1.13`, drop-in Redis replacement; `scripts/check_image_pins.sh` rejects RSALv2/SSPLv1 `redis:` images) |
-| Nginx Unprivileged (optional `web` container) | BSD-2-Clause (Nginx) + Alpine base | `nginxinc/nginx-unprivileged:1.27-alpine` in `web/Dockerfile.prod` when `web.enabled=true` in Helm (`web.enabled=false` by default; release ships static `rag-platform-web-*.tar.gz`) |
+| Nginx Unprivileged (`web` container image) | BSD-2-Clause (Nginx) + Alpine base | `nginxinc/nginx-unprivileged:1.27-alpine` in `web/Dockerfile.prod` (port `8080`); published as multi-arch `ghcr.io/hzc19970630/rag-platform/web:<version>` (Trivy-scanned, cosign-signed, with `amd64`/`arm64` CycloneDX SBOMs) alongside the static `rag-platform-web-<version>.tar.gz` tarball (Helm `web.enabled=false` by default) |
 | Grafana (optional local observability overlay) | AGPL-3.0 | `grafana/grafana:12.0.0@sha256:263cbefd5d9b179893c47c415daab4da5c1f3d6770154741eca4f45c81119884` in `deploy/docker-compose/observability.compose.yml` (local/POC overlay only; Helm uses `ServiceMonitor`/`PrometheusRule` CRDs with customer monitoring; Prometheus `v3.5.0` & Alertmanager `v0.28.1` in the same overlay are Apache-2.0) |
 | OpenLDAP (`osixia/openldap`, local test fixture) | MIT (wrapper scripts) + OpenLDAP Public License (`slapd`) | `osixia/openldap:1.5.0@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28` in `deploy/docker-compose/ldap.compose.yml` (disposable local LDAP acceptance fixture only; unmaintained upstream image — never deploy in production) |
 | Keycloak | Apache-2.0 | Optional local OIDC fixture |

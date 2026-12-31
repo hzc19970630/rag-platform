@@ -72,6 +72,8 @@ spec:
               value: {{ .Values.app.s3.region | quote }}
             - name: S3_USE_TLS
               value: {{ ternary "false" (.Values.app.s3.useTls | toString) .Values.bundledDependencies.enabled | quote }}
+            - name: S3_FORCE_PATH_STYLE
+              value: {{ ternary "true" (.Values.app.s3.forcePathStyle | toString) .Values.bundledDependencies.enabled | quote }}
             - name: S3_USE_WORKLOAD_IDENTITY
               value: {{ .Values.app.s3.useWorkloadIdentity | quote }}
             - name: S3_SSE_MODE

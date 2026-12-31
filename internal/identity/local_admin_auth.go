@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -80,6 +79,9 @@ func (s *Service) LoginLocal(ctx context.Context, rawEmail, password, rawTenantI
 		return SessionResult{}, apperror.ErrForbidden
 	}
 	reason := fmt.Sprintf("auth_source=local;must_change_password=%t", user.MustChangePassword)
+	if user.MFAEnabled {
+		return s.beginMFAChallenge(ctx, user, membership, userAgent, ipAddress, "local_admin_login", reason)
+	}
 	return s.createSessionWithAudit(ctx, user, membership, userAgent, ipAddress, "local_admin_login", reason)
 }
 
@@ -205,7 +207,7 @@ func (s *Service) ChangeLocalPassword(ctx context.Context, principal authz.Princ
 	}
 
 	wasForced := user.MustChangePassword
-	now := time.Now().UTC()
+	now := s.currentTime().UTC()
 	expiresAt := now.Add(s.signer.ttl)
 	sessionID, err := newIdentityID("ses")
 	if err != nil {
@@ -315,6 +317,8 @@ func (s *Service) ChangeLocalPassword(ctx context.Context, principal authz.Princ
 			CredentialID:       sessionID,
 			AuthSource:         models.AuthSourceLocal,
 			MustChangePassword: false,
+			MFAEnabled:         user.MFAEnabled,
+			MFASetupRequired:   s.mfaSetupRequired(models.AuthSourceLocal, user.MFAEnabled),
 		},
 	}, nil
 }

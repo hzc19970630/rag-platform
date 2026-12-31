@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
 type fakeEmbedder struct {
@@ -322,5 +323,144 @@ func TestHealthCallsModelsHealthAndCheckIndexesOnceAndChecksKBChunkingDrift(t *t
 	}
 	if drift == nil || drift.Status != StatusError || !strings.Contains(drift.Detail, "knowledge_base.kb-chunk-drift.chunking") {
 		t.Fatalf("expected storedDriftCheck to flag invalid kb.ChunkingConfig, got %+v", drift)
+	}
+}
+
+func TestHealthReportsShadowModeDisabledTriggersWarning(t *testing.T) {
+	prevMode := tenantdb.CurrentRLSMode()
+	t.Cleanup(func() {
+		_ = tenantdb.ConfigureRLSMode(string(prevMode))
+	})
+
+	if err := tenantdb.ConfigureRLSMode("shadow"); err != nil {
+		t.Fatalf("configure shadow mode: %v", err)
+	}
+	now := time.Now().UTC()
+
+	disabledReport, err := NewService(Options{
+		AppEnv: "development",
+		Now:    func() time.Time { return now },
+		CheckDisabledShadowRLSTriggers: func(context.Context) (int64, error) {
+			return 76, nil
+		},
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health(disabled shadow triggers): %v", err)
+	}
+	var disabledCheck *Check
+	for i := range disabledReport.Checks {
+		if disabledReport.Checks[i].ID == "rls.mode" {
+			disabledCheck = &disabledReport.Checks[i]
+			break
+		}
+	}
+	const wantMsg = "migration 0065 已默认禁用 rls_shadow_write 影子触发器，当前 shadow 模式不会记录越权写；请切换 TENANT_RLS_MODE=enforce 或显式运行 ./scripts/m13_rls_mode.sh shadow"
+	if disabledCheck == nil || disabledCheck.Status != StatusWarning || disabledCheck.Severity != SeverityHigh || !strings.Contains(disabledCheck.Detail, wantMsg) {
+		t.Fatalf("unexpected disabled shadow trigger check: %+v", disabledCheck)
+	}
+
+	activeReport, err := NewService(Options{
+		AppEnv: "development",
+		Now:    func() time.Time { return now },
+		CheckDisabledShadowRLSTriggers: func(context.Context) (int64, error) {
+			return 0, nil
+		},
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health(active shadow triggers): %v", err)
+	}
+	var activeCheck *Check
+	for i := range activeReport.Checks {
+		if activeReport.Checks[i].ID == "rls.mode" {
+			activeCheck = &activeReport.Checks[i]
+			break
+		}
+	}
+	if activeCheck == nil || activeCheck.Status != StatusWarning || strings.Contains(activeCheck.Detail, "migration 0065") {
+		t.Fatalf("unexpected active shadow trigger check: %+v", activeCheck)
+	}
+
+	if err := tenantdb.ConfigureRLSMode("enforce"); err != nil {
+		t.Fatalf("configure enforce mode: %v", err)
+	}
+	enforceReport, err := NewService(Options{
+		AppEnv: "production",
+		Now:    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health(enforce): %v", err)
+	}
+	for _, c := range enforceReport.Checks {
+		if c.ID == "rls.mode" && c.Status != StatusOK {
+			t.Fatalf("expected rls.mode OK in enforce mode, got %+v", c)
+		}
+	}
+}
+
+func TestHealthReportsLocalAdminMFAWarning(t *testing.T) {
+	now := time.Now().UTC()
+
+	findCheck := func(report Report, id string) *Check {
+		for i := range report.Checks {
+			if report.Checks[i].ID == id {
+				return &report.Checks[i]
+			}
+		}
+		return nil
+	}
+
+	offReport, err := NewService(Options{
+		AppEnv:                 "production",
+		LocalAdminLoginEnabled: false,
+		LocalAdminMFARequired:  false,
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health off: %v", err)
+	}
+	if got := findCheck(offReport, "auth.local_admin_mfa"); got != nil {
+		t.Fatalf("auth.local_admin_mfa should be omitted when local admin login is disabled, got %+v", got)
+	}
+
+	devNoMFA, err := NewService(Options{
+		AppEnv:                 "development",
+		LocalAdminLoginEnabled: true,
+		LocalAdminMFARequired:  false,
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health dev no mfa: %v", err)
+	}
+	devCheck := findCheck(devNoMFA, "auth.local_admin_mfa")
+	if devCheck == nil || devCheck.Status != StatusWarning || devCheck.Severity != SeverityWarning || !strings.Contains(devCheck.Remediation, "LOCAL_ADMIN_MFA_REQUIRED=true") {
+		t.Fatalf("unexpected dev local admin MFA check: %+v", devCheck)
+	}
+
+	prodNoMFA, err := NewService(Options{
+		AppEnv:                 "production",
+		LocalAdminLoginEnabled: true,
+		LocalAdminMFARequired:  false,
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health prod no mfa: %v", err)
+	}
+	prodCheck := findCheck(prodNoMFA, "auth.local_admin_mfa")
+	if prodCheck == nil || prodCheck.Status != StatusWarning || prodCheck.Severity != SeverityHigh || !strings.Contains(prodCheck.Remediation, "LOCAL_ADMIN_MFA_REQUIRED=true") {
+		t.Fatalf("unexpected prod local admin MFA check: %+v", prodCheck)
+	}
+
+	withMFA, err := NewService(Options{
+		AppEnv:                 "production",
+		LocalAdminLoginEnabled: true,
+		LocalAdminMFARequired:  true,
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health with mfa: %v", err)
+	}
+	okCheck := findCheck(withMFA, "auth.local_admin_mfa")
+	if okCheck == nil || okCheck.Status != StatusOK || okCheck.Severity != SeverityInfo {
+		t.Fatalf("expected OK local admin MFA check when required, got %+v", okCheck)
 	}
 }

@@ -37,6 +37,8 @@ type PrincipalView struct {
 	AllowedMCPTools    []string `json:"allowedMcpTools,omitempty"`
 	AuthSource         string   `json:"authSource,omitempty"`
 	MustChangePassword bool     `json:"mustChangePassword,omitempty"`
+	MFAEnabled         bool     `json:"mfaEnabled,omitempty"`
+	MFASetupRequired   bool     `json:"mfaSetupRequired,omitempty"`
 }
 
 // FolderAccessView describes the folder subtree grants inside one knowledge base.
@@ -112,10 +114,57 @@ type User struct {
 }
 
 type DevLoginResponse struct {
-	Token     string        `json:"token" oa:"required"`
-	ExpiresAt time.Time     `json:"expiresAt" oa:"required"`
-	User      User          `json:"user" oa:"required"`
-	Principal PrincipalView `json:"principal" oa:"required"`
+	Token                 string        `json:"token" oa:"required"`
+	ExpiresAt             time.Time     `json:"expiresAt" oa:"required"`
+	User                  User          `json:"user" oa:"required"`
+	Principal             PrincipalView `json:"principal" oa:"required"`
+	MFARequired           bool          `json:"mfaRequired,omitempty"`
+	MFAChallengeToken     string        `json:"mfaChallengeToken,omitempty"`
+	MFAChallengeExpiresAt *time.Time    `json:"mfaChallengeExpiresAt,omitempty"`
+}
+
+type MFAStatusResponse struct {
+	Enabled                bool       `json:"enabled" oa:"required"`
+	EnrolledAt             *time.Time `json:"enrolledAt,omitempty"`
+	RecoveryCodesRemaining int        `json:"recoveryCodesRemaining" oa:"required"`
+	Required               bool       `json:"required" oa:"required"`
+}
+
+type MFASetupResponse struct {
+	Secret      string `json:"secret" oa:"required"`
+	OtpauthURI  string `json:"otpauthUri" oa:"required"`
+	Issuer      string `json:"issuer" oa:"required"`
+	AccountName string `json:"accountName" oa:"required"`
+}
+
+type MFAConfirmRequest struct {
+	Code string `json:"code" binding:"required" oa:"required"`
+}
+
+type MFAConfirmResponse struct {
+	Enabled                bool       `json:"enabled" oa:"required"`
+	EnrolledAt             *time.Time `json:"enrolledAt,omitempty"`
+	RecoveryCodes          []string   `json:"recoveryCodes" oa:"required"`
+	RecoveryCodesRemaining int        `json:"recoveryCodesRemaining" oa:"required"`
+}
+
+type MFADisableRequest struct {
+	Code            string `json:"code" binding:"required" oa:"required"`
+	CurrentPassword string `json:"currentPassword,omitempty"`
+}
+
+type MFARecoveryCodesRegenerateRequest struct {
+	Code string `json:"code" binding:"required" oa:"required"`
+}
+
+type MFARecoveryCodesResponse struct {
+	RecoveryCodes          []string `json:"recoveryCodes" oa:"required"`
+	RecoveryCodesRemaining int      `json:"recoveryCodesRemaining" oa:"required"`
+}
+
+type MFAVerifyRequest struct {
+	ChallengeToken string `json:"challengeToken,omitempty"`
+	Code           string `json:"code" binding:"required" oa:"required"`
 }
 
 type RefreshResponse struct {

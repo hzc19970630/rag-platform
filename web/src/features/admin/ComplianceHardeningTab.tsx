@@ -40,6 +40,7 @@ import type {
   EgressPolicy,
   KMSRotationReport,
 } from "../../api/types";
+import { MfaSecurityCard } from "../../components/MfaSecurityCard";
 import { LoadingBlock, QueryFallback } from "../../components/QueryFallback";
 import { usePermissions } from "../../session";
 import { formatTime } from "../../utils/format";
@@ -282,7 +283,7 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
   const egress = egressQuery.data;
 
   return (
-    <div className="admin-stack">
+    <div className="admin-stack" data-testid="admin-tab-compliance">
       <Card
         title={<Space><SafetyOutlined />{t("admin.compliance.postureTitle")}</Space>}
         extra={(
@@ -531,6 +532,8 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
           </Flex>
         )}
       </Card>
+
+      <MfaSecurityCard active={active} />
     </div>
   );
 }

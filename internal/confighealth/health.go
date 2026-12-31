@@ -147,7 +147,11 @@ type Options struct {
 	CheckAuditChain         func(ctx context.Context, tenantID string) (lastSeq int64, lastVerifiedValid *bool, err error)
 	// B25 break-glass local admin login visibility.
 	LocalAdminLoginEnabled bool
+	LocalAdminMFARequired  bool
 	IDPEnabled             bool
+	// CheckDisabledShadowRLSTriggers optionally overrides the PostgreSQL
+	// pg_trigger query for disabled rls_shadow_write triggers in shadow mode.
+	CheckDisabledShadowRLSTriggers func(context.Context) (int64, error)
 	// D4 external connector plugin types loaded at startup.
 	ExternalConnectorPlugins []string
 	// Pluggable keyword search backend (Pillar B) and external layout parser
@@ -218,7 +222,7 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 		s.tenantModelCheckFromStatuses(modelStatuses, tenantID, now),
 		s.indexCheckWith(now, loadIndexReport),
 		s.dimensionCheckWith(ctx, tenantID, now, loadIndexReport),
-		s.rlsCheck(now),
+		s.rlsCheck(ctx, now),
 		s.backupCheck(now),
 		s.licenseCheck(now),
 		s.fileDriftCheck(now),
@@ -230,7 +234,7 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 		s.auditChainCheck(ctx, tenantID, now),
 	}
 	if s.options.LocalAdminLoginEnabled {
-		checks = append(checks, s.localAdminCheck(now))
+		checks = append(checks, s.localAdminCheck(now), s.localAdminMFACheck(now))
 	}
 	if len(s.options.ExternalConnectorPlugins) > 0 {
 		checks = append(checks, s.connectorPluginsCheck(now))
@@ -520,7 +524,29 @@ func (s *Service) dimensionCheckWith(ctx context.Context, tenantID string, now t
 	return newCheck(id, StatusOK, SeverityInfo, "知识库 embedding 绑定均有索引", "维度 "+strings.Join(dimensions, ", "), "", now)
 }
 
-func (s *Service) rlsCheck(now time.Time) Check {
+func (s *Service) countDisabledShadowRLSTriggers(ctx context.Context) (int64, error) {
+	if s.options.CheckDisabledShadowRLSTriggers != nil {
+		return s.options.CheckDisabledShadowRLSTriggers(ctx)
+	}
+	if s.db == nil || s.db.Dialector == nil || s.db.Dialector.Name() != "postgres" {
+		return 0, nil
+	}
+	var disabled int64
+	if err := s.db.WithContext(ctx).Raw(`
+SELECT COUNT(*)
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public'
+  AND t.tgname = 'rls_shadow_write'
+  AND NOT t.tgisinternal
+  AND t.tgenabled = 'D'`).Scan(&disabled).Error; err != nil {
+		return 0, err
+	}
+	return disabled, nil
+}
+
+func (s *Service) rlsCheck(ctx context.Context, now time.Time) Check {
 	const id = "rls.mode"
 	mode := strings.ToLower(strings.TrimSpace(string(tenantdb.CurrentRLSMode())))
 	if mode == "" {
@@ -530,6 +556,14 @@ func (s *Service) rlsCheck(now time.Time) Check {
 		return newCheck(id, StatusError, SeverityHigh, "生产环境未强制 RLS", "TENANT_RLS_MODE="+mode, "生产必须使用 enforce 并拆分数据库角色", now)
 	}
 	if mode == "shadow" {
+		disabled, err := s.countDisabledShadowRLSTriggers(ctx)
+		if err == nil && disabled > 0 {
+			return newCheck(id, StatusWarning, SeverityHigh,
+				"RLS 处于 shadow 模式（影子触发器已禁用）",
+				fmt.Sprintf("migration 0065 已默认禁用 rls_shadow_write 影子触发器，当前 shadow 模式不会记录越权写；请切换 TENANT_RLS_MODE=enforce 或显式运行 ./scripts/m13_rls_mode.sh shadow（已禁用 %d 张表）", disabled),
+				"请切换 TENANT_RLS_MODE=enforce 或显式运行 ./scripts/m13_rls_mode.sh shadow",
+				now)
+		}
 		return newCheck(id, StatusWarning, SeverityHigh, "RLS 处于 shadow 模式", "shadow 只记录越权写，不阻断", "生产切换为 enforce 并复跑 RLS 负向用例", now)
 	}
 	return newCheck(id, StatusOK, SeverityInfo, "RLS 模式可用", mode, "", now)
@@ -826,6 +860,26 @@ func (s *Service) localAdminCheck(now time.Time) Check {
 		return newCheck(id, StatusWarning, severity, "已启用本地应急管理员登录（未配置 IdP）", "LOCAL_ADMIN_LOGIN_ENABLED=true 且 OIDC/LDAP 未开启", "仅在无可用 IdP 场景使用；接入 OIDC/LDAP 后请关闭 LOCAL_ADMIN_LOGIN_ENABLED", now)
 	}
 	return newCheck(id, StatusWarning, SeverityWarning, "已启用本地应急管理员登录", "LOCAL_ADMIN_LOGIN_ENABLED=true（与 IdP 并存）", "完成应急操作后建议关闭 LOCAL_ADMIN_LOGIN_ENABLED=false", now)
+}
+
+func (s *Service) localAdminMFACheck(now time.Time) Check {
+	const id = "auth.local_admin_mfa"
+	if !s.options.LocalAdminMFARequired {
+		severity := SeverityWarning
+		if s.options.AppEnv == "production" {
+			severity = SeverityHigh
+		}
+		return newCheck(id, StatusWarning, severity,
+			"本地应急管理员未强制要求 MFA",
+			"LOCAL_ADMIN_LOGIN_ENABLED=true 且 LOCAL_ADMIN_MFA_REQUIRED=false",
+			"建议设置 LOCAL_ADMIN_MFA_REQUIRED=true 为本地应急管理员强制启用 TOTP MFA",
+			now)
+	}
+	return newCheck(id, StatusOK, SeverityInfo,
+		"本地应急管理员已强制要求 MFA",
+		"LOCAL_ADMIN_MFA_REQUIRED=true",
+		"",
+		now)
 }
 
 func (s *Service) connectorPluginsCheck(now time.Time) Check {

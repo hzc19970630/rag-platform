@@ -9,8 +9,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-rag_platform}
       POSTGRES_USER: ${POSTGRES_USER:-rag_platform}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-only}
-      RAG_APP_DB_PASSWORD: ${RAG_APP_DB_PASSWORD:-}
-      RAG_MAINTENANCE_DB_PASSWORD: ${RAG_MAINTENANCE_DB_PASSWORD:-}
+      RAG_APP_DB_PASSWORD: ${RAG_APP_DB_PASSWORD:-change-me-app}
+      RAG_MAINTENANCE_DB_PASSWORD: ${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}
     ports:
       - "${INFRA_BIND_ADDR:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -133,12 +133,15 @@ services:
       args:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     environment:
+      APP_ENV: ${APP_ENV:-development}
       S3_ENDPOINT: ${S3_ENDPOINT:-minio:9000}
       S3_BUCKET: ${S3_BUCKET:-rag-platform-local}
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-${MINIO_ROOT_USER:-rag-local}}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-${MINIO_ROOT_PASSWORD:-change-me-local-only}}
       S3_USE_TLS: ${S3_USE_TLS:-false}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      S3_USE_WORKLOAD_IDENTITY: ${S3_USE_WORKLOAD_IDENTITY:-false}
       S3_SSE_MODE: ${S3_SSE_MODE:-none}
       S3_SSE_KMS_KEY_ID: ${S3_SSE_KMS_KEY_ID:-}
       TABLEHOUSE_S3_PREFIX: ${TABLEHOUSE_S3_PREFIX:-tablehouse}
@@ -187,9 +190,11 @@ services:
         required: false
     environment:
       API_ADDR: 0.0.0.0:8080
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-rag_platform}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
-      MAINTENANCE_DATABASE_URL: ${MAINTENANCE_DATABASE_URL:-}
-      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-shadow}
+      DATABASE_URL: ${DATABASE_URL:-postgres://rag_app:${RAG_APP_DB_PASSWORD:-change-me-app}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      MAINTENANCE_DATABASE_URL: ${MAINTENANCE_DATABASE_URL:-postgres://rag_maintenance:${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      ADMIN_DATABASE_URL: ""
+      POSTGRES_PASSWORD: ""
+      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-enforce}
       REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
       DOCREADER_GRPC_ADDR: docreader:50051
       PARSER_VERSION: ${PARSER_VERSION:-docreader-b42-v1}
@@ -234,9 +239,9 @@ services:
       - path: ../../.env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-rag_platform}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
-      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL:-}
-      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-shadow}
+      DATABASE_URL: ${DATABASE_URL:-postgres://rag_app:${RAG_APP_DB_PASSWORD:-change-me-app}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL:-postgres://${POSTGRES_USER:-rag_platform}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-enforce}
     depends_on:
       postgres:
         condition: service_healthy
@@ -254,9 +259,9 @@ services:
       - path: ../../.env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-rag_platform}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
-      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL:-}
-      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-shadow}
+      DATABASE_URL: ${DATABASE_URL:-postgres://rag_app:${RAG_APP_DB_PASSWORD:-change-me-app}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL:-postgres://${POSTGRES_USER:-rag_platform}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-enforce}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -275,9 +280,11 @@ services:
       - path: ../../.env
         required: false
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-rag_platform}:${POSTGRES_PASSWORD:-change-me-local-only}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
-      MAINTENANCE_DATABASE_URL: ${MAINTENANCE_DATABASE_URL:-}
-      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-shadow}
+      DATABASE_URL: ${DATABASE_URL:-postgres://rag_app:${RAG_APP_DB_PASSWORD:-change-me-app}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      MAINTENANCE_DATABASE_URL: ${MAINTENANCE_DATABASE_URL:-postgres://rag_maintenance:${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}@postgres:5432/${POSTGRES_DB:-rag_platform}?sslmode=disable}
+      ADMIN_DATABASE_URL: ""
+      POSTGRES_PASSWORD: ""
+      TENANT_RLS_MODE: ${TENANT_RLS_MODE:-enforce}
       REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
       DOCREADER_GRPC_ADDR: docreader:50051
       S3_ENDPOINT: ${S3_ENDPOINT:-minio:9000}

@@ -405,6 +405,10 @@ func mcpRemoteAuthMiddleware(cfg config.Config, deps MCPRemoteDeps) gin.HandlerF
 			writeError(c, apperror.ErrPasswordChangeRequired)
 			return
 		}
+		if principal.MFASetupRequired {
+			writeError(c, apperror.ErrMFASetupRequired)
+			return
+		}
 		if deps.Limiter != nil {
 			if !deps.Limiter.Allow(principal.TenantID) {
 				writeRateLimited(c, deps.Limiter.RetryAfter())

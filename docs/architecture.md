@@ -204,13 +204,13 @@ Supported deployments are Docker Compose and Kubernetes / Helm v3:
 - `deploy/docker-compose/docker-compose.yml`: local development stack.
 - `deploy/docker-compose/quickstart.compose.yml`: local-only overlay with development identity and deterministic models.
 - `deploy/docker-compose/ha.compose.yml`: single-region high availability topology (`B1`) with streaming PostgreSQL primary/standby, Valkey Sentinel, 4-node MinIO `EC:2`, dual API/Worker replicas, and `cmd/edgeproxy`.
-- `deploy/docker-compose/release.compose.yml`: pinned release images for api and docreader; the web UI is a static bundle.
+- `deploy/docker-compose/release.compose.yml`: pinned multi-arch release images for `api`, `docreader`, `tablehouse`, and `web` (`nginx-unprivileged` on port `8080`); `web` is also shipped as a static tarball (`rag-platform-web-<version>.tar.gz`) for external Nginx/CDN hosting.
 - `deploy/helm/rag-platform`: official Kubernetes Helm v3 Chart (`B2`) with `values-prod.yaml` (HA + strict RLS + NetworkPolicy + PDB/HPA) and `values-airgap.yaml` (`OCR_OFFLINE_MODE=only`), verified on k3s (see [Kubernetes](kubernetes.md)).
 
 > **Web UI Design Guideline:** The frontend workbench UI (`web/`) follows Apple HIG spatial aesthetics alongside [`taste-skill`](https://github.com/Leonxlnx/taste-skill) and [`ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (minimal neutral surfaces, liquid-glass navigation chrome with reduced-transparency fallback, WCAG 2.1 AA contrast & keyboard navigation, CJK IME composition safety, and token parity across light/dark modes). Future UI style overhauls must **prioritize loading both skills first**; see [DESIGN.md §4.6](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md).
 
-Release images are scanned, published with CycloneDX SBOMs, and signed with cosign.
-Upgrade order is migrate → docreader → worker → api. See
+All 5 multi-arch (`linux/amd64,linux/arm64`) release images (`api`, `docreader`, `tablehouse`, `mcp`, `web`) are Trivy-scanned, published with 10 per-arch CycloneDX SBOMs, and signed with cosign.
+Upgrade order is migrate → backfill-embeddings → docreader/tablehouse → worker → api → web. See
 [Releases](releases.md) and [Operations](operations.md).
 
 ## Capability boundaries

@@ -89,6 +89,7 @@ func KMSRotationReport(v compliance.RotationReport) httpapi.KMSRotationReport {
 		KeyID:               v.KeyID,
 		RotatedConnectors:   v.RotatedConnectors,
 		RotatedProviders:    v.RotatedProviders,
+		RotatedMFASecrets:   v.RotatedMFASecrets,
 		SkippedAlreadyFresh: v.SkippedAlreadyFresh,
 		CompletedAt:         v.CompletedAt,
 	}

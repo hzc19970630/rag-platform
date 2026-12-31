@@ -80,7 +80,7 @@
 
 ## 四、不应改动范围
 
-- 全部 HTTP 路由、OpenAPI 契约（226 条业务路由）与前端/SDK 生成类型；
+- 全部 HTTP 路由、OpenAPI 契约（238 个 HTTP 操作、185 个路径）与前端/SDK 生成类型；
 - 多租户 RLS、权限判定、引用校验、拒答逻辑与审计哈希链；
 - 既有 `S3_ENDPOINT` / `S3_PUBLIC_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_USE_TLS` / `S3_FORCE_PATH_STYLE` / `S3_SSE_MODE` 环境变量契约。
 

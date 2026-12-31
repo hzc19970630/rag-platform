@@ -11,7 +11,7 @@
 - 按本里程碑验收条件运行测试。只有测试通过、迁移可执行、配置文档更新后，才能勾选完成项。
 - 如遇到外部凭据或服务不可用，提供可运行的本地替代配置和明确阻塞说明，不得伪报通过。
 - 每个里程碑结束时报告：完成项、改动文件、测试命令与结果、未完成项、下一阶段依赖。
-- 隔离验收必须回收磁盘：使用 `COMPOSE_PROJECT_NAME=rag-acc-*` / `rag-e2e-local-*` 跑 m1–m7、B30/B34/B36 等验收后，依次执行 `docker compose -p <project> ... down -v`、删除该项目镜像（`rag-acc-*`/`rag-e2e-*`）、`docker builder prune -af`，再用 `docker system df` 确认构建缓存与悬空镜像归零。Docker 内部删除不会自动归还宿主：若 C 盘可用空间较验收前减少约 5GB 以上，退出 Docker Desktop 后以管理员执行 `diskpart /s C:\Users\86137\AppData\Local\Temp\compact_docker.txt` 压缩 `docker_data.vhdx`，再重启 Docker 与本地栈。不得用 `docker system prune -a` 直接清主栈镜像/卷；清理前后记录 vhdx 大小与 C 盘可用空间。
+- 隔离验收必须回收磁盘：使用 `COMPOSE_PROJECT_NAME=rag-acc-*` / `rag-e2e-local-*` 跑 m1–m7、B30/B34/B36 等验收后，依次执行 `docker compose -p <project> ... down -v`、删除该项目镜像（`rag-acc-*`/`rag-e2e-*`）、`docker builder prune -af`，再用 `docker system df` 确认构建缓存与悬空镜像归零。Docker 内部删除不会自动归还宿主：若 C 盘可用空间较验收前减少约 5GB 以上，退出 Docker Desktop 后以管理员执行 `diskpart /s %TEMP%\compact_docker.txt` 压缩 `docker_data.vhdx`，再重启 Docker 与本地栈。不得用 `docker system prune -a` 直接清主栈镜像/卷；清理前后记录 vhdx 大小与 C 盘可用空间。
 
 ## 阶段总览
 

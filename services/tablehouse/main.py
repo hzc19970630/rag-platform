@@ -289,26 +289,50 @@ def _build_s3_kwargs(env=None):
     source = os.environ if env is None else env
     app_env = (source.get("APP_ENV") or "development").strip().lower()
     is_non_dev = not _is_dev_or_test(app_env)
+    explicit_wi = (source.get("S3_USE_WORKLOAD_IDENTITY") or "").strip().lower() in ("1", "true", "yes", "on")
     workload_identity = (
-        (source.get("S3_USE_WORKLOAD_IDENTITY") or "").strip().lower() in ("1", "true", "yes", "on")
+        explicit_wi
         or bool((source.get("AWS_WEB_IDENTITY_TOKEN_FILE") or "").strip())
         or bool((source.get("AWS_ROLE_ARN") or "").strip())
+        or bool((source.get("AWS_CONTAINER_CREDENTIALS_FULL_URI") or "").strip())
+        or bool((source.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") or "").strip())
+        or (
+            bool((source.get("AWS_ACCESS_KEY_ID") or "").strip())
+            and bool((source.get("AWS_SECRET_ACCESS_KEY") or "").strip())
+        )
     )
-    access_key = (source.get("S3_ACCESS_KEY") or source.get("MINIO_ROOT_USER") or "").strip()
-    secret_key = (source.get("S3_SECRET_KEY") or source.get("MINIO_ROOT_PASSWORD") or "").strip()
+    access_key = ""
+    secret_key = ""
+    if not explicit_wi:
+        access_key = (source.get("S3_ACCESS_KEY") or source.get("MINIO_ROOT_USER") or "").strip()
+        secret_key = (source.get("S3_SECRET_KEY") or source.get("MINIO_ROOT_PASSWORD") or "").strip()
     if not access_key and not secret_key and not is_non_dev and not workload_identity:
         access_key = "rag-local"
         secret_key = "change-me-local-only"
 
-    endpoint = (source.get("S3_ENDPOINT") or "minio:9000").strip() or "minio:9000"
-    if "://" not in endpoint:
-        use_tls = (source.get("S3_USE_TLS") or "false").strip().lower() in ("1", "true", "yes", "on")
-        endpoint = f"{'https' if use_tls else 'http'}://{endpoint}"
+    endpoint_in_env = "S3_ENDPOINT" in source
+    raw_endpoint = (source.get("S3_ENDPOINT") or "").strip()
+    if not endpoint_in_env and not is_non_dev and not workload_identity:
+        raw_endpoint = "minio:9000"
 
+    region = (
+        (source.get("S3_REGION") or "").strip()
+        or (source.get("AWS_REGION") or "").strip()
+        or (source.get("AWS_DEFAULT_REGION") or "").strip()
+        or "us-east-1"
+    )
     kwargs = {
-        "endpoint_override": endpoint,
-        "region": (source.get("S3_REGION") or "us-east-1").strip() or "us-east-1",
+        "region": region,
     }
+    if raw_endpoint:
+        endpoint = raw_endpoint
+        if "://" not in endpoint:
+            use_tls = (source.get("S3_USE_TLS") or "false").strip().lower() in ("1", "true", "yes", "on")
+            endpoint = f"{'https' if use_tls else 'http'}://{endpoint}"
+        kwargs["endpoint_override"] = endpoint
+        force_path_style = (source.get("S3_FORCE_PATH_STYLE") or "").strip().lower()
+        if force_path_style in ("0", "false", "no", "off"):
+            kwargs["force_virtual_addressing"] = True
     if access_key or secret_key:
         kwargs["access_key"] = access_key
         kwargs["secret_key"] = secret_key

@@ -3,5 +3,10 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "include": ["e2e/**/*.ts", "playwright.config.ts"]
+  "include": [
+    "e2e/**/*.ts",
+    "e2e-real-auth/**/*.ts",
+    "playwright.config.ts",
+    "playwright.real-auth.config.ts"
+  ]
 }

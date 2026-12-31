@@ -55,6 +55,8 @@ type LocalAdminInfo struct {
 	DisplayName        string                 `json:"displayName"`
 	AuthSource         string                 `json:"authSource"`
 	MustChangePassword bool                   `json:"mustChangePassword"`
+	MFAEnabled         bool                   `json:"mfaEnabled"`
+	MFAEnrolledAt      *time.Time             `json:"mfaEnrolledAt,omitempty"`
 	PasswordUpdatedAt  *time.Time             `json:"passwordUpdatedAt,omitempty"`
 	Memberships        []LocalAdminTenantRole `json:"memberships"`
 	CreatedAt          time.Time              `json:"createdAt"`
@@ -331,7 +333,124 @@ func ResetLocalAdminPassword(ctx context.Context, db *gorm.DB, rawEmail, newPass
 			DisplayName:        user.DisplayName,
 			AuthSource:         user.AuthSource,
 			MustChangePassword: true,
+			MFAEnabled:         user.MFAEnabled,
+			MFAEnrolledAt:      user.MFAEnrolledAt,
 			PasswordUpdatedAt:  &now,
+			Memberships:        roles,
+			CreatedAt:          user.CreatedAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return LocalAdminInfo{}, err
+	}
+	return info, nil
+}
+
+// ResetLocalAdminMFA clears TOTP MFA credentials and recovery codes for an
+// auth_source='local' administrator, revokes every active session across their
+// tenants, and writes a tamper-evident local_admin_mfa_reset audit entry.
+// When rawTenantID is non-empty, the user must hold a membership in that tenant.
+func ResetLocalAdminMFA(ctx context.Context, db *gorm.DB, rawEmail, rawTenantID string) (LocalAdminInfo, error) {
+	if db == nil {
+		return LocalAdminInfo{}, fmt.Errorf("database is required")
+	}
+	email, err := normalizeLocalEmail(rawEmail)
+	if err != nil {
+		return LocalAdminInfo{}, err
+	}
+	tenantFilter := strings.TrimSpace(rawTenantID)
+	if tenantFilter != "" {
+		if tenantFilter, err = validateLocalIdentifier("tenantId", tenantFilter); err != nil {
+			return LocalAdminInfo{}, err
+		}
+	}
+
+	now := time.Now().UTC()
+	var info LocalAdminInfo
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var user models.User
+		if err := tx.Where("auth_source = ? AND LOWER(email) = ?", models.AuthSourceLocal, email).First(&user).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: no local administrator found for %s", apperror.ErrNotFound, email)
+			}
+			return fmt.Errorf("load local admin: %w", err)
+		}
+
+		var memberships []models.Membership
+		if err := tenantdb.Unscoped(tx, "local_admin_mfa_reset_load_memberships").
+			Where("user_id = ?", user.ID).
+			Order("tenant_id").
+			Find(&memberships).Error; err != nil {
+			return fmt.Errorf("load local admin memberships: %w", err)
+		}
+
+		tenantIDs := make([]string, 0, len(memberships))
+		roles := make([]LocalAdminTenantRole, 0, len(memberships))
+		matchedTenant := tenantFilter == ""
+		for _, m := range memberships {
+			tenantIDs = append(tenantIDs, m.TenantID)
+			roles = append(roles, LocalAdminTenantRole{TenantID: m.TenantID, Role: m.Role})
+			if tenantFilter != "" && m.TenantID == tenantFilter {
+				matchedTenant = true
+			}
+		}
+		if !matchedTenant {
+			return fmt.Errorf("%w: local administrator %s is not a member of tenant %s", apperror.ErrNotFound, email, tenantFilter)
+		}
+
+		if err := tx.Model(&models.User{}).
+			Where("id = ? AND auth_source = ?", user.ID, models.AuthSourceLocal).
+			Updates(map[string]any{
+				"mfa_enabled":              false,
+				"mfa_totp_secret_cipher":   "",
+				"mfa_totp_pending_cipher":  "",
+				"mfa_recovery_code_hashes": "[]",
+				"mfa_enrolled_at":          nil,
+				"mfa_last_totp_step":       int64(0),
+				"updated_at":               now,
+			}).Error; err != nil {
+			return fmt.Errorf("reset local admin mfa: %w", err)
+		}
+
+		if len(tenantIDs) > 0 && tx.Migrator().HasTable(&models.AuthSession{}) {
+			if err := tx.Model(&models.AuthSession{}).
+				Where("tenant_id IN ? AND user_id = ? AND revoked_at IS NULL", tenantIDs, user.ID).
+				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("revoke local admin sessions: %w", err)
+			}
+		}
+
+		auditReason := "cli=adminctl;mfa_enabled=false"
+		if tenantFilter != "" {
+			auditReason += ";guard_tenant=" + tenantFilter
+		}
+		if tx.Migrator().HasTable(&models.AuditLog{}) {
+			for _, tid := range tenantIDs {
+				if err := tx.Create(&models.AuditLog{
+					TenantID:     tid,
+					ActorID:      user.ID,
+					Action:       "local_admin_mfa_reset",
+					ResourceType: "user",
+					ResourceID:   user.ID,
+					Allowed:      true,
+					Reason:       auditReason,
+					CreatedAt:    now,
+				}).Error; err != nil {
+					return fmt.Errorf("record local admin mfa reset audit: %w", err)
+				}
+			}
+		}
+
+		info = LocalAdminInfo{
+			UserID:             user.ID,
+			Email:              user.Email,
+			DisplayName:        user.DisplayName,
+			AuthSource:         user.AuthSource,
+			MustChangePassword: user.MustChangePassword,
+			MFAEnabled:         false,
+			MFAEnrolledAt:      nil,
+			PasswordUpdatedAt:  user.PasswordUpdatedAt,
 			Memberships:        roles,
 			CreatedAt:          user.CreatedAt,
 		}
@@ -351,7 +470,7 @@ func ListLocalAdmins(ctx context.Context, db *gorm.DB) ([]LocalAdminInfo, error)
 	}
 	var users []models.User
 	if err := db.WithContext(ctx).
-		Select("id, email, display_name, auth_source, must_change_password, password_updated_at, created_at, updated_at").
+		Select("id, email, display_name, auth_source, must_change_password, password_updated_at, mfa_enabled, mfa_enrolled_at, created_at, updated_at").
 		Where("auth_source = ?", models.AuthSourceLocal).
 		Order("LOWER(email)").
 		Find(&users).Error; err != nil {
@@ -387,6 +506,8 @@ func ListLocalAdmins(ctx context.Context, db *gorm.DB) ([]LocalAdminInfo, error)
 			DisplayName:        u.DisplayName,
 			AuthSource:         u.AuthSource,
 			MustChangePassword: u.MustChangePassword,
+			MFAEnabled:         u.MFAEnabled,
+			MFAEnrolledAt:      u.MFAEnrolledAt,
 			PasswordUpdatedAt:  u.PasswordUpdatedAt,
 			Memberships:        roles,
 			CreatedAt:          u.CreatedAt,
